@@ -54,6 +54,7 @@ from app.core.auditoria import Auditoria
 from app.core.auth_manager import AuthManager
 from app.core.lock_manager import LockManager
 from app.core.plc_manager import PlcManager
+from app.core.tags_en_uso import TagsEnUso
 from app.db.project_store import ProjectStore
 from app.db.proyecto_store import ProyectoStore
 from app.db.proyecto_store import PROYECTO_POR_DEFECTO
@@ -144,6 +145,31 @@ async def lifespan(app: FastAPI):
     # navegador: es lo único que permite que dos personas vean la misma
     # pantalla. Va versionado para detectar escrituras simultáneas.
     project_store = ProjectStore()
+    # QUÉ VARIABLES USA EL PROYECTO. Una CPU S7-1500 solo deja monitorizar
+    # un número fijo de variables (1.000 en una 1511/1513); con un programa
+    # de miles hay que elegir cuáles van en tiempo real, y son estas: las
+    # que están en una pantalla, en una regla de alarma, en un grupo del
+    # histórico o en una grabación en curso (ver app/core/tags_en_uso.py).
+    # Las funciones se llaman más tarde, cada vez que un PLC reparte, así
+    # que pueden mirar componentes que todavía no existen aquí (el motor
+    # de alarmas se crea al final del arranque).
+    tags_en_uso = TagsEnUso()
+    tags_en_uso.agregar_fuente("pantallas", project_store.claves_referenciadas)
+    tags_en_uso.agregar_fuente("historico", lambda: [
+        clave for grupo in historizador.grupos.values() if grupo.activo
+        for clave in grupo.tags])
+    tags_en_uso.agregar_fuente("grabaciones", lambda: [
+        clave for g in grabador.grabaciones.values() if not g.terminada
+        for clave in g.tags])
+
+    def _tags_de_alarmas():
+        motor = getattr(app.state, "motor_alarmas", None)
+        if motor is None:
+            return []
+        return [r.tag for r in motor.reglas.values() if r.activo and r.tag]
+
+    tags_en_uso.agregar_fuente("alarmas", _tags_de_alarmas)
+    plc_manager.usar_tags_en_uso(tags_en_uso)
     # El nivel de arriba: PROYECTOS, cada uno con sus pantallas y su
     # numeración propia. `project_store` guarda las pantallas (se llama así
     # por historia; ver la nota de app/db/proyecto_store.py).
@@ -191,6 +217,7 @@ async def lifespan(app: FastAPI):
     app.state.historizador = historizador
     app.state.grabador = grabador
     app.state.project_store = project_store
+    app.state.tags_en_uso = tags_en_uso
     app.state.proyecto_store = proyecto_store
     app.state.runtime_store = runtime_store
     app.state.tema_store = tema_store

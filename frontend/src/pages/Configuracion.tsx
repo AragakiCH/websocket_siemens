@@ -101,6 +101,51 @@ interface PlcInfo {
   ultimo_error?: string;
   sampling_interval_ms: number;
   publishing_interval_ms: number;
+  /**
+   * En qué anda la conexión: conectando | descubriendo | suscribiendo |
+   * leyendo | en_linea. Un programa grande tarda unos segundos en dar sus
+   * variables, y con esto se puede decir en vez de enseñar «0 tags».
+   */
+  fase?: string;
+  /** Nodos del PLC explorados hasta ahora, mientras descubre. */
+  explorados?: number;
+  /**
+   * Variables que no caben en la subscription: la CPU pone un tope de
+   * variables monitorizadas (1.000 en una S7-1511/1513). Se leen por turnos.
+   */
+  sin_monitorizar?: number;
+  /** Variables de este PLC que usa el proyecto (pantallas, alarmas, histórico). */
+  en_uso?: number;
+  /** Cómo va la lectura por turnos de las que no caben. */
+  sondeo?: {
+    rapidas: number;
+    lentas: number;
+    ciclo_ms: number;
+    vuelta_lentas_ms: number;
+  };
+}
+
+/** ¿El PLC ya contesta pero todavía está preparando sus variables? */
+function preparando(plc: PlcInfo): boolean {
+  return plc.conectado && !!plc.fase && plc.fase !== 'en_linea';
+}
+
+/** Lo que está haciendo, dicho para una persona. */
+function textoFase(plc: PlcInfo): string {
+  switch (plc.fase) {
+    case 'conectando':
+      return 'Abriendo la sesión…';
+    case 'descubriendo':
+      return plc.explorados
+        ? `Descubriendo variables… ${plc.explorados} nodos vistos`
+        : 'Descubriendo variables…';
+    case 'suscribiendo':
+      return 'Suscribiendo las variables…';
+    case 'leyendo':
+      return 'Leyendo los valores…';
+    default:
+      return '';
+  }
 }
 
 /**
@@ -349,7 +394,9 @@ function TarjetaPlc({
             <b className="tabular-nums">{enUso}</b> en uso
           </span>
         )}
-        <span className="ml-auto truncate font-mono">{plc.modo_lectura}</span>
+        <span className="ml-auto truncate font-mono">
+          {preparando(plc) ? 'preparando…' : plc.modo_lectura}
+        </span>
       </div>
     </button>
   );
@@ -505,6 +552,11 @@ export function Configuracion() {
     }
   }, []);
 
+  // Mientras algún PLC está preparando sus variables se pregunta cada
+  // segundo, para que «Descubriendo variables… 1200 nodos vistos» avance a
+  // la vista; el resto del tiempo, cada 5 s como siempre.
+  const hayPreparando = plcs.some(preparando);
+
   useEffect(() => {
     refreshPlcs();
     // El sondeo cada 5 s es la red de seguridad. Lo normal es que el estado
@@ -513,7 +565,7 @@ export function Configuracion() {
     // refresca en el acto, y «0/1 PLC en línea» pasa a «1/1» cuando pasa,
     // no hasta 5 s después. También al recuperar el propio socket
     // (`hmi:conexion`), que es cuando lo que se ve puede estar más viejo.
-    const id = setInterval(refreshPlcs, 5000);
+    const id = setInterval(refreshPlcs, hayPreparando ? 1000 : 5000);
     const porWs = (ev: Event) => {
       const t = (ev as CustomEvent).detail?.type;
       if (t === 'status' || t === 'snapshot' || t === 'plc_removed') {
@@ -530,7 +582,7 @@ export function Configuracion() {
       window.removeEventListener('hmi:ws', porWs);
       window.removeEventListener('hmi:conexion', porConexion);
     };
-  }, [refreshPlcs]);
+  }, [refreshPlcs, hayPreparando]);
 
   // ---------- Modal "Agregar PLC" ----------
   const [showModal, setShowModal] = useState(false);
@@ -1233,11 +1285,14 @@ export function Configuracion() {
                       <div className="px-4 py-12 text-center">
                         <TagIcon className="mx-auto mb-3 h-7 w-7 text-slate-300 dark:text-slate-600" />
                         <p className="text-sm font-semibold text-slate-500 dark:text-slate-300">
-                          Sin variables todavía
+                          {plcInfoSel && preparando(plcInfoSel)
+                            ? textoFase(plcInfoSel)
+                            : 'Sin variables todavía'}
                         </p>
                         <p className="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-slate-400">
-                          Aparecen solas en cuanto el controlador conecta y termina
-                          su descubrimiento de tags.
+                          {plcInfoSel && preparando(plcInfoSel)
+                            ? 'El controlador ya contesta. Sus variables aparecen aquí solas en unos segundos.'
+                            : 'Aparecen solas en cuanto el controlador conecta y termina su descubrimiento de tags.'}
                         </p>
                       </div>
                     ) : (
@@ -1389,6 +1444,39 @@ export function Configuracion() {
                               {plcInfoSel.sampling_interval_ms} ms
                             </span>
                           </FilaDato>
+                          {/* La CPU pone un tope de variables monitorizadas
+                              (1.000 en una S7-1511/1513). Con un programa más
+                              grande, parte se lee por turnos: se dice cuántas
+                              van por cada camino, que antes solo salía en el
+                              registro y desde aquí parecía «va lento». */}
+                          {(plcInfoSel.sin_monitorizar ?? 0) > 0 && (
+                            <>
+                              <FilaDato etiqueta="En tiempo real">
+                                <span className="font-mono text-[12px] tabular-nums">
+                                  {plcInfoSel.num_tags - (plcInfoSel.sin_monitorizar ?? 0)} de{' '}
+                                  {plcInfoSel.num_tags}
+                                </span>
+                              </FilaDato>
+                              <FilaDato etiqueta="Por turnos">
+                                <span className="font-mono text-[12px] tabular-nums">
+                                  {plcInfoSel.sondeo?.rapidas ?? 0} del proyecto ·{' '}
+                                  {plcInfoSel.sondeo?.lentas ?? 0} resto
+                                </span>
+                              </FilaDato>
+                              <div className="border-t border-slate-100 px-3 py-2.5 dark:border-navy-slate/60">
+                                <p className="text-[11px] leading-relaxed text-slate-400">
+                                  La CPU no admite más variables en tiempo real. Se
+                                  dan primero a las {plcInfoSel.en_uso ?? 0} que usa
+                                  el proyecto (pantallas, alarmas, histórico); el
+                                  resto se lee por turnos
+                                  {plcInfoSel.sondeo?.vuelta_lentas_ms
+                                    ? `, una vuelta cada ${(plcInfoSel.sondeo.vuelta_lentas_ms / 1000).toFixed(1)} s`
+                                    : ''}
+                                  .
+                                </p>
+                              </div>
+                            </>
+                          )}
                           {/* «Desconectado» a secas no dice nada. El último
                               fallo del driver sí: "connection refused en el
                               4840", "Object does not exist" en un DB

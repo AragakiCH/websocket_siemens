@@ -229,11 +229,19 @@ archivo `.env` en la raíz. Valores por defecto en `app/config/settings.py`.
 | `PLC_INCLUDE_PLCS`             | *(vacío = todos)*                  | Lista blanca de PLCs (id/nombre/host), separada por comas. |
 | `PLC_SAMPLING_INTERVAL_MS`     | `1000`                             | Cada cuánto el servidor muestrea cada tag (mín. S7 = 1000). |
 | `PLC_PUBLISHING_INTERVAL_MS`   | `500`                              | Cada cuánto el servidor publica lotes de cambios. |
+| `PLC_POLL_INTERVAL_MS`         | `1000`                             | Programas grandes: ciclo de lectura de las variables EN USO que no caben en la subscription. |
+| `PLC_POLL_LENTO_INTERVAL_MS`   | `5000`                             | Programas grandes: cada cuánto se da la vuelta a las variables que el proyecto no usa. |
+| `PLC_LECTURA_REGISTRADA`       | `true`                             | Lectura registrada (RegisterNodes) para lo que se lee por turnos. |
+| `PLC_BROWSE_EN_BLOQUE`         | `true`                             | Descubrir las variables por lotes. `false` = recorrido nodo a nodo (lento). |
 | `PLC_API_PORT`                 | `8000`                             | Puerto del servidor.                           |
 | `PLC_LOG_LEVEL`                | `INFO`                             | Nivel de logging.                              |
 
 **Filtro de Data Blocks:** por defecto se descubren *todos*. Para limitar, define
 `PLC_TAGS_FILTER_DBS=DB_snap7,DB_produccion` o edita `app/config/tags_filter.yaml`.
+
+**Programas grandes (miles de variables):** la CPU pone un tope de variables
+monitorizadas (1.000 en una S7-1511/1513). Qué hace Psi Core cuando no caben
+todas, cómo verlo y cómo probarlo sin PLC: [`docs/PLC_GRANDE.md`](docs/PLC_GRANDE.md).
 
 ### Descubrimiento de PLCs y modo multi-PLC
 

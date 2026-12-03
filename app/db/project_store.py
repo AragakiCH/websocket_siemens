@@ -61,8 +61,9 @@ import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
+from app.core.tags_en_uso import claves_en
 from app.db.proyecto_store import PROYECTO_POR_DEFECTO as PROYECTO_HMI_POR_DEFECTO
 from app.db.store import carpeta_datos
 
@@ -372,6 +373,22 @@ class ProjectStore:
 
     def existe(self, project_id: str) -> bool:
         return validar_id(project_id) in self._cache
+
+    def claves_referenciadas(self) -> Set[str]:
+        """
+        Las claves de variable (`<plc>|<tag>`, `interno|<nombre>`…) que
+        aparecen en algún widget de alguna pantalla.
+
+        Solo lee, y de la caché en memoria. Sirve para saber qué variables
+        de cada PLC USA el proyecto (ver app/core/tags_en_uso.py): con un
+        programa de miles de variables, son esas las que tienen que ir en
+        tiempo real. Mismo criterio que `buscar_referencia`: en profundidad,
+        sin lista de campos conocidos.
+        """
+        salida: Set[str] = set()
+        for doc in list(self._cache.values()):
+            claves_en(doc.get("widgets"), salida)
+        return salida
 
     # ------------------------------------------------------------------ #
     # Mutaciones

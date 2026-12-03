@@ -12,6 +12,9 @@ clientes WebSocket. Es el "cerebro" por-PLC del servicio:
     clientes nuevos y a los endpoints REST.
   * Supervisa la conexión (watchdog) y, ante caídas, reconecta con backoff
     exponencial recreando la subscription automáticamente.
+  * Con programas GRANDES (más variables que MonitoredItems admite la CPU),
+    reparte: los items de la subscription van primero a las variables que el
+    proyecto usa, y lo que no cabe se lee por turnos (ver `_sondear`).
 
 En modo MULTI-PLC hay una instancia de esta clase por cada PLC; el PlcManager
 las agrega. Cada handler etiqueta sus mensajes con `plc_id`, de modo que un PLC
@@ -24,15 +27,39 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional
 
 from app.config.settings import Settings
 from app.core.connection_manager import ConnectionManager
 from app.drivers.plc_driver import PlcDriver, TagInfo, TagValue
 
 logger = logging.getLogger("subscription_handler")
+
+# ---- Lectura por turnos (programas grandes) ----------------------------- #
+#
+# Variables por petición. El mismo lote que usa el driver OPC UA para leer.
+LOTE_SONDEO = 250
+# Parte de cada ciclo que, como mucho, se dedica a las variables «lentas»
+# (las que el proyecto no usa). Lo que no dé tiempo sigue en el ciclo
+# siguiente: las que SÍ se usan no esperan por ellas.
+PARTE_LENTAS = 0.6
+# Cada cuánto se vuelve a mirar qué variables usa el proyecto (alguien pudo
+# enlazar un widget nuevo) y, si hace falta, se cambian de turno.
+REVISION_PRIORIDAD_S = 30.0
+# Rehacer la subscription para dar los MonitoredItems a variables que han
+# empezado a usarse: como mucho cada 10 minutos (cada minuto si de golpe
+# son muchas, p. ej. al importar un proyecto). Siemens pide tocar las
+# subscriptions lo menos posible: crearlas es lo que más carga a la CPU.
+REPARTO_ESPERA_S = 600.0
+REPARTO_ESPERA_MUCHAS_S = 60.0
+REPARTO_MUCHAS = 50
+# Recrear una subscription que no entrega: espera entre un intento y el
+# siguiente. Se dobla cada vez que recrearla no sirvió, hasta una hora.
+RECREO_ESPERA_INICIAL_S = 60.0
+RECREO_ESPERA_MAXIMA_S = 3600.0
 
 
 def _ahora_iso() -> str:
@@ -53,6 +80,7 @@ class SubscriptionHandler:
         vendor: str = "siemens",
         snapshot_global=None,
         tags_store=None,
+        prioridad: Optional[Callable[[str], Iterable[str]]] = None,
     ) -> None:
         self._driver = driver
         self._manager = manager
@@ -105,6 +133,54 @@ class SubscriptionHandler:
         self._ultimo_dato_sub: float = 0.0
         self._cambios_sin_sub: int = 0
         self._ultima_vuelta: float = 0.0
+        # Por tag: cuándo entregó la subscription su último cambio, y cuándo
+        # se escribió desde aquí. Sirve para dos cosas: saber si un cambio
+        # que vio la lectura directa llegó después por la subscription (si
+        # no, es que no entrega), y no pisar un valor recién llegado con una
+        # lectura que se pidió ANTES de que cambiara.
+        self._ultimo_sub_tag: Dict[str, float] = {}
+        self._ultima_escritura: Dict[str, float] = {}
+        # Cambios que vio la lectura de contraste y que la subscription
+        # todavía no había entregado: tag -> cuándo se vieron.
+        self._sospechosos: Dict[str, float] = {}
+        # Tags por los que se recreó la subscription la última vez, y tags
+        # que siguieron «perdiendo» cambios después de recrearla. A estos
+        # últimos recrearla no les sirve —son señales que parpadean más
+        # rápido de lo que el servidor muestrea—, así que dejan de contar
+        # como prueba: si no, se recrearía una y otra vez por su culpa.
+        self._culpables: set = set()
+        self._no_cuentan: set = set()
+        self._perdidos_acumulados: set = set()
+        self._rondas_limpias: int = 0
+        self._ultima_subscription: float = 0.0
+        self._espera_recreo: float = RECREO_ESPERA_INICIAL_S
+
+        # ---- Programas grandes ------------------------------------------
+        # Qué variables de este PLC usa de verdad el proyecto (pantallas,
+        # alarmas, histórico). Lo dice una función que pone el PlcManager;
+        # sin ella no hay preferencias y todo va en el orden del browse.
+        self._prioridad = prioridad
+        self._en_uso: frozenset = frozenset()
+        self._ultima_revision: float = 0.0
+        # Cómo se pone al día cada variable:
+        #   monitorizadas  la subscription (tiempo real) + contraste
+        #   rápidas        en uso, pero sin MonitoredItem: se leen TODAS en
+        #                  cada ciclo (`poll_interval_ms`)
+        #   lentas         nadie las usa: se leen por tandas, la vuelta
+        #                  completa cada `poll_lento_interval_ms`
+        self._monitorizados: List[TagInfo] = []
+        self._rapidos: List[TagInfo] = []
+        self._lentos: List[TagInfo] = []
+        self._pos_lentos: int = 0
+        self._tarea_sondeo: Optional[asyncio.Task] = None
+        # Para el estado: cuánto dura un ciclo y la vuelta a las lentas.
+        self._ciclo_sondeo_s: float = 0.0
+        self._vuelta_lentas_s: float = 0.0
+        self._inicio_vuelta_lentas: float = 0.0
+        # En qué anda la conexión: conectando | descubriendo | suscribiendo
+        # | leyendo | en_linea. Es lo que deja decir «descubriendo
+        # variables…» en vez de «conectado, 0 variables».
+        self.fase: str = ""
 
     # Prefijo del logger para distinguir PLCs en los logs.
     def _log(self, nivel: int, msg: str, *args) -> None:
@@ -128,11 +204,13 @@ class SubscriptionHandler:
                 await self._supervisor_task
             except asyncio.CancelledError:
                 pass
+        await self._parar_sondeo()
         try:
             await self._driver.disconnect()
         except Exception as exc:  # noqa: BLE001
             self._log(logging.WARNING, "Error al cerrar el driver: %s", exc)
         self.estado_conexion = "desconectado"
+        self.fase = ""
         self._log(logging.INFO, "Handler detenido.")
 
     # ------------------------------------------------------------------ #
@@ -144,7 +222,9 @@ class SubscriptionHandler:
         el snapshot y hace broadcast a los clientes WebSocket, etiquetando el
         PLC de origen.
         """
-        self._ultimo_dato_sub = time.monotonic()
+        ahora = time.monotonic()
+        self._ultimo_dato_sub = ahora
+        self._ultimo_sub_tag[tag_value.tag] = ahora
         await self._difundir_valor(tag_value)
 
     async def _difundir_valor(self, tag_value: TagValue) -> None:
@@ -271,11 +351,25 @@ class SubscriptionHandler:
             # Último fallo de conexión, para que "Desconectado" diga POR QUÉ.
             "ultimo_error": self.ultimo_error,
             # Tags cuyo MonitoredItem rechazó el servidor (tope de la CPU):
-            # solo se actualizan con la lectura de contraste del watchdog.
+            # se actualizan con la lectura por turnos (ver `sondeo`).
             "sin_monitorizar": len(getattr(self._driver, "sin_monitorizar", {}) or {}),
             # Intervalos configurados: cada cuánto se muestrea y se publica.
             "sampling_interval_ms": self._settings.sampling_interval_ms,
             "publishing_interval_ms": self._settings.publishing_interval_ms,
+            # En qué anda la conexión y, mientras descubre, cuántos nodos
+            # lleva vistos: un programa grande tarda unos segundos y la
+            # vista puede decirlo en vez de enseñar «0 variables».
+            "fase": self.fase,
+            "explorados": int(getattr(self._driver, "progreso_browse", 0) or 0),
+            # Cuántas variables de este PLC usa el proyecto, y cómo se
+            # reparten las que no caben en la subscription.
+            "en_uso": len(self._en_uso),
+            "sondeo": {
+                "rapidas": len(self._rapidos),
+                "lentas": len(self._lentos),
+                "ciclo_ms": round(self._ciclo_sondeo_s * 1000),
+                "vuelta_lentas_ms": round(self._vuelta_lentas_s * 1000),
+            },
         }
 
     # ==================================================================== #
@@ -333,6 +427,10 @@ class SubscriptionHandler:
 
         tv = await self._driver.write_tag(node_id, valor)
         if tv is not None:
+            # Se apunta CUÁNDO: una lectura por turnos que se pidió antes de
+            # esta escritura traería el valor de antes, y sin esta marca lo
+            # volvería a poner en pantalla («escribo 5 y vuelve a salir 3»).
+            self._ultima_escritura[tv.tag] = time.monotonic()
             # SNAPSHOT **Y** BROADCAST. Antes solo se actualizaba el snapshot
             # en memoria, y las vistas no se enteraban: Configuración seguía
             # enseñando el valor viejo y el widget, al terminar de editar,
@@ -446,6 +544,7 @@ class SubscriptionHandler:
                 raise
             except Exception as exc:  # noqa: BLE001
                 self.estado_conexion = "reconectando"
+                self.fase = ""
                 self.ultimo_error = f"{type(exc).__name__}: {exc}"[:400]
                 self._log(logging.ERROR, "Fallo de conexión con el PLC: %s", exc)
                 # Si la caída llegó por aquí (una excepción) y no por el
@@ -470,25 +569,57 @@ class SubscriptionHandler:
     async def _conectar_y_suscribir(self) -> None:
         """Secuencia completa: conectar -> browse -> subscribe -> snapshot inicial."""
         # Asegurar estado limpio antes de (re)conectar.
+        await self._parar_sondeo()
         try:
             await self._driver.disconnect()
         except Exception:  # noqa: BLE001
             pass
 
+        self.fase = "conectando"
         await self._driver.connect()
+        # Lo que quedara de la conexión anterior ya no es «el valor actual»:
+        # desde aquí el snapshot solo tiene lo que se lea en ESTA conexión.
+        self._snapshot = {}
+        self._ultimo_sub_tag = {}
+        self._ultima_escritura = {}
+        self._sospechosos = {}
+        self._culpables = set()
+        self._no_cuentan = set()
+        self._perdidos_acumulados = set()
 
         # Auto-descubrimiento de tags.
+        self.fase = "descubriendo"
         self._fijar_catalogo(await self._driver.browse_tags())
         self._log(logging.INFO, "Browse completo: %d tags.", len(self._tags))
 
-        # Crear la subscription en tiempo real.
-        await self._driver.subscribe(self._tags, self.on_data_change)
-        self._ultimo_dato_sub = time.monotonic()
-        self._ultima_vuelta = self._ultimo_dato_sub
-        self._cambios_sin_sub = 0
+        # ── LAS VARIABLES, A LA VISTA EN CUANTO SE CONOCEN ─────────────
+        #
+        # Antes las vistas no veían ni una hasta terminar TODO (browse,
+        # subscription y la lectura de cada valor): con un programa grande,
+        # minutos de «conectado» y la lista vacía. Ahora el catálogo se
+        # difunde nada más terminar el browse, y con valores: el
+        # descubrimiento en bloque ya los leyó de paso.
+        tomar = getattr(self._driver, "tomar_valores_iniciales", None)
+        if tomar is not None:
+            try:
+                conocidos = {t.full_name for t in self._tags}
+                for nombre, tv in (tomar() or {}).items():
+                    if nombre in conocidos:
+                        self._snapshot[nombre] = tv
+            except Exception as exc:  # noqa: BLE001
+                self._log(logging.DEBUG, "Sin valores del descubrimiento: %s", exc)
+        difundido = False
+        if self._tags:
+            difundido = await self._difundir_snapshot()
 
-        # Cargar un snapshot inicial leyendo el valor actual de cada tag.
-        await self._cargar_snapshot_inicial()
+        # Crear la subscription en tiempo real (y repartir lo que no quepa).
+        self.fase = "suscribiendo"
+        await self._suscribir()
+
+        # Valor actual de los tags que todavía no lo tienen (los que no
+        # trajo el descubrimiento ni ha entregado ya la subscription).
+        self.fase = "leyendo"
+        cargados = await self._cargar_snapshot_inicial()
 
         # ── DIFUNDIR LOS TAGS A LAS VISTAS QUE YA ESTÁN ABIERTAS ──────
         #
@@ -514,13 +645,12 @@ class SubscriptionHandler:
         # Vale también para las RECONEXIONES: esta función corre otra vez
         # cuando el watchdog detecta la caída, así que tras reiniciar el
         # PLC los tags vuelven a las vistas sin tocar nada.
-        if self._snapshot_global is not None:
-            try:
-                await self._manager.broadcast(self._snapshot_global())
-            except Exception as exc:  # noqa: BLE001
-                self._log(logging.WARNING,
-                          "No se pudo difundir el snapshot al conectar: %s",
-                          exc)
+        #
+        # Si el snapshot de arriba (el de nada más terminar el browse) ya
+        # llevaba todos los valores, este sobra: un programa de 5.500
+        # variables es un megabyte de mensaje por cada vista abierta.
+        if cargados or not difundido:
+            await self._difundir_snapshot()
 
         # Notificar a los clientes WS que este PLC está conectado.
         await self._manager.broadcast(
@@ -528,19 +658,315 @@ class SubscriptionHandler:
              "plc": self.plc_id, "status": "conectado"}
         )
         self._avisado_conectado = True
+        self.fase = "en_linea"
+        self._arrancar_sondeo()
 
-    async def _cargar_snapshot_inicial(self) -> None:
+    async def _difundir_snapshot(self) -> bool:
+        """Manda a las vistas abiertas el snapshot de TODOS los PLCs."""
+        if self._snapshot_global is None:
+            return False
+        try:
+            await self._manager.broadcast(self._snapshot_global())
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._log(logging.WARNING,
+                      "No se pudo difundir el snapshot al conectar: %s", exc)
+            return False
+
+    async def _cargar_snapshot_inicial(self) -> int:
         """
-        Lee una vez el valor de cada tag para tener un snapshot inmediato,
-        sin esperar al primer cambio. Un tag que falle no rompe el proceso.
+        Valor actual de los tags que aún no lo tienen, para un snapshot
+        inmediato sin esperar al primer cambio. EN BLOQUE: una petición por
+        cada 250 tags, no una por tag (5.500 lecturas sueltas eran otros
+        cuarenta segundos de arranque). Un tag que falle no rompe el
+        proceso. Devuelve cuántos valores cargó.
         """
-        for info in self._tags:
+        faltan = [t for t in self._tags if t.full_name not in self._snapshot]
+        if not faltan:
+            return 0
+        cargados = 0
+        leidos = None
+        leer = getattr(self._driver, "read_tags", None)
+        if leer is not None:
+            try:
+                leidos = await leer([t.node_id for t in faltan])
+            except Exception as exc:  # noqa: BLE001
+                self._log(logging.DEBUG, "Lectura inicial en bloque fallida "
+                          "(%s); se lee tag a tag.", exc)
+                leidos = None
+        if leidos is not None and len(leidos) == len(faltan):
+            for info, tv in zip(faltan, leidos):
+                # Si entre tanto llegó por la subscription, ese es más nuevo.
+                if tv is not None and info.full_name not in self._snapshot:
+                    self._snapshot[info.full_name] = tv
+                    cargados += 1
+            faltan = [t for t in faltan if t.full_name not in self._snapshot]
+            # Los que el bloque no trajo se intentan sueltos, como se hacía
+            # con todos: en algunos protocolos un tag malo tumba el bloque
+            # entero y los demás, de uno en uno, sí se leen. Solo si son
+            # pocos; si son cientos es que la lectura no va, y esperar a
+            # cada uno retrasaría el arranque (ya llegarán por su camino).
+            if len(faltan) > LOTE_SONDEO:
+                return cargados
+        for info in faltan:
             try:
                 tv = await self._driver.read_tag(info.node_id)
                 self._snapshot[info.full_name] = tv
+                cargados += 1
             except Exception as exc:  # noqa: BLE001
                 self._log(logging.DEBUG, "No se pudo leer snapshot de %s: %s",
                           info.full_name, exc)
+        return cargados
+
+    # ------------------------------------------------------------------ #
+    # Subscription + reparto (programas grandes)
+    # ------------------------------------------------------------------ #
+    def _consultar_prioridad(self) -> frozenset:
+        """Los `full_name` de este PLC que el proyecto usa, según el PlcManager."""
+        self._ultima_revision = time.monotonic()
+        if self._prioridad is None:
+            return frozenset()
+        try:
+            usados = self._prioridad(self.plc_id) or ()
+            if not isinstance(usados, (set, frozenset)):
+                usados = set(usados)
+            if not usados:
+                return frozenset()
+            # Solo cuenta lo que ESTE PLC tiene. Una referencia puede venir
+            # por el nombre del tag o, en algún sitio antiguo, por su node id.
+            return frozenset(t.full_name for t in self._tags
+                             if t.full_name in usados or t.node_id in usados)
+        except Exception as exc:  # noqa: BLE001
+            self._log(logging.DEBUG, "No se pudo saber qué variables se "
+                      "usan: %s", exc)
+            return self._en_uso
+
+    async def _suscribir(self) -> None:
+        """
+        Crea la subscription y reparte las variables.
+
+        EL ORDEN IMPORTA. La CPU admite un número fijo de MonitoredItems
+        (1.000 en una 1511/1513) y se los queda quien llega primero. Antes
+        llegaban en el orden del browse: los primeros DBs del programa iban
+        en tiempo real y el resto —aunque fueran justo los de la pantalla
+        que mira el operario— esperaban a una lectura cada 5 s. Ahora van
+        primero las variables que el proyecto USA; las demás, detrás.
+        """
+        self._en_uso = self._consultar_prioridad()
+        if self._en_uso:
+            orden = ([t for t in self._tags if t.full_name in self._en_uso]
+                     + [t for t in self._tags if t.full_name not in self._en_uso])
+        else:
+            orden = self._tags
+        await self._driver.subscribe(orden, self.on_data_change)
+        ahora = time.monotonic()
+        self._ultima_subscription = ahora
+        self._ultimo_dato_sub = ahora
+        self._ultima_vuelta = ahora
+        self._cambios_sin_sub = 0
+        self._sospechosos = {}
+        self._repartir()
+        await self._registrar_lecturas()
+        # Al conectar, la lectura por turnos arranca al final (cuando ya
+        # está todo listo). Aquí solo hace falta si la subscription se ha
+        # rehecho con el PLC ya en marcha y ahora sí hay algo que leer.
+        if self.fase == "en_linea":
+            self._arrancar_sondeo()
+
+    def _repartir(self) -> None:
+        """Decide cómo se pone al día cada variable (ver `__init__`)."""
+        fuera = getattr(self._driver, "sin_monitorizar", None) or {}
+        if not fuera:
+            # Todo cabe en la subscription (o el driver sondea por su
+            # cuenta): no hay turnos, y el contraste lo mira todo.
+            self._monitorizados = list(self._tags)
+            self._rapidos, self._lentos = [], []
+            return
+        self._monitorizados = [t for t in self._tags if t.full_name not in fuera]
+        self._rapidos = [t for t in self._tags
+                         if t.full_name in fuera and t.full_name in self._en_uso]
+        self._lentos = [t for t in self._tags
+                        if t.full_name in fuera and t.full_name not in self._en_uso]
+        self._pos_lentos = 0
+        self._inicio_vuelta_lentas = time.monotonic()
+        self._log(logging.INFO,
+                  "Reparto de %d variables: %d en la subscription (tiempo "
+                  "real), %d en uso leídas cada %d ms, %d sin uso leídas por "
+                  "tandas (vuelta cada %d ms). El proyecto usa %d.",
+                  len(self._tags), len(self._monitorizados), len(self._rapidos),
+                  self._settings.poll_interval_ms, len(self._lentos),
+                  self._settings.poll_lento_interval_ms, len(self._en_uso))
+
+    async def _registrar_lecturas(self) -> None:
+        """
+        Pide al driver la LECTURA REGISTRADA de lo que se va a leer sin
+        parar (ver `OpcUaDriver.registrar_lectura`). Primero lo que más se
+        lee, por si el servidor tiene un tope. Un driver que no la tenga
+        (todos menos OPC UA) no hace nada.
+        """
+        registrar = getattr(self._driver, "registrar_lectura", None)
+        if registrar is None or not (self._rapidos or self._lentos):
+            return
+        try:
+            await registrar([t.node_id for t in self._rapidos]
+                            + [t.node_id for t in self._lentos]
+                            + [t.node_id for t in self._monitorizados])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._log(logging.DEBUG, "Sin lectura registrada: %s", exc)
+
+    async def _revisar_prioridad(self) -> None:
+        """
+        ¿Ha cambiado lo que el proyecto usa? (alguien enlazó un widget nuevo,
+        dio de alta una alarma…). Una variable que empieza a usarse pasa YA
+        a leerse en cada ciclo; rehacer la subscription para darle un
+        MonitoredItem se deja para más tarde y con cuentagotas.
+        """
+        if not (self._rapidos or self._lentos):
+            return
+        ahora = time.monotonic()
+        if ahora - self._ultima_revision < REVISION_PRIORIDAD_S:
+            return
+        en_uso = self._consultar_prioridad()
+        if en_uso != self._en_uso:
+            self._en_uso = en_uso
+            pos = self._pos_lentos
+            self._repartir()
+            self._pos_lentos = pos if pos < len(self._lentos) else 0
+
+        # ¿Compensa rehacer la subscription? Solo si hay variables en uso
+        # sin item Y items ocupados por variables que nadie usa.
+        if not self._rapidos:
+            return
+        libres = sum(1 for t in self._monitorizados
+                     if t.full_name not in self._en_uso)
+        ganan = min(len(self._rapidos), libres)
+        if ganan <= 0:
+            return
+        espera = (REPARTO_ESPERA_MUCHAS_S if ganan >= REPARTO_MUCHAS
+                  else REPARTO_ESPERA_S)
+        if ahora - self._ultima_subscription < espera:
+            return
+        self._log(logging.INFO, "El proyecto usa %d variables que no tenían "
+                  "MonitoredItem: se rehace la subscription para dárselo.", ganan)
+        await self._suscribir()
+
+    def _arrancar_sondeo(self) -> None:
+        """Lanza la lectura por turnos si hay variables fuera de la subscription."""
+        if self._tarea_sondeo is not None and not self._tarea_sondeo.done():
+            return
+        if not (self._rapidos or self._lentos):
+            return                  # todo cabe en la subscription
+        if getattr(self._driver, "read_tags", None) is None:
+            return
+        self._tarea_sondeo = asyncio.create_task(self._sondear())
+
+    async def _parar_sondeo(self) -> None:
+        tarea, self._tarea_sondeo = self._tarea_sondeo, None
+        if tarea is None:
+            return
+        tarea.cancel()
+        try:
+            await tarea
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            self._log(logging.DEBUG, "La lectura por turnos acabó con: %s", exc)
+
+    async def _sondear(self) -> None:
+        """
+        LECTURA POR TURNOS de las variables que no caben en la subscription.
+
+        POR QUÉ EXISTE. Una CPU 1511/1513 admite 1.000 MonitoredItems; un
+        programa de 5.500 variables deja 4.500 fuera. Antes las cubría la
+        lectura de contraste: cada 5 s, TODAS de golpe (22 peticiones
+        seguidas). Un cambio tardaba hasta 5 s —más lo que tardase la CPU en
+        contestar a la ráfaga— y daba igual que la variable estuviera en la
+        pantalla del operario o no la usara nadie.
+
+        QUÉ HACE. Un ciclo cada `poll_interval_ms` (1 s):
+          1. lee TODAS las «rápidas»: variables que el proyecto usa y que se
+             quedaron sin MonitoredItem;
+          2. lee una TANDA de las «lentas» (las que nadie usa), del tamaño
+             justo para dar la vuelta completa cada `poll_lento_interval_ms`
+             (5 s), sin gastar en ellas más de una parte del ciclo.
+        Solo se difunde lo que cambió.
+
+        NO AHOGA AL PLC. Si leer tarda más de lo previsto (CPU pequeña,
+        carga de comunicación alta), el ciclo se alarga solo: después de
+        cada tanda descansa al menos lo mismo que tardó en leerla. Nunca se
+        pasa más de la mitad del tiempo pidiendo cosas.
+        """
+        intervalo = max(0.1, self._settings.poll_interval_ms / 1000.0)
+        vuelta = max(intervalo, self._settings.poll_lento_interval_ms / 1000.0)
+        ultimo_inicio = 0.0
+        while self._running:
+            inicio = time.monotonic()
+            if ultimo_inicio:
+                ciclo = inicio - ultimo_inicio
+                self._ciclo_sondeo_s = (ciclo if not self._ciclo_sondeo_s
+                                        else 0.7 * self._ciclo_sondeo_s + 0.3 * ciclo)
+            ultimo_inicio = inicio
+            leyo = False
+            try:
+                if (self._rapidos or self._lentos) and self._en_linea():
+                    leyo = True
+                    rapidos = list(self._rapidos)
+                    for i in range(0, len(rapidos), LOTE_SONDEO):
+                        await self._leer_y_difundir(rapidos[i:i + LOTE_SONDEO])
+
+                    lentos = self._lentos
+                    if lentos:
+                        cuota = max(1, math.ceil(len(lentos) * intervalo / vuelta))
+                        limite = time.monotonic() + intervalo * PARTE_LENTAS
+                        while cuota > 0:
+                            if self._pos_lentos >= len(lentos):
+                                ahora = time.monotonic()
+                                self._vuelta_lentas_s = ahora - self._inicio_vuelta_lentas
+                                self._inicio_vuelta_lentas = ahora
+                                self._pos_lentos = 0
+                            n = min(cuota, LOTE_SONDEO,
+                                    len(lentos) - self._pos_lentos)
+                            tanda = lentos[self._pos_lentos:self._pos_lentos + n]
+                            await self._leer_y_difundir(tanda)
+                            # `_repartir` pudo cambiar la lista entre tanto.
+                            if lentos is not self._lentos:
+                                break
+                            self._pos_lentos += n
+                            cuota -= n
+                            if time.monotonic() >= limite:
+                                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._log(logging.DEBUG, "Lectura por turnos: %s", exc)
+            duracion = time.monotonic() - inicio
+            pausa = max(intervalo - duracion, duracion if leyo else 0.0, 0.05)
+            await asyncio.sleep(pausa)
+
+    async def _leer_y_difundir(self, tags: List[TagInfo]) -> int:
+        """Lee un lote AHORA y difunde lo que haya cambiado. Devuelve cuántos."""
+        if not tags:
+            return 0
+        pedido = time.monotonic()
+        leidos = await self._driver.read_tags([t.node_id for t in tags])
+        cambios = 0
+        for info, tv in zip(tags, leidos):
+            if tv is None:
+                continue
+            nombre = info.full_name
+            previo = self._snapshot.get(nombre)
+            if previo is not None and previo.value == tv.value:
+                continue
+            # Llegó algo más nuevo mientras esta lectura estaba en camino
+            # (una escritura desde aquí, o la subscription): gana eso.
+            if (self._ultima_escritura.get(nombre, 0.0) >= pedido
+                    or self._ultimo_sub_tag.get(nombre, 0.0) >= pedido):
+                continue
+            cambios += 1
+            await self._difundir_valor(tv)
+        return cambios
 
     async def _vigilar_conexion(self) -> None:
         """
@@ -560,6 +986,7 @@ class SubscriptionHandler:
 
             if not alive:
                 self.estado_conexion = "reconectando"
+                self.fase = ""
                 self._log(logging.WARNING,
                           "Watchdog: conexión perdida, se forzará reconexión.")
                 self._avisado_conectado = True  # el aviso sale siempre aquí
@@ -568,6 +995,8 @@ class SubscriptionHandler:
 
             # La sesión vive. ¿Y la subscription? Ver `_reconciliar`.
             await self._reconciliar()
+            # ¿Y sigue siendo ese el mejor reparto de las variables?
+            await self._revisar_prioridad()
 
     async def _reconciliar(self) -> None:
         """
@@ -585,20 +1014,33 @@ class SubscriptionHandler:
         abrir el programa crea una subscription nueva.
 
         QUÉ HACE. En cada vuelta del watchdog (`healthcheck_interval`, 5 s)
-        lee TODOS los tags con una petición en bloque y difunde los que no
-        coincidan con el snapshot. Con la subscription sana no encuentra nada
-        (o encuentra el cambio de hace un instante, que llega dos veces: sin
-        consecuencias, el snapshot y las vistas son idempotentes). Con la
-        subscription muda, un cambio tarda como mucho 5 s en verse en vez de
-        no verse nunca. Y si acumula DOS cambios que solo vio la lectura
-        directa sin que la subscription haya entregado nada entre medias —o
-        el driver avisa de que el servidor la dio por muerta—, la recrea sin
-        tirar la conexión ni el snapshot. Un solo cambio no basta: puede ser
-        la carrera normal de un cambio hecho justo antes de leer, que la
-        subscription trae un instante después (y ese dato reinicia la cuenta).
+        lee con una petición en bloque los tags QUE ESTÁN EN LA SUBSCRIPTION
+        y difunde los que no coincidan con el snapshot. (Los que no caben en
+        ella —tope de MonitoredItems de la CPU— no son asunto de esta red:
+        los lee `_sondear`, por turnos y más a menudo.) Con la subscription
+        sana no encuentra nada (o encuentra el cambio de hace un instante,
+        que llega dos veces: sin consecuencias, el snapshot y las vistas son
+        idempotentes). Con la subscription muda, un cambio tarda como mucho
+        5 s en verse en vez de no verse nunca.
 
-        COSTE. Una petición `Read` cada 5 s por PLC. Para 200 tags en un
-        S7-1500 son unos milisegundos; no compite con la subscription.
+        CUÁNDO LA RECREA. Cuando el driver avisa de que el servidor la dio
+        por muerta, o cuando hay PRUEBA de que no entrega: un cambio que la
+        lectura directa vio en una vuelta y que, una vuelta entera después
+        (5 s, varias veces lo que tarda en publicar), la subscription sigue
+        sin haber traído. Hacen falta dos de esos.
+
+        Antes bastaba con que la lectura viera dos tags distintos del
+        snapshot, y eso, en una planta en marcha, pasa SIEMPRE: una
+        temperatura o un temporizador cambian entre que el servidor los
+        publica y que aquí se leen. Resultado: la subscription se borraba y
+        se volvía a crear cada 5 s —con miles de variables, miles de items
+        pedidos y rechazados cada vez—, que es justo lo que Siemens pide no
+        hacer y lo que tenía al PLC contestando tarde a todo. Y si recrearla
+        no arregla nada (señales que parpadean más rápido que el muestreo
+        dan esa misma «prueba»), esas señales dejan de contar y la espera
+        entre intentos se dobla.
+
+        COSTE. Una petición `Read` por cada 250 tags monitorizados, cada 5 s.
         """
         # Un driver mínimo (pruebas, un protocolo futuro) puede no tener
         # lectura en bloque: entonces no hay contraste y se sigue como antes.
@@ -610,46 +1052,86 @@ class SubscriptionHandler:
         entrego_desde_la_ultima = self._ultimo_dato_sub >= self._ultima_vuelta
         self._ultima_vuelta = inicio
 
-        try:
-            leidos = await leer([t.node_id for t in self._tags])
-        except Exception as exc:  # noqa: BLE001
-            # Sin lectura no hay contraste; el watchdog de sesión ya decidirá
-            # si la conexión está viva.
-            self._log(logging.DEBUG, "Reconciliación sin lectura: %s", exc)
-            return
+        # Con lectura por turnos en marcha, aquí solo se contrasta lo que
+        # está en la subscription; sin ella, todo, como siempre.
+        tags = (self._monitorizados if (self._rapidos or self._lentos)
+                else self._tags)
+
+        leidos: List[Optional[TagValue]] = []
+        if tags:
+            try:
+                leidos = await leer([t.node_id for t in tags])
+            except Exception as exc:  # noqa: BLE001
+                # Sin lectura no hay contraste; el watchdog de sesión ya
+                # decidirá si la conexión está viva.
+                self._log(logging.DEBUG, "Reconciliación sin lectura: %s", exc)
+                return
 
         diferencias = 0
-        for info, tv in zip(self._tags, leidos):
+        vistos: Dict[str, float] = {}
+        for info, tv in zip(tags, leidos):
             if tv is None:
                 continue
-            previo = self._snapshot.get(info.full_name)
+            nombre = info.full_name
+            previo = self._snapshot.get(nombre)
             if previo is not None and previo.value == tv.value:
                 continue
+            # La subscription (o una escritura) trajo algo de este tag
+            # DESPUÉS de pedir la lectura: eso es más nuevo que lo leído.
+            if (self._ultimo_sub_tag.get(nombre, 0.0) >= inicio
+                    or self._ultima_escritura.get(nombre, 0.0) >= inicio):
+                continue
             diferencias += 1
+            vistos[nombre] = inicio
             await self._difundir_valor(tv)
 
         if diferencias:
-            self._log(logging.INFO,
-                      "Reconciliación: %d tag(s) habían cambiado sin pasar "
-                      "por la subscription.", diferencias)
+            self._log(logging.DEBUG,
+                      "Reconciliación: %d tag(s) cambiaron antes de que la "
+                      "subscription los trajera.", diferencias)
 
-        # ¿Hay que recrear la subscription?
+        # ¿Trajo después la subscription lo que la vuelta ANTERIOR vio antes
+        # que ella? Lo que siga sin llegar es un cambio que se perdió.
+        perdidos = [n for n, t in self._sospechosos.items()
+                    if self._ultimo_sub_tag.get(n, 0.0) < t]
+        self._sospechosos = vistos
+        # Los que ya motivaron una recreación y siguen igual después de
+        # ella no prueban nada: recrear no es lo que necesitan.
+        self._no_cuentan.update(n for n in perdidos if n in self._culpables)
+        perdidos = [n for n in perdidos if n not in self._no_cuentan]
+
         viva = getattr(self._driver, "subscription_viva", lambda: True)()
         if entrego_desde_la_ultima:
             self._cambios_sin_sub = 0
-        self._cambios_sin_sub += diferencias
+            self._perdidos_acumulados = set()
+        self._cambios_sin_sub += len(perdidos)
+        self._perdidos_acumulados.update(perdidos)
+        if perdidos:
+            self._rondas_limpias = 0
+        else:
+            self._rondas_limpias += 1
+            if self._rondas_limpias >= 12:
+                # Un minuto sin perder nada: la subscription está sana.
+                self._espera_recreo = RECREO_ESPERA_INICIAL_S
 
         if viva and self._cambios_sin_sub < 2:
+            return
+        if viva and inicio - self._ultima_subscription < self._espera_recreo:
             return
 
         self._log(logging.WARNING,
                   "La subscription no entrega cambios (%s). Se recrea.",
                   "el servidor la dio por caducada" if not viva
                   else f"{self._cambios_sin_sub} cambios que solo vio la "
-                       f"lectura directa")
+                       f"lectura directa: "
+                       f"{', '.join(sorted(self._perdidos_acumulados)[:3])}")
         self._cambios_sin_sub = 0
+        if viva:
+            self._culpables = set(self._perdidos_acumulados)
+            self._espera_recreo = min(self._espera_recreo * 2,
+                                      RECREO_ESPERA_MAXIMA_S)
+        self._perdidos_acumulados = set()
         # Si recrearla falla, la excepción sube al supervisor, que reconecta
         # entero con backoff: es justo el caso en el que la sesión tampoco
         # está bien.
-        await self._driver.subscribe(self._tags, self.on_data_change)
-        self._ultimo_dato_sub = time.monotonic()
+        await self._suscribir()

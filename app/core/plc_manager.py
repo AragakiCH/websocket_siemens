@@ -197,6 +197,11 @@ class PlcManager:
 
         self._tags_store = TagsStore()
 
+        # Qué variables de cada PLC usa el proyecto (pantallas, alarmas,
+        # histórico). Lo pone `main.py` con `usar_tags_en_uso`; sin él no hay
+        # preferencias y cada PLC reparte en el orden de su browse.
+        self._tags_en_uso = None
+
     def _persistir(self) -> None:
         """Vuelca a disco los PLCs gestionados actualmente."""
         self._store.guardar(list(self._endpoints.values()))
@@ -346,6 +351,8 @@ class PlcManager:
             # vistas ya abiertas (ver SubscriptionHandler._conectar_y_suscribir).
             snapshot_global=self.build_snapshot_message,
             tags_store=self._tags_store,
+            # Para repartir los MonitoredItems cuando no caben todos.
+            prioridad=self.tags_en_uso_de,
         )
         self._handlers[plc_id] = handler
         self._endpoints[plc_id] = ep
@@ -604,6 +611,20 @@ class PlcManager:
         pueden escribir (ver `escribir_tags`).
         """
         self._constantes = store
+
+    def usar_tags_en_uso(self, tags_en_uso) -> None:
+        """
+        Le dice al gestor quién sabe qué variables usa el proyecto (ver
+        app/core/tags_en_uso.py). Con un programa de miles de variables, es
+        lo que decide cuáles van en tiempo real y cuáles se leen por turnos.
+        """
+        self._tags_en_uso = tags_en_uso
+
+    def tags_en_uso_de(self, plc_id: str):
+        """Nombres de tag de ese PLC que el proyecto referencia (o vacío)."""
+        if self._tags_en_uso is None:
+            return frozenset()
+        return self._tags_en_uso.de_plc(plc_id)
 
     # ------------------------------------------------------------------ #
     # Para exportar / importar proyectos (ver app/api/intercambio.py)

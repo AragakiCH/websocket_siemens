@@ -1,0 +1,741 @@
+# -*- coding: utf-8 -*-
+"""
+probar_plc_grande.py
+====================
+Comprueba que Psi Core aguanta un PLC con MILES de variables por OPC UA: que
+las descubre en segundos, que no ahoga al PLC y que un cambio llega rápido
+a las variables que el proyecto usa.
+
+    python tools/probar_plc_grande.py
+    python tools/probar_plc_grande.py descubrimiento     # solo una parte:
+                                                         # descubrimiento | handler | otros
+
+No toca tu .env, tu base ni tus PLCs: levanta un S7-1500 simulado
+(`tools/plc_simulado.py`) en 127.0.0.1 y habla con él usando el driver y el
+SubscriptionHandler de verdad. Entera tarda unos cuatro minutos.
+
+Lo que verifica:
+
+  1. Descubrimiento EN BLOQUE  · mismo catálogo, variable a variable y en el
+                                 mismo orden, que el recorrido nodo a nodo
+                                 de siempre — con una fracción de las
+                                 peticiones.
+  2. Servidores difíciles      · continuation points, límites por petición,
+                                 uno que no respeta la máscara del Browse y
+                                 uno que corta la conexión ante los lotes.
+  3. Arranque                  · las variables salen a las vistas en cuanto
+                                 se descubren, antes de suscribir.
+  4. Reparto                   · los MonitoredItems (la CPU tiene un tope)
+                                 van a las variables que el proyecto USA,
+                                 aunque estén al final del programa.
+  5. Sin recrear               · con la planta en marcha, la subscription NO
+                                 se borra y se vuelve a crear cada 5 s.
+  6. Lectura por turnos        · lo que no cabe en la subscription se lee
+                                 por turnos y con lectura registrada; lo que
+                                 se usa, cada segundo.
+  7. Subscription muda         · si de verdad deja de entregar, los cambios
+                                 siguen llegando y se recrea.
+  8. Escritura                 · un valor escrito no «rebota» al anterior.
+  9. NaN                       · un REAL sin valor no deja la vista vacía.
+ 10. Otros drivers             · un driver sin tope de items se comporta
+                                 como siempre (y tampoco recrea sin motivo).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Dict, List, Optional
+
+RAIZ = Path(__file__).resolve().parent.parent
+PUERTO_BASE = 48480
+
+VERDE, ROJO, AMARILLO, GRIS, FIN = (
+    "\033[92m", "\033[91m", "\033[93m", "\033[90m", "\033[0m")
+_fallos = 0
+
+
+def ck(desc: str, cond: bool, extra: str = "") -> None:
+    global _fallos
+    if cond:
+        print(f"  {VERDE}✓{FIN} {desc}" + (f" {GRIS}{extra}{FIN}" if extra else ""))
+    else:
+        _fallos += 1
+        print(f"  {ROJO}✗ {desc}{FIN}" + (f" {ROJO}{extra}{FIN}" if extra else ""))
+
+
+def titulo(t: str) -> None:
+    print(f"\n{AMARILLO}{t}{FIN}")
+
+
+# ====================================================================== #
+# Entorno aislado: ni el .env del proyecto ni variables PLC_* del equipo
+# ====================================================================== #
+_TMP = tempfile.mkdtemp(prefix="psi_plc_grande_")
+for _clave in [k for k in os.environ if k.upper().startswith("PLC_")]:
+    os.environ.pop(_clave)
+os.environ["PLC_DATOS_DIR"] = str(Path(_TMP) / "datos")
+os.chdir(_TMP)
+sys.path.insert(0, str(RAIZ))
+
+from asyncua import Client, ua  # noqa: E402
+
+from app.config.settings import Settings  # noqa: E402
+from app.core import subscription_handler as sh  # noqa: E402
+from app.core.connection_manager import a_json  # noqa: E402
+from app.core.subscription_handler import SubscriptionHandler  # noqa: E402
+from app.core.tags_en_uso import TagsEnUso, claves_en  # noqa: E402
+from app.drivers.opcua_driver import OpcUaDriver  # noqa: E402
+from app.drivers.plc_driver import PlcDriver, TagInfo, TagValue  # noqa: E402
+
+
+# ====================================================================== #
+# El PLC simulado
+# ====================================================================== #
+_simuladores: List[subprocess.Popen] = []
+
+
+def lanzar_sim(puerto: int, *args: str) -> subprocess.Popen:
+    salida = open(Path(_TMP) / f"sim_{puerto}.log", "w", encoding="utf-8")
+    p = subprocess.Popen(
+        [sys.executable, str(RAIZ / "tools" / "plc_simulado.py"),
+         "--puerto", str(puerto), *args],
+        stdout=salida, stderr=subprocess.STDOUT, cwd=_TMP)
+    _simuladores.append(p)
+    ruta = Path(_TMP) / f"sim_{puerto}.log"
+    for _ in range(240):
+        if p.poll() is not None:
+            print(f"{ROJO}El PLC simulado no arrancó:{FIN}")
+            print(ruta.read_text("utf-8", errors="replace")[-2000:])
+            sys.exit(1)
+        if "LISTO" in ruta.read_text("utf-8", errors="replace"):
+            return p
+        time.sleep(0.25)
+    print(f"{ROJO}El PLC simulado no respondió a tiempo.{FIN}")
+    sys.exit(1)
+
+
+def parar_sim(p: subprocess.Popen) -> None:
+    try:
+        p.terminate()
+        p.wait(timeout=10)
+    except Exception:  # noqa: BLE001
+        try:
+            p.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def ctl(puerto: int, orden: str = "stats") -> dict:
+    r, w = await asyncio.open_connection("127.0.0.1", puerto + 1)
+    w.write((orden + "\n").encode())
+    await w.drain()
+    datos = json.loads(await r.readline())
+    w.close()
+    return datos
+
+
+def resta(a: dict, b: dict) -> dict:
+    return {k: a.get(k, 0) - b.get(k, 0) for k in a}
+
+
+# ====================================================================== #
+# Un ConnectionManager de mentira: apunta lo que se difunde
+# ====================================================================== #
+class Manager:
+    def __init__(self) -> None:
+        self.eventos: List[tuple] = []          # (cuando, tipo, a, b)
+        self.ultimo_snapshot: Optional[dict] = None
+        self.por_tag: Dict[str, list] = {}      # tag -> [(cuando, valor)]
+        self._esperas: Dict[tuple, asyncio.Future] = {}
+
+    async def broadcast(self, m: dict) -> None:
+        t = time.monotonic()
+        tipo = m.get("type")
+        if tipo == "snapshot":
+            self.ultimo_snapshot = m
+            self.eventos.append((t, "snapshot", len(m.get("tags") or {}), None))
+        elif tipo == "status":
+            self.eventos.append((t, "status", m.get("status"), None))
+        elif m.get("tag") is not None:
+            v = m.get("value")
+            self.por_tag.setdefault(m["tag"], []).append((t, v))
+            if isinstance(v, (bool, int, float, str)) or v is None:
+                f = self._esperas.pop((m["tag"], v), None)
+                if f is not None and not f.done():
+                    f.set_result(t)
+
+    def esperar(self, tag: str, valor) -> asyncio.Future:
+        f = asyncio.get_running_loop().create_future()
+        self._esperas[(tag, valor)] = f
+        return f
+
+
+def ajustes(puerto: int, **extra) -> Settings:
+    base = {"opcua_endpoint": f"opc.tcp://127.0.0.1:{puerto}",
+            "healthcheck_interval": 2.0, "reconnect_initial_delay": 1.0}
+    base.update(extra)
+    return Settings().model_copy(update=base)
+
+
+def crear_handler(puerto: int, usados: Optional[set] = None, **extra):
+    s = ajustes(puerto, **extra)
+    drv = OpcUaDriver(s)
+    man = Manager()
+    caja: dict = {}
+
+    def snapshot():
+        return {"type": "snapshot", "tags": caja["h"].snapshot_entries()}
+
+    h = SubscriptionHandler(
+        drv, man, s, plc_id="sim", endpoint=s.opcua_endpoint,
+        snapshot_global=snapshot,
+        prioridad=(lambda _plc: usados) if usados is not None else None)
+    caja["h"] = h
+    return h, drv, man
+
+
+async def esperar_conectado(h, man: Manager, limite: float = 90.0) -> float:
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < limite:
+        if any(e[1] == "status" and e[2] == "conectado" for e in man.eventos):
+            return time.monotonic() - t0
+        await asyncio.sleep(0.05)
+    return -1.0
+
+
+async def escribir_y_medir(inyector: Client, man: Manager, tag: TagInfo,
+                           valor: int, limite: float) -> float:
+    """Cambia el tag «desde el PLC» y mide cuánto tarda en difundirse."""
+    f = man.esperar(tag.full_name, valor)
+    await inyector.get_node(tag.node_id).write_value(
+        ua.DataValue(ua.Variant(valor, ua.VariantType.Int16)))
+    t = time.monotonic()
+    try:
+        return (await asyncio.wait_for(f, limite)) - t
+    except asyncio.TimeoutError:
+        return float("inf")
+
+
+def como_tuplas(tags: List[TagInfo]) -> list:
+    return [(t.name, t.full_name, t.node_id, t.data_type, t.db_name) for t in tags]
+
+
+# ====================================================================== #
+# 1 y 2 · Descubrimiento
+# ====================================================================== #
+async def descubrir(puerto: int, en_bloque: bool):
+    s = ajustes(puerto, browse_en_bloque=en_bloque)
+    d = OpcUaDriver(s)
+    await d.connect()
+    await ctl(puerto, "reset")
+    t = time.monotonic()
+    tags = await d.browse_tags()
+    dt = time.monotonic() - t
+    st = await ctl(puerto)
+    valores = d.tomar_valores_iniciales()
+    leidos = await d.read_tags([x.node_id for x in tags])
+    modo = d.modo_browse
+    await d.disconnect()
+    return tags, dt, st, valores, leidos, modo
+
+
+async def prueba_descubrimiento() -> list:
+    titulo("1 · Descubrimiento en bloque = recorrido nodo a nodo")
+    puerto = PUERTO_BASE
+    sim = lanzar_sim(puerto, "--tags", "400", "--latencia-ms", "0",
+                     "--tope-items", "0", "--actividad", "0")
+    try:
+        nuevo = await descubrir(puerto, True)
+        viejo = await descubrir(puerto, False)
+    finally:
+        parar_sim(sim)
+    a, b = como_tuplas(nuevo[0]), como_tuplas(viejo[0])
+    ck("se usó el descubrimiento en bloque", nuevo[5] == "en bloque", nuevo[5])
+    ck("mismo catálogo, en el mismo orden", a == b,
+       f"{len(a)} variables" if a == b else f"{len(a)} frente a {len(b)}")
+    pn, pv = nuevo[2].get("peticiones", 0), viejo[2].get("peticiones", 1)
+    ck("con una fracción de las peticiones", pn * 10 < pv,
+       f"{pn} frente a {pv} ({pv / max(pn, 1):.0f} veces menos)")
+    tipos = {t.full_name: t.data_type for t in nuevo[0]}
+    nombres = set(tipos)
+    ck("array → una variable con su tamaño",
+       any(k.endswith(".Hist") and v == "Int16[10]" for k, v in tipos.items()))
+    ck("array de UDT decodificable → una variable",
+       any(k.endswith(".Recetas") and v == "UDT_Tipo00[3]" for k, v in tipos.items()))
+    ck("tipo propio del S7 por su nombre (TIME)",
+       any(k.endswith(".T_Marcha") and v == "TIME" for k, v in tipos.items()))
+    ck("miembros de struct, también anidados",
+       any(".N43.:12/0" in k for k in nombres)
+       and any(k.endswith(".Estado.Sub.Paso") for k in nombres))
+    ck("struct sin miembros e Icon, fuera",
+       not any(k.endswith(".Opaco") or k.endswith(".Icon") for k in nombres))
+    ck("trae de paso el valor inicial de cada variable",
+       len(nuevo[3]) >= len(a) - 1, f"{len(nuevo[3])} de {len(a)}")
+    distintos = sum(1 for t, lv in zip(nuevo[0], nuevo[4])
+                    if lv is not None and t.full_name in nuevo[3]
+                    and nuevo[3][t.full_name].value != lv.value)
+    ck("y coincide con una lectura directa", distintos == 0, f"{distintos} distintos")
+    nan = [k for k in nombres if k.endswith(".NoNumero")]
+    ck("un REAL que vale NaN queda sin valor (no como NaN)",
+       bool(nan) and nuevo[3][nan[0]].value is None)
+    return b
+
+
+async def prueba_variantes(referencia: list) -> None:
+    titulo("2 · Servidores difíciles (mismo catálogo en todos)")
+    casos = [
+        ("continuation points (7 referencias por respuesta)",
+         ["--max-refs", "7"]),
+        ("y solo 2 continuation points a la vez",
+         ["--max-refs", "7", "--max-cp", "2"]),
+        ("límite de 10 nodos por Browse y 60 por Read",
+         ["--max-nodos-browse", "10", "--max-nodos-read", "60"]),
+        ("servidor que no respeta la máscara del Browse",
+         ["--sin-mascara"]),
+    ]
+    for i, (nombre, args) in enumerate(casos, start=1):
+        puerto = PUERTO_BASE + 10 * i
+        sim = lanzar_sim(puerto, "--tags", "400", "--latencia-ms", "0",
+                         "--tope-items", "0", "--actividad", "0", *args)
+        try:
+            r = await descubrir(puerto, True)
+        finally:
+            parar_sim(sim)
+        ck(nombre, r[5] == "en bloque" and como_tuplas(r[0]) == referencia,
+           f"{r[2].get('peticiones', 0)} peticiones")
+
+
+async def prueba_corte(referencia: list) -> None:
+    titulo("2b · Un servidor que corta la conexión ante peticiones por lotes")
+    puerto = PUERTO_BASE + 60
+    sim = lanzar_sim(puerto, "--tags", "400", "--latencia-ms", "0",
+                     "--tope-items", "0", "--actividad", "0", "--corta-en-bloque")
+    h, drv, man = crear_handler(puerto)
+    try:
+        await h.start()
+        seg = await esperar_conectado(h, man, 90)
+        st = await ctl(puerto)
+        ck("no se queda reintentando lo mismo: a la tercera va nodo a nodo",
+           seg >= 0 and drv.modo_browse == "nodo a nodo"
+           and st.get("cortes", 0) == 2,
+           f"{seg:.1f} s, {st.get('cortes', 0)} cortes")
+        ck("y el catálogo es el de siempre", como_tuplas(h.catalogo()) == referencia)
+    finally:
+        await h.stop()
+        parar_sim(sim)
+
+
+# ====================================================================== #
+# 3 a 9 · El handler entero contra un programa grande
+# ====================================================================== #
+async def prueba_handler() -> None:
+    puerto = PUERTO_BASE + 100
+    tope = 300
+    sim = lanzar_sim(puerto, "--tags", "1500", "--latencia-ms", "2",
+                     "--latencia-item-us", "40", "--latencia-item-reg-us", "10",
+                     "--tope-items", str(tope), "--actividad", "80",
+                     "--periodo-actividad", "0.5")
+    inyector = Client(url=f"opc.tcp://127.0.0.1:{puerto}")
+    await inyector.connect()
+    h = None
+    try:
+        # -------------------------------------------------------------- #
+        titulo("3 · Arranque con 1.500 variables y tope de 300 items")
+        usados: set = set()
+        h, drv, man = crear_handler(puerto, usados)
+
+        # «El proyecto usa» 200 variables del FINAL del programa: con el
+        # reparto de antes (orden del browse) ninguna tendría item.
+        original = h._consultar_prioridad
+
+        def consultar():
+            if not usados and h.num_tags():
+                usados.update(t.full_name for t in h.catalogo()[-200:])
+            return original()
+        h._consultar_prioridad = consultar
+
+        await ctl(puerto, "reset")
+        await h.start()
+        seg = await esperar_conectado(h, man)
+        st0 = await ctl(puerto)
+        n = h.num_tags()
+        ck("conecta", seg >= 0, f"{seg:.1f} s, {n} variables")
+        ck("menos de una petición por variable",
+           0 < st0.get("peticiones", 0) < n,
+           f"{st0.get('peticiones', 0)} peticiones (nodo a nodo serían unas {8 * n})")
+        primero = next((i for i, e in enumerate(man.eventos)
+                        if e[1] == "snapshot" and e[2] >= n), None)
+        estado = next((i for i, e in enumerate(man.eventos)
+                       if e[1] == "status" and e[2] == "conectado"), None)
+        ck("las variables salen a las vistas antes de terminar de conectar",
+           primero is not None and estado is not None and primero < estado)
+        snap = man.ultimo_snapshot or {}
+        con_valor = sum(1 for e in (snap.get("tags") or {}).values()
+                        if e.get("value") is not None)
+        ck("y salen con su valor", con_valor >= n - 5, f"{con_valor} de {n}")
+        ck("un solo snapshot para todo el arranque",
+           sum(1 for e in man.eventos if e[1] == "snapshot") == 1)
+        texto = a_json(snap)
+
+        def estricto(c):
+            raise ValueError(c)
+        try:
+            json.loads(texto, parse_constant=estricto)
+            valido = True
+        except ValueError:
+            valido = False
+        ck("9 · el snapshot es JSON válido aunque haya un REAL con NaN", valido)
+
+        # -------------------------------------------------------------- #
+        titulo("4 · Reparto: los items, para lo que el proyecto usa")
+        salud = h.health()
+        fuera = drv.sin_monitorizar
+        ck("la CPU dejó fuera lo que no cabe", len(fuera) == n - tope,
+           f"{len(fuera)} fuera, tope {drv.tope_items}")
+        ck("dejó de pedir items en cuanto dijo «no caben más»",
+           st0.get("CreateMonitoredItems", 0) == 1
+           and st0.get("items_rechazados", 0) < 500,
+           f"{st0.get('CreateMonitoredItems', 0)} petición(es)")
+        ck("las 200 que se usan (al final del programa) están en la subscription",
+           len(usados) == 200 and not (usados & set(fuera)))
+        ck("el estado lo cuenta",
+           salud["fase"] == "en_linea" and salud["en_uso"] == 200
+           and salud["sondeo"]["rapidas"] == 0
+           and salud["sondeo"]["lentas"] == len(fuera), str(salud["sondeo"]))
+
+        # -------------------------------------------------------------- #
+        titulo("5 · Con la planta en marcha, la subscription no se recrea")
+        antes = await ctl(puerto)
+        await asyncio.sleep(11)
+        d = resta(await ctl(puerto), antes)
+        ck("ni un MonitoredItem creado de más en 11 s (5 vueltas de contraste)",
+           d.get("items_creados", 0) == 0 and d.get("CreateMonitoredItems", 0) == 0,
+           f"{d.get('cambios_planta', 0)} cambios de planta entre tanto")
+
+        titulo("6 · Lectura por turnos")
+        ck("lo que no cabe se lee con lectura REGISTRADA",
+           d.get("Read_items_registrados", 0) > 0.9 * max(d.get("Read_items", 1), 1),
+           f"{d.get('Read_items_registrados', 0)} de {d.get('Read_items', 0)} nodos")
+        ck("a ritmo constante, no a ráfagas",
+           0 < d.get("Read", 0) <= 11 * 12, f"{d.get('Read', 0) / 11:.1f} peticiones/s")
+        salud = h.health()
+        ck("la vuelta a las que nadie usa dura lo configurado (5 s)",
+           3500 <= salud["sondeo"]["vuelta_lentas_ms"] <= 7000,
+           f"{salud['sondeo']['vuelta_lentas_ms']} ms")
+
+        cat = h.catalogo()
+        cods = [t for t in cat if t.name == "Codigo"]
+        usada = [t for t in cods if t.full_name in usados][-1]
+        sin_uso = [t for t in cods if t.full_name in fuera][len(cods) // 4]
+        lat = await escribir_y_medir(inyector, man, usada, 30001, 10)
+        ck("cambio en una variable EN USO del final del programa", lat < 2.0,
+           f"{lat:.2f} s (tiempo real)")
+        lat = await escribir_y_medir(inyector, man, sin_uso, 30002, 15)
+        ck("cambio en una variable que nadie usa", lat < 8.0,
+           f"{lat:.2f} s (por turnos)")
+
+        # -------------------------------------------------------------- #
+        titulo("8 · Escritura desde Psi Core")
+        f = man.esperar(sin_uso.full_name, 12345)
+        await h.escribir(sin_uso.node_id, 12345)
+        try:
+            await asyncio.wait_for(f, 3)
+            llego = True
+        except asyncio.TimeoutError:
+            llego = False
+        await asyncio.sleep(3)
+        valores = [v for _t, v in man.por_tag.get(sin_uso.full_name, [])]
+        ck("el valor escrito se difunde al momento", llego)
+        ck("y no «rebota» al anterior", bool(valores) and valores[-1] == 12345,
+           str(valores[-4:]))
+
+        # -------------------------------------------------------------- #
+        titulo("7 · Subscription muda de verdad")
+        sh.RECREO_ESPERA_INICIAL_S = 3.0
+        h._espera_recreo = 3.0
+        antes = await ctl(puerto)
+        await ctl(puerto, "mudo")
+        otra = [t for t in cods if t.full_name in usados][-3]
+        lat_a = await escribir_y_medir(inyector, man, usada, 30011, 12)
+        lat_b = await escribir_y_medir(inyector, man, otra, 30012, 12)
+        ck("los cambios siguen llegando (por la lectura de contraste)",
+           lat_a < 6 and lat_b < 6, f"{lat_a:.1f} s y {lat_b:.1f} s")
+        recreada = False
+        for _ in range(60):
+            await asyncio.sleep(0.5)
+            if resta(await ctl(puerto), antes).get("items_creados", 0) >= tope:
+                recreada = True
+                break
+        ck("y la subscription se recrea sola", recreada)
+        await asyncio.sleep(1.0)
+        lat = await escribir_y_medir(inyector, man, usada, 30013, 10)
+        ck("después vuelve a entregar en tiempo real", lat < 2.0, f"{lat:.2f} s")
+
+        # Dos señales que la subscription no trae nunca, cambiando sin parar
+        # (lo que pasa con un bit que parpadea más rápido que el muestreo).
+        # Antes eso era recrear la subscription cada 5 s para siempre.
+        sordas = [t for t in cods if t.full_name in usados][-5:-3]
+        for t in sordas:
+            await ctl(puerto, "sordo " + t.node_id)
+        antes = await ctl(puerto)
+
+        async def parpadear():
+            v = 20000
+            while True:
+                v += 1
+                for t in sordas:
+                    await inyector.get_node(t.node_id).write_value(
+                        ua.DataValue(ua.Variant(v, ua.VariantType.Int16)))
+                await asyncio.sleep(0.7)
+        tarea = asyncio.create_task(parpadear())
+        await asyncio.sleep(40)
+        tarea.cancel()
+        try:
+            await tarea
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+        await asyncio.sleep(2.5)
+        d = resta(await ctl(puerto), antes)
+        veces = d.get("items_creados", 0) / tope
+        ck("señales que parpadean más rápido que el muestreo: se recrea UNA "
+           "vez, no sin parar", len(sordas) == 2 and veces == 1,
+           f"{veces:g} recreación(es) en 40 s")
+        ultimos = [v for _t, v in man.por_tag.get(sordas[0].full_name, [])][-1:]
+        ck("y sus valores siguen llegando por la lectura de contraste",
+           bool(ultimos) and ultimos[0] > 20040, str(ultimos))
+        sh.RECREO_ESPERA_INICIAL_S = 60.0
+        await h.stop()
+        h = None
+
+        # -------------------------------------------------------------- #
+        titulo("4b · El proyecto usa MÁS variables de las que caben")
+        sh.REVISION_PRIORIDAD_S = 2.0
+        usados2: set = set()
+        h, drv, man = crear_handler(puerto, usados2)
+        original2 = h._consultar_prioridad
+
+        def consultar2():
+            if not usados2 and h.num_tags():
+                usados2.update(t.full_name for t in h.catalogo()[-500:])
+            return original2()
+        h._consultar_prioridad = consultar2
+        await h.start()
+        seg = await esperar_conectado(h, man)
+        salud = h.health()
+        ck("las que no caben pasan al turno rápido",
+           seg >= 0 and salud["en_uso"] == 500
+           and salud["sondeo"]["rapidas"] == 500 - tope, str(salud["sondeo"]))
+        fuera = drv.sin_monitorizar
+        cods = [t for t in h.catalogo() if t.name == "Codigo"]
+        rapida = [t for t in cods if t.full_name in usados2 and t.full_name in fuera][0]
+        await asyncio.sleep(2.5)
+        lats = [await escribir_y_medir(inyector, man, rapida, 30020 + i, 10)
+                for i in range(3)]
+        ck("un cambio en una de ellas llega en un ciclo (1 s)", max(lats) < 2.5,
+           " ".join(f"{x:.2f}" for x in lats) + " s")
+        # Alguien enlaza un widget a una variable que nadie usaba.
+        nueva = [t for t in cods if t.full_name not in usados2
+                 and t.full_name in fuera][0]
+        usados2.add(nueva.full_name)
+        paso = False
+        for _ in range(30):
+            await asyncio.sleep(0.5)
+            if h.health()["sondeo"]["rapidas"] == 500 - tope + 1:
+                paso = True
+                break
+        ck("una variable que empieza a usarse pasa sola al turno rápido", paso)
+        await h.stop()
+        h = None
+    finally:
+        sh.RECREO_ESPERA_INICIAL_S = 60.0
+        sh.REVISION_PRIORIDAD_S = 30.0
+        if h is not None:
+            await h.stop()
+        try:
+            await inyector.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+        parar_sim(sim)
+
+
+async def prueba_sin_registro() -> None:
+    titulo("6b · Un servidor que no sabe registrar nodos (S7-1200)")
+    puerto = PUERTO_BASE + 200
+    sim = lanzar_sim(puerto, "--tags", "400", "--latencia-ms", "1",
+                     "--tope-items", "100", "--actividad", "20", "--sin-registro")
+    inyector = Client(url=f"opc.tcp://127.0.0.1:{puerto}")
+    await inyector.connect()
+    h, drv, man = crear_handler(puerto, set())
+    try:
+        await h.start()
+        seg = await esperar_conectado(h, man)
+        ck("conecta igual", seg >= 0, f"{seg:.1f} s")
+        fuera = drv.sin_monitorizar
+        tag = [t for t in h.catalogo() if t.name == "Codigo"
+               and t.full_name in fuera][-1]
+        lat = await escribir_y_medir(inyector, man, tag, 30031, 15)
+        st = await ctl(puerto)
+        ck("y lee por turnos con el NodeId normal",
+           lat < 8.0 and st.get("Read_items_registrados", 0) == 0, f"{lat:.2f} s")
+    finally:
+        await h.stop()
+        try:
+            await inyector.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+        parar_sim(sim)
+
+
+# ====================================================================== #
+# 10 · Un driver sin tope de items (S7comm, EtherNet/IP, ctrlX…)
+# ====================================================================== #
+class DriverSencillo(PlcDriver):
+    """Sondea por su cuenta, como los drivers que no son OPC UA."""
+
+    def __init__(self) -> None:
+        self.conectado = False
+        self.suscripciones = 0
+        self.lecturas_sueltas = 0
+        self.lecturas_bloque = 0
+        self._valores = {f"n{i}": i for i in range(40)}
+        self._tarea: Optional[asyncio.Task] = None
+
+    async def connect(self) -> None:
+        self.conectado = True
+
+    async def disconnect(self) -> None:
+        if self._tarea is not None:
+            self._tarea.cancel()
+            self._tarea = None
+        self.conectado = False
+
+    def is_connected(self) -> bool:
+        return self.conectado
+
+    async def browse_tags(self) -> List[TagInfo]:
+        return [TagInfo(name=k, full_name=f"DB.{k}", node_id=k, data_type="Int16",
+                        db_name="DB") for k in self._valores]
+
+    async def subscribe(self, tags, callback) -> None:
+        self.suscripciones += 1
+        if self._tarea is not None:
+            self._tarea.cancel()
+
+        async def bucle():
+            while True:
+                await asyncio.sleep(0.3)
+                # Todo cambia todo el rato: el peor caso para el contraste.
+                for k in list(self._valores)[:10]:
+                    self._valores[k] += 1
+                    await callback(self._tv(k))
+        self._tarea = asyncio.create_task(bucle())
+
+    def _tv(self, k: str) -> TagValue:
+        return TagValue(tag=f"DB.{k}", value=self._valores[k], data_type="Int16",
+                        timestamp="", node_id=k)
+
+    async def read_tag(self, node_id: str) -> TagValue:
+        self.lecturas_sueltas += 1
+        return self._tv(node_id)
+
+    async def read_tags(self, node_ids):
+        self.lecturas_bloque += 1
+        return [self._tv(k) for k in node_ids]
+
+    def soporta_escritura(self) -> bool:
+        return False
+
+
+async def prueba_otros_drivers() -> None:
+    titulo("10 · Un driver sin tope de items se comporta como siempre")
+    s = ajustes(1, healthcheck_interval=1.0)
+    drv = DriverSencillo()
+    man = Manager()
+    caja: dict = {}
+    h = SubscriptionHandler(
+        drv, man, s, plc_id="otro", endpoint="x",
+        snapshot_global=lambda: {"type": "snapshot",
+                                 "tags": caja["h"].snapshot_entries()})
+    caja["h"] = h
+    try:
+        await h.start()
+        seg = await esperar_conectado(h, man, 10)
+        ck("conecta y carga el snapshot", seg >= 0
+           and len((man.ultimo_snapshot or {}).get("tags") or {}) == 40)
+        ck("el valor inicial se lee en bloque, no tag a tag",
+           drv.lecturas_bloque >= 1 and drv.lecturas_sueltas == 0)
+        await asyncio.sleep(6.5)
+        salud = h.health()
+        ck("sin lectura por turnos (no hay nada fuera de la subscription)",
+           salud["sondeo"]["rapidas"] == 0 and salud["sondeo"]["lentas"] == 0
+           and h._tarea_sondeo is None)
+        ck("y el contraste sigue leyendo todo en bloque", drv.lecturas_bloque >= 5,
+           f"{drv.lecturas_bloque} lecturas")
+        ck("con valores cambiando sin parar, se suscribe UNA vez",
+           drv.suscripciones == 1, f"{drv.suscripciones} suscripciones en 6 s")
+    finally:
+        await h.stop()
+
+
+def prueba_tags_en_uso() -> None:
+    titulo("4c · Qué variables usa el proyecto")
+    salida: set = set()
+    claves_en({"widgets": [
+        {"variableId": "10.0.0.1|DB.a", "name": "VÁLVULA | TIRC 06"},
+        {"config": {"series": [{"variableId": "10.0.0.1|DB.b"}],
+                    "accion": {"params": {"p1": "10.0.0.2|DB.c"}}}},
+        {"enlaces": {"var1": "interno|x"}, "html": "<b>|</b>" * 200},
+    ]}, salida)
+    ck("se encuentran en cualquier campo y a cualquier profundidad",
+       {"10.0.0.1|DB.a", "10.0.0.1|DB.b", "10.0.0.2|DB.c", "interno|x"} <= salida)
+    ck("un texto largo con una barra no cuenta", not any(len(x) > 400 for x in salida))
+    uso = TagsEnUso(vigencia_s=0.0)
+    uso.agregar_fuente("pantallas", lambda: salida)
+    uso.agregar_fuente("alarmas", lambda: ["10.0.0.1|DB.z"])
+
+    def rota():
+        raise RuntimeError("fuente rota")
+    uso.agregar_fuente("rota", rota)
+    ck("se reparten por PLC, y una fuente rota no tumba a las demás",
+       uso.de_plc("10.0.0.1") == frozenset({"DB.a", "DB.b", "DB.z"})
+       and uso.de_plc("10.0.0.2") == frozenset({"DB.c"})
+       and uso.de_plc("nadie") == frozenset())
+
+
+PARTES = ("descubrimiento", "handler", "otros")
+
+
+async def principal(partes) -> None:
+    logging.basicConfig(level=logging.CRITICAL)
+    if "descubrimiento" in partes:
+        referencia = await prueba_descubrimiento()
+        await prueba_variantes(referencia)
+        await prueba_corte(referencia)
+    if "handler" in partes:
+        await prueba_handler()
+    if "otros" in partes:
+        await prueba_sin_registro()
+        await prueba_otros_drivers()
+        prueba_tags_en_uso()
+
+
+if __name__ == "__main__":
+    elegidas = [a for a in sys.argv[1:] if a in PARTES] or list(PARTES)
+    try:
+        asyncio.run(principal(elegidas))
+    finally:
+        for _p in _simuladores:
+            if _p.poll() is None:
+                parar_sim(_p)
+    print()
+    if _fallos:
+        print(f"{ROJO}{_fallos} comprobación(es) fallida(s).{FIN}")
+        sys.exit(1)
+    print(f"{VERDE}Todo correcto.{FIN}")

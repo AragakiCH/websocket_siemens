@@ -156,7 +156,7 @@ se usa**: llamarlo de más solo añade otro handshake OPC UA (lento).
 | Endpoint | Devuelve |
 |---|---|
 | `GET /plcs` | `{ "plcs": ["PLC_2", "192.168.1.1"] }` — ids gestionados |
-| `GET /health` | Estado de cada PLC: `conectado`, `estado_conexion`, `num_tags`, `clientes_ws` |
+| `GET /health` | Estado de cada PLC: `conectado`, `estado_conexion`, `num_tags`, `clientes_ws`. Con programas grandes, además: `fase` (`conectando`, `descubriendo`, `suscribiendo`, `leyendo`, `en_linea`), `sin_monitorizar` (variables que no caben en la subscription), `en_uso` (las que usa el proyecto) y `sondeo` (cómo va la lectura por turnos). Ver [PLC_GRANDE.md](PLC_GRANDE.md) |
 | `GET /tags?plc=<id>` | Tags con su último valor (`plc` es opcional) |
 | `GET /browse?plc=<id>` | Árbol de tags agrupado por Data Block / programa |
 

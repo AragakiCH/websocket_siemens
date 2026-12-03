@@ -13,7 +13,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Callable, Dict, List, Optional, Set
+import math
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from fastapi import WebSocket
 
@@ -24,6 +25,39 @@ logger = logging.getLogger("connection_manager")
 #: se queda en `send` para siempre. Sin este límite, `gather` esperaría por
 #: él y el broadcast entero —los diez visores— se congelaría con él.
 TIMEOUT_ENVIO = 5.0
+
+
+def _sin_no_finitos(nodo: Any) -> Any:
+    """Copia de `nodo` con los NaN e infinitos cambiados por None."""
+    if isinstance(nodo, float):
+        return nodo if math.isfinite(nodo) else None
+    if isinstance(nodo, dict):
+        return {k: _sin_no_finitos(v) for k, v in nodo.items()}
+    if isinstance(nodo, (list, tuple)):
+        return [_sin_no_finitos(v) for v in nodo]
+    return nodo
+
+
+def a_json(message: dict) -> str:
+    """
+    El mensaje como JSON que un navegador SÍ puede leer.
+
+    `json.dumps` escribe un NaN o un infinito tal cual (`NaN`, `Infinity`),
+    y eso no es JSON: `JSON.parse` del navegador lanza y el mensaje entero
+    se pierde. Un REAL del PLC puede valer NaN perfectamente (una división
+    por cero, un PID sin inicializar), y basta UNO entre miles de variables
+    para que el snapshot —que las lleva todas— no llegue nunca: la vista
+    dice «conectado» y la lista de variables sale vacía.
+
+    Primero se intenta en estricto, que es lo normal y no cuesta más. Solo
+    si hay algún valor no finito se rehace el mensaje con ese valor a
+    `null` (la vista lo pinta «—»).
+    """
+    try:
+        return json.dumps(message, ensure_ascii=False, allow_nan=False)
+    except ValueError:
+        return json.dumps(_sin_no_finitos(message), ensure_ascii=False,
+                          allow_nan=False)
 
 
 class ConnectionManager:
@@ -171,7 +205,7 @@ class ConnectionManager:
     async def send_personal(self, message: dict, websocket: WebSocket) -> None:
         """Envía un mensaje JSON a un cliente concreto (ej. snapshot inicial)."""
         try:
-            await websocket.send_json(message)
+            await websocket.send_text(a_json(message))
         except Exception as exc:  # noqa: BLE001
             logger.warning("Fallo enviando mensaje personal, se desconecta: %s", exc)
             await self.disconnect(websocket)
@@ -217,7 +251,7 @@ class ConnectionManager:
         # `json.dumps` por cliente, y con diez visores y decenas de mensajes
         # por segundo de tags eso era la mayor parte del trabajo del bucle.
         try:
-            texto = json.dumps(message, ensure_ascii=False)
+            texto = a_json(message)
         except (TypeError, ValueError) as exc:
             logger.warning("Mensaje no serializable, no se difunde: %s", exc)
             return

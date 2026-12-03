@@ -187,6 +187,42 @@ class Settings(BaseSettings):
     subscription_queue_size: int = Field(default=10)
 
     # ------------------------------------------------------------------ #
+    # Programas grandes por OPC UA (miles de variables)
+    # ------------------------------------------------------------------ #
+    # La CPU pone un tope de MonitoredItems (1.000 en una 1511/1513, 2.000
+    # en una 1515/1516). Con más variables que eso, la subscription se
+    # queda con las que el proyecto USA (pantallas, alarmas, histórico) y
+    # lo que no cabe se lee por turnos:
+    #   · las que se usan y se quedaron sin item: todas, cada
+    #     `poll_interval_ms`;
+    #   · las que no usa nadie: por tandas, la vuelta completa cada
+    #     `poll_lento_interval_ms`.
+    # Si el PLC no da para tanto, los ciclos se alargan solos: nunca se le
+    # pide leer más de la mitad del tiempo.
+    poll_interval_ms: int = Field(
+        default=1000,
+        description="Ciclo de la lectura por turnos de las variables en uso "
+        "que no caben en la subscription (ms).",
+    )
+    poll_lento_interval_ms: int = Field(
+        default=5000,
+        description="Cada cuánto se completa la vuelta a las variables que "
+        "el proyecto no usa (ms).",
+    )
+    # RegisterNodes para lo que se lee por turnos: la CPU resuelve cada
+    # variable una vez en lugar de buscarla por su nombre en cada lectura.
+    lectura_registrada: bool = Field(
+        default=True,
+        description="Usar lectura registrada (RegisterNodes) en OPC UA.",
+    )
+    # Descubrimiento de variables por lotes (unas 150 peticiones para 5.500
+    # variables, en vez de 44.000). `false` vuelve al recorrido nodo a nodo.
+    browse_en_bloque: bool = Field(
+        default=True,
+        description="Descubrir las variables OPC UA por lotes.",
+    )
+
+    # ------------------------------------------------------------------ #
     # Reconexión automática (backoff exponencial)
     # ------------------------------------------------------------------ #
     reconnect_initial_delay: float = Field(default=2.0)
