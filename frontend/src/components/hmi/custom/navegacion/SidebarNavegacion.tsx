@@ -30,6 +30,8 @@ import {
   useVistaActiva,
   setVistaActiva,
   iniciarVista,
+  declararVistas,
+  useEstaEmbebido,
   publicarSecciones,
   publicarEstructura,
   esNivel,
@@ -89,6 +91,7 @@ function Sidebar({ widget, style, interactivo }: RenderCtx) {
   const pNivel = estiloDeParte(widget, 'label');
   const pBoton = estiloDeParte(widget, 'boton');
   const activa = useVistaActiva(cfg.grupo);
+  const embebido = useEstaEmbebido();
 
   // ── SE DIBUJA DESDE UNA LISTA SIN IDS REPETIDOS ────────────────────────
   //
@@ -119,9 +122,25 @@ function Sidebar({ widget, style, interactivo }: RenderCtx) {
     // La vista inicial es la primera sección que SÍ navega: una «sin
     // pantalla» es solo una carpeta y no tiene nada que enseñar.
     const inicial = navegables.find((s) => !s.sinPantalla) ?? navegables[0];
+    // EN EL RUNTIME, la vista abierta tiene que existir en el menú. Se
+    // declaran aquí las secciones que hay: si la que estaba abierta se ha
+    // quitado (o venía de la copia local de un diseño anterior), el runtime
+    // pasa a la inicial en vez de quedarse enseñando una sección borrada.
+    // En el Diseñador NO: allí hay que poder abrir una sección huérfana
+    // para rescatar sus widgets. Ver `declararVistas` en store.ts.
+    const retirar =
+      interactivo && !embebido
+        ? declararVistas(
+            cfg.grupo,
+            widget.id,
+            navegables.map((s) => s.id),
+            inicial?.id ?? ''
+          )
+        : undefined;
     if (inicial) iniciarVista(cfg.grupo, inicial.id);
+    return retirar;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cfg.grupo, cfg.secciones]);
+  }, [cfg.grupo, cfg.secciones, interactivo, embebido, widget.id]);
 
   // ── Plegado ───────────────────────────────────────────────
   //

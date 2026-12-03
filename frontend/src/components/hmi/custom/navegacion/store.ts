@@ -183,6 +183,10 @@ export function getVistaActiva(grupo: string): string {
 export function setVistaActiva(grupo: string, vista: string): void {
   const k = llave(grupo);
   if (activas.get(k) === vista) return; // sin cambio, sin re-render
+  // En el runtime no se entra en una sección que el menú ya no tiene: un
+  // botón que apuntaba a una sección borrada no hace nada, en vez de dejar
+  // al operador delante de sus restos. Ver «Vistas que EXISTEN», más abajo.
+  if (existeVista(k, vista) === false) return;
   activas.set(k, vista);
   // Cambiar de sección es empezar de cero en el panel: lo que se tuviera
   // abierto dentro era de la sección anterior. Sin esto, al entrar en
@@ -220,6 +224,131 @@ export function reiniciar(grupo?: string): void {
 function suscribir(fn: () => void): () => void {
   oyentes.add(fn);
   return () => oyentes.delete(fn);
+}
+
+// ─── Vistas que EXISTEN (solo en el runtime) ─────────────────────
+//
+// EL PROBLEMA QUE RESUELVE
+// La vista abierta es un id suelto, y nada comprobaba que siguiera estando
+// en el menú. Si se quitaba una sección —«LÍNEA 2», por ejemplo—, cualquier
+// runtime que la tuviera abierta se quedaba en ella: el menú ya no la
+// enseñaba, pero el panel seguía pintando sus widgets, con la cabecera
+// reducida al id («linea-2») y las tarjetas de acceso en «Sin destino». Y no
+// hacía falta tenerlo abierto: un puesto que arrancaba con la copia local de
+// antes pintaba primero el menú viejo, abría SU primera sección, y cuando
+// llegaba el diseño nuevo ya nadie lo movía de ahí (`iniciarVista` respeta
+// lo que haya). El operador veía una pantalla que el proyecto ya no tiene.
+//
+// QUÉ SE HACE
+// El menú del runtime DECLARA aquí qué secciones tiene. Con eso:
+//   * si la vista abierta deja de estar declarada, se pasa a la inicial del
+//     menú (la primera sección que navega), que es donde arranca cualquiera;
+//   * no se puede navegar a una que no esté declarada (`setVistaActiva`).
+//
+// SOLO EL RUNTIME DECLARA. El Diseñador necesita poder abrir una sección
+// que ya no está en el menú —es como se ven y se rescatan sus widgets, ver
+// «Sin sección en el menú» en su selector—, así que allí nadie declara nada
+// y todo sigue como estaba.
+//
+// VARIOS MENÚS EN EL MISMO GRUPO valen todos: una vista existe si la declara
+// CUALQUIERA de ellos. Con uno solo mandando, dos menús con listas distintas
+// se quitarían la vista el uno al otro sin parar.
+
+interface Declaracion {
+  ids: ReadonlySet<string>;
+  /** A dónde ir si la vista abierta deja de existir. `''` = a ningún sitio. */
+  inicial: string;
+}
+
+// pantalla+grupo -> (id del widget menú -> lo que declara)
+const declaradas = new Map<string, Map<string, Declaracion>>();
+const porValidar = new Set<string>();
+let validacionPendiente = false;
+
+/**
+ * ¿Esa vista está en algún menú del runtime? `null` si en esa pantalla y
+ * grupo no declara nadie (el Diseñador, o una pantalla sin menú): entonces
+ * no hay nada contra lo que comprobar y no se opina.
+ */
+function existeVista(k: string, vista: string): boolean | null {
+  // `''` no es una sección: es «ninguna abierta» (se ve solo lo de «En
+  // todas»). No está en ningún menú, y no por eso hay que impedirla ni
+  // sacar de ella a nadie: aquí solo se vigilan las secciones borradas.
+  if (!vista) return null;
+  const menus = declaradas.get(k);
+  if (!menus || menus.size === 0) return null;
+  let alguna = false;
+  for (const d of menus.values()) {
+    if (d.ids.has(vista)) return true;
+    if (d.ids.size > 0) alguna = true;
+  }
+  // Menús sin ninguna sección navegable no pueden invalidar nada.
+  return alguna ? false : null;
+}
+
+function validarVistas(): void {
+  validacionPendiente = false;
+  const claves = Array.from(porValidar);
+  porValidar.clear();
+  let hubo = false;
+  for (const k of claves) {
+    const actual = activas.get(k);
+    // Aún sin vista: la pone `iniciarVista`, y pondrá una que existe.
+    if (actual === undefined) continue;
+    if (existeVista(k, actual) !== false) continue;
+    let inicial = '';
+    for (const d of declaradas.get(k)?.values() ?? []) {
+      if (d.inicial) {
+        inicial = d.inicial;
+        break;
+      }
+    }
+    if (!inicial || inicial === actual) continue;
+    activas.set(k, inicial);
+    // Igual que al cambiar de sección a mano: lo abierto en el panel era de
+    // la sección que ya no existe.
+    paneles.delete(k);
+    snapshotsPanel.delete(k);
+    hubo = true;
+  }
+  if (hubo) avisar();
+}
+
+/**
+ * El menú del runtime dice qué secciones navegables tiene y cuál es la
+ * inicial. Devuelve la función que retira la declaración (al desmontarse el
+ * menú o antes de volver a declarar).
+ *
+ * La comprobación NO se hace aquí, sino justo después, cuando ya han
+ * declarado todos los menús de la pantalla: comprobando en el momento, el
+ * primero en declarar decidiría sin conocer lo que trae el segundo.
+ */
+export function declararVistas(
+  grupo: string,
+  menu: string,
+  ids: readonly string[],
+  inicial: string
+): () => void {
+  const k = llave(grupo);
+  const declaracion: Declaracion = { ids: new Set(ids), inicial };
+  let menus = declaradas.get(k);
+  if (!menus) {
+    menus = new Map();
+    declaradas.set(k, menus);
+  }
+  menus.set(menu, declaracion);
+  porValidar.add(k);
+  if (!validacionPendiente) {
+    validacionPendiente = true;
+    void Promise.resolve().then(validarVistas);
+  }
+  return () => {
+    const actuales = declaradas.get(k);
+    if (!actuales) return;
+    // Solo si sigue siendo ESTA declaración: otra más nueva no se toca.
+    if (actuales.get(menu) === declaracion) actuales.delete(menu);
+    if (actuales.size === 0) declaradas.delete(k);
+  };
 }
 
 // ─── Lo que enseña el Panel de Sección POR ENCIMA de su sección ─────
