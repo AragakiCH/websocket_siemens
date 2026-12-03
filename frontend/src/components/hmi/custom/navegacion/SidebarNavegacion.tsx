@@ -80,6 +80,28 @@ export function leerConfigSidebar(config: any): ConfigSidebar {
 
 // ─── Dibujo ──────────────────────────────────────────────────────
 
+/**
+ * La flecha de desplegar/plegar una rama del menú.
+ *
+ * Un triángulo DIBUJADO, de 1 em, y no el carácter «▾» que hubo: a 0,75 em
+ * de una letra de 12 px el triángulo del carácter medía cinco píxeles, y en
+ * planta lo tomaban por un punto que no cambiaba de estado. Apunta abajo
+ * con la rama abierta y a la derecha con la rama cerrada (lo gira quien la
+ * pinta). Toma el color del texto de su fila.
+ */
+function FlechaDesplegar() {
+  return (
+    <svg
+      aria-hidden="true"
+      width="1em"
+      height="1em"
+      viewBox="0 0 16 16"
+      style={{ display: 'block' }}>
+      <path d="M2.5 5h11L8 12z" fill="currentColor" />
+    </svg>
+  );
+}
+
 function Sidebar({ widget, style, interactivo }: RenderCtx) {
   const cfg = leerConfigSidebar(widget.config);
 
@@ -412,17 +434,18 @@ function Sidebar({ widget, style, interactivo }: RenderCtx) {
                     que se lee el menú dejaría de ser recta. */}
                   <span
                   style={{
-                    width: 10,
+                    width: '1.25em',
+                    height: '1.25em',
                     flexShrink: 0,
                     display: 'inline-flex',
+                    alignItems: 'center',
                     justifyContent: 'center',
                     visibility: tieneHijos ? 'visible' : 'hidden',
                     transition: 'transform 0.15s',
                     transform: cerrada ? 'rotate(-90deg)' : 'none',
-                    fontSize: '0.8em',
                     lineHeight: 1
                   }}>
-                    ▾
+                    <FlechaDesplegar />
                   </span>
                   <span
                   style={{
@@ -537,20 +560,22 @@ function Sidebar({ widget, style, interactivo }: RenderCtx) {
                 }}
                 title={tieneHijos ? (cerrada ? 'Desplegar' : 'Plegar') : undefined}
                 style={{
-                  width: 10,
+                  // Una caja de 1,25 em y no los 10 px de antes: es también
+                  // donde se pulsa, y con el dedo 10 px no se aciertan.
+                  width: '1.25em',
+                  height: '1.25em',
                   flexShrink: 0,
                   display: 'inline-flex',
+                  alignItems: 'center',
                   justifyContent: 'center',
                   // Reservado siempre: ver el comentario del encabezado.
                   visibility: tieneHijos ? 'visible' : 'hidden',
                   cursor: 'pointer',
                   transition: 'transform 0.15s',
                   transform: cerrada ? 'rotate(-90deg)' : 'none',
-                  fontSize: '0.75em',
-                  lineHeight: 1,
-                  opacity: 0.75
+                  lineHeight: 1
                 }}>
-                ▾
+                <FlechaDesplegar />
               </span>
 
               {/* Icono, si la sección tiene uno.

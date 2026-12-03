@@ -274,7 +274,9 @@ function PastillaEnVivo({ vivo }: { vivo: boolean }) {
           ? 'Enlace con el servidor abierto: los valores llegan en tiempo real.'
           : 'Sin enlace con el servidor. Los valores que se ven son los últimos que llegaron.'
       }
-      className={`flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-wider transition ${
+      // GRANDE (era de 10 px): es lo que dice, desde el otro lado de la
+      // sala, si lo que se ve en pantalla es de ahora o se quedó congelado.
+      className={`flex shrink-0 items-center gap-2 rounded-full border-2 px-4 py-1.5 font-mono text-[15px] font-bold uppercase tracking-wider transition ${
         vivo
           ? 'border-tema-ok bg-tema-ok-fondo text-tema-sobre-ok-fondo'
           : 'border-tema-error bg-tema-error-fondo text-tema-sobre-error-fondo'
@@ -282,7 +284,7 @@ function PastillaEnVivo({ vivo }: { vivo: boolean }) {
     >
       <span
         aria-hidden="true"
-        className={`h-1.5 w-1.5 rounded-full ${
+        className={`h-2.5 w-2.5 rounded-full ${
           vivo ? 'animate-pulse bg-tema-ok' : 'bg-tema-error'
         }`}
       />
@@ -294,8 +296,9 @@ function PastillaEnVivo({ vivo }: { vivo: boolean }) {
 /**
  * La hora y, debajo, la fecha. GRANDES: en planta se miran desde lejos, y
  * es con lo que el operador apunta cuándo pasó algo. (Eran de 15 y 10 px;
- * pidieron agrandarlas.) La barra tiene alto de sobra desde que no lleva
- * pestañas, así que crecen sin quitarle sitio a nadie.
+ * pidieron agrandarlas, y la fecha una segunda vez: ahora 26 y 20.) La
+ * barra tiene alto de sobra desde que no lleva pestañas, así que crecen
+ * sin quitarle sitio a nadie.
  */
 function Reloj() {
   const { hora, fecha } = useReloj();
@@ -307,7 +310,7 @@ function Reloj() {
       <span className="font-mono text-[26px] font-bold tabular-nums text-navy dark:text-slate-100">
         {hora}
       </span>
-      <span className="mt-1.5 font-mono text-[15px] font-semibold tabular-nums text-tema-sobre-superficie-alt">
+      <span className="mt-1.5 font-mono text-[20px] font-bold tabular-nums text-tema-sobre-superficie-alt">
         {fecha}
       </span>
     </div>
@@ -916,7 +919,11 @@ export function Preview() {
 
           {/* El ⛶ del proyecto de ejemplo. Quita el marco del navegador y
               deja el sinóptico con todo el monitor; esta barra se queda,
-              porque es la única forma de navegar que tiene el operario. */}
+              porque es la única forma de navegar que tiene el operario.
+
+              Con BORDE y de 40 px (fue un icono suelto de 16): al lado de
+              «EN VIVO» y del reloj no se veía, y con el dedo no se
+              acertaba. Mide lo que la pastilla, para que hagan fila. */}
           <button
             type="button"
             onClick={() => void alternarPantallaCompleta()}
@@ -928,12 +935,12 @@ export function Preview() {
             aria-label={
               pantallaCompleta ? 'Salir de pantalla completa' : 'Pantalla completa'
             }
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-tema-sobre-superficie-alt transition hover:text-tema-primario"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border-2 border-tema-borde-suave bg-tema-superficie text-tema-sobre-superficie transition hover:border-tema-primario hover:text-tema-primario active:scale-95"
           >
             {pantallaCompleta ? (
-              <MinimizeIcon className="h-4 w-4" />
+              <MinimizeIcon className="h-6 w-6" strokeWidth={2.25} />
             ) : (
-              <MaximizeIcon className="h-4 w-4" />
+              <MaximizeIcon className="h-6 w-6" strokeWidth={2.25} />
             )}
           </button>
 
