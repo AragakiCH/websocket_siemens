@@ -31,9 +31,9 @@ comentario terminaba diciendo que el día que el HMI escribiera en el PLC habrí
 que reconsiderarlo, "y ese día la identidad y la auditoría dejan de ser
 opcionales".
 
-Ese día llegó. Ahora se acepta UN solo comando, `write`, para que un botón o un
-deslizador no tengan que abrir una petición HTTP por cada movimiento. Y se
-aceptó la deuda que anunciaba aquel comentario:
+Ese día llegó. Ahora se acepta un comando que MUEVE cosas, `write`, para que
+un botón o un deslizador no tengan que abrir una petición HTTP por cada
+movimiento. Y se aceptó la deuda que anunciaba aquel comentario:
 
   * La escritura por WS pasa por las MISMAS comprobaciones que `POST
     /escritura`: rol, lista blanca, rangos, tipos y auditoría. No hay un camino
@@ -43,6 +43,16 @@ aceptó la deuda que anunciaba aquel comentario:
     permite pasar sin sesión en modo arranque para poder crear la primera
     cuenta; escribir en un PLC nunca forma parte de configurar el sistema, así
     que esa excepción no aplica.
+
+Y UNO QUE NO MUEVE NADA: `viendo`
+---------------------------------
+`{"tipo": "viendo", "claves": ["<plc>|<tag>", ...]}`: el runtime dice qué
+variables tiene en pantalla ahora mismo (la sección abierta, la pantalla del
+panel, los faceplates), y lo vuelve a decir cada vez que cambia. No escribe ni
+lee nada por sí mismo: solo le sirve al servidor para saber qué leer PRIMERO
+cuando el programa del PLC tiene más variables de las que la CPU deja
+monitorizar (ver `SubscriptionHandler._sondear`). Por eso no pide rol: lo
+manda cualquier vista conectada, y se olvida cuando se desconecta.
 
 Cualquier otro mensaje se ignora en silencio, como antes.
 """
@@ -198,9 +208,10 @@ async def websocket_endpoint(
         while True:
             crudo = await websocket.receive_text()
 
-            # El canal admite UN comando. Todo lo demás se descarta como
-            # siempre: un JSON mal formado o un mensaje que no reconocemos no
-            # puede tumbar la conexión de datos de un HMI en marcha.
+            # El canal admite DOS comandos (`write` y `viendo`). Todo lo demás
+            # se descarta como siempre: un JSON mal formado o un mensaje que
+            # no reconocemos no puede tumbar la conexión de datos de un HMI en
+            # marcha.
             try:
                 msg = json.loads(crudo)
             except (ValueError, TypeError):
@@ -210,6 +221,10 @@ async def websocket_endpoint(
 
             if msg.get("tipo") == "write":
                 await _atender_escritura(websocket, msg, datos_usuario)
+            elif msg.get("tipo") == "viendo":
+                claves = msg.get("claves")
+                manager.declarar_vista(
+                    websocket, claves if isinstance(claves, list) else ())
     except WebSocketDisconnect:
         await manager.disconnect(websocket)
         await manager.difundir_presencia()

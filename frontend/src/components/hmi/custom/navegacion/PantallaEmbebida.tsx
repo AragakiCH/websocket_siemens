@@ -62,7 +62,8 @@ import {
 import { WidgetRenderer } from '../../WidgetRenderer';
 import { dejanPasarElPuntero } from '../../puntero';
 import { ContextoEmbebido, esWidgetDeNavegacion } from './store';
-import { indiceDe, useEsVisible } from '../../rendimiento';
+import { indiceDe, useEsMiniatura, useEsVisible } from '../../rendimiento';
+import { useTagsALaVista } from '../../../../services/tagsALaVista';
 import { ahora, traza, trazaTrasPintar } from '../../../../utils/traza';
 import { ContextoMapaTags } from '../faceplate/contexto';
 
@@ -457,6 +458,15 @@ export default function PantallaEmbebida({
       }),
     [design, soloVista]
   );
+
+  // LO QUE SE ESTÁ VIENDO AQUÍ SE LEE PRIMERO. Con un programa de miles de
+  // variables el PLC no deja monitorizarlas todas; el servidor lee en cada
+  // ciclo las que alguna vista le dice que tiene delante (ver
+  // `services/tagsALaVista.ts`). Solo donde se OPERA y se ve: ni en el
+  // Diseñador, ni en una miniatura, ni en una capa que el panel guarda
+  // oculta. Un faceplate declara los tags de SU instancia (`mapaTags`).
+  const miniatura = useEsMiniatura();
+  useTagsALaVista(aDibujar, interactivo && visible && !miniatura, mapaTags);
 
   /**
    * De lo que el widget guarda al valor que hay que pintar.

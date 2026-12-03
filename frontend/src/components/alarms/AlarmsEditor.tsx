@@ -39,7 +39,20 @@
 //     Trigger tag  variable que la dispara            -> tag
 //     Condición    cómo se evalúa                     -> comparador + bit/límite
 //     Banda        histéresis de las analógicas       -> banda_muerta
+//     Reset        tag que recibe un pulso al         -> tag_reconocimiento
+//                  RECONOCER la alarma
 //     On           silenciarla sin eliminarla         -> activo
+//
+// EL RESET AL RECONOCER
+//
+//   En planta, reconocer una alarma no es solo darse por enterado: la falla
+//   deja la máquina enclavada y hay que mandarle el reset. Si la alarma tiene
+//   un tag en esta columna, al reconocerla el servidor escribe ahí un pulso
+//   (1 y, un segundo después, 0). Suele ser el MISMO tag para todas las
+//   alarmas de una línea, así que hay un «en bloque» en la cabecera: se
+//   filtra con el buscador y se pone de una vez en todas las que quedan.
+//   El tag se habilita solo para escritura al elegirlo (es la misma lista
+//   blanca de Configuración → Escritura); el permiso lo decide el servidor.
 //
 // LA CONDICIÓN DEPENDE DEL TIPO DEL TAG
 //
@@ -75,6 +88,9 @@ import {
   UploadCloudIcon,
   UserIcon,
   UserXIcon,
+  ListChecksIcon,
+  ShieldAlertIcon,
+  XIcon,
 } from 'lucide-react';
 import {
   Th,
@@ -114,6 +130,7 @@ import {
   restaurarAlarma,
   setBaseAlarmas,
   siguienteNombre,
+  sirveDeReset,
   tipoDeTag,
   type Alarm,
   type AlarmClassId,
@@ -125,6 +142,13 @@ import {
 // resueltos ahí, y dos copias se separarían a la primera corrección.
 import { SelectorTagPlc } from '../recipes/SelectorTagPlc';
 import { apiGet, cargarTags, claveTag, type TagRemoto } from '../flows/api';
+import {
+  EVENTO_PERMITIDOS,
+  habilitar as habilitarEscritura,
+  partirId,
+  permitidosCacheados,
+  unirId,
+} from '../../services/escrituraApi';
 
 export type { Alarm, AlarmClassId };
 
@@ -631,6 +655,100 @@ export function AlarmsEditor() {
     [editar, tipoDe]
   );
 
+  // ── El tag de reset ───────────────────────────────────────────
+  //
+  // Se ofrecen solo los tags que sirven de pulsador: Bool y enteros.
+  const tagsReset = useMemo(
+    () => tagsPlc.filter((t) => sirveDeReset(tipoDeTag(t.type, t.value))),
+    [tagsPlc]
+  );
+
+  // Qué tags están habilitados para escritura. El reset pasa por la misma
+  // lista blanca que cualquier otra escritura: si el tag no está en ella, el
+  // servidor lo rechazará al reconocer. Aquí se sabe ANTES, para marcarlo.
+  // `null` = todavía no se sabe (no se marca nada).
+  const [permitidos, setPermitidos] = useState<Set<string> | null>(null);
+  useEffect(() => {
+    let vivo = true;
+    const leer = () => {
+      permitidosCacheados()
+        .then((lista) => {
+          if (vivo) setPermitidos(new Set(lista.map((t) => unirId(t.plc_id, t.tag))));
+        })
+        .catch(() => {
+          /* sin la lista no se marca nada; el servidor valida igualmente */
+        });
+    };
+    leer();
+    window.addEventListener(EVENTO_PERMITIDOS, leer);
+    return () => {
+      vivo = false;
+      window.removeEventListener(EVENTO_PERMITIDOS, leer);
+    };
+  }, []);
+
+  /** ¿A ese tag de reset le falta estar habilitado para escritura? */
+  const faltaHabilitar = useCallback(
+    (tag: string): boolean => {
+      const t = tag.trim();
+      // Las variables internas no pasan por la lista blanca.
+      if (!t || !permitidos || t.startsWith('interno|')) return false;
+      return !permitidos.has(t);
+    },
+    [permitidos]
+  );
+
+  /**
+   * Habilita el tag para escritura (Configuración → Escritura lo enseñará).
+   *
+   * Si el servidor no puede —el PLC está apagado y no se puede comprobar el
+   * tag, o la sesión no llega a Administradores— se dice, y la celda se queda
+   * marcada: el reset no funcionará hasta que el tag esté habilitado.
+   */
+  const habilitarReset = useCallback(async (tag: string) => {
+    const { plc_id, tag: nombre } = partirId(tag.trim());
+    if (!plc_id || !nombre || plc_id === 'interno') return;
+    try {
+      await habilitarEscritura({
+        plc_id,
+        tag: nombre,
+        minimo: null,
+        maximo: null,
+        descripcion: 'Reset al reconocer alarmas',
+      });
+    } catch (e: any) {
+      setError(
+        `El tag de reset «${nombre}» no se pudo habilitar para escritura: ` +
+          `${e?.message ?? 'el servidor no respondió'}. Hasta que lo esté ` +
+          '(Configuración → Escritura), reconocer esas alarmas se rechazará.'
+      );
+    }
+  }, []);
+
+  /**
+   * Cambiar el tag de reset de una alarma.
+   *
+   * Al ELEGIRLO de la lista se habilita además para escritura, si no lo
+   * estaba: es el segundo paso que nadie se acuerda de dar, y sin él el
+   * reset se rechaza al reconocer. Mientras se teclea no: el texto a medias
+   * no es todavía ningún tag.
+   */
+  const elegirReset = useCallback(
+    (a: Alarm, tag: string, deLaLista: boolean) => {
+      editar(a.id, { resetTag: tag });
+      if (deLaLista && faltaHabilitar(tag)) void habilitarReset(tag);
+    },
+    [editar, faltaHabilitar, habilitarReset]
+  );
+
+  // ── El reset, en bloque ───────────────────────────────────────
+  //
+  // Lo normal es UN reset por línea para decenas de alarmas. Ponerlo fila a
+  // fila en 260 alarmas no es razonable: se filtra con el buscador («L3») y
+  // se aplica de una vez a todas las que quedan a la vista.
+  const [bloqueAbierto, setBloqueAbierto] = useState(false);
+  const [resetBloque, setResetBloque] = useState('');
+
   // ── Eliminar: a la papelera ───────────────────────────────────
   //
   // NO borra la fila. La marca con la fecha, el motor deja de vigilarla (y
@@ -747,6 +865,9 @@ export function AlarmsEditor() {
               limite: orig.limite,
               bandaMuerta: orig.bandaMuerta,
               activo: orig.activo,
+              // Y el reset: la alarma de al lado casi siempre es de la misma
+              // máquina y se desenclava con el mismo pulso.
+              resetTag: orig.resetTag,
             }),
           },
           dbRef.current
@@ -802,11 +923,27 @@ export function AlarmsEditor() {
     const q = filtro.trim().toLowerCase();
     if (!q) return enUso;
     return enUso.filter((a) =>
-      `${a.id} ${a.name} ${a.text} ${a.alarmClass} ${a.triggerTag}`
+      `${a.id} ${a.name} ${a.text} ${a.alarmClass} ${a.triggerTag} ${a.resetTag}`
         .toLowerCase()
         .includes(q)
     );
   }, [enUso, filtro]);
+
+  /** Pone (o quita, con `''`) el tag de reset en TODAS las alarmas a la vista. */
+  const aplicarResetEnBloque = useCallback(
+    (tag: string) => {
+      const t = tag.trim();
+      const cambian = visibles.filter((a) => a.resetTag !== t);
+      if (cambian.length === 0) return;
+      const ids = new Set(cambian.map((a) => a.id));
+      setAlarmas((prev) =>
+        prev.map((a) => (ids.has(a.id) ? { ...a, resetTag: t } : a))
+      );
+      for (const a of cambian) programar(a.id, patchAlarmaADb({ resetTag: t }));
+      if (t && faltaHabilitar(t)) void habilitarReset(t);
+    },
+    [visibles, programar, faltaHabilitar, habilitarReset]
+  );
 
   // Cuántas están configuradas pero NO se evalúan.
   //
@@ -1058,6 +1195,61 @@ export function AlarmsEditor() {
         </div>
       )}
 
+      {/* El reset EN BLOQUE: el mismo tag para todas las alarmas que deja
+          ver el buscador. Se abre desde la cabecera de la columna. */}
+      {bloqueAbierto && !cargando && (
+        <div
+          role="group"
+          aria-label="Tag de reset en bloque"
+          className="flex flex-wrap items-center gap-2 border-b border-siemens/25 bg-siemens/5 px-4 py-2.5 text-xs text-navy dark:text-slate-100"
+        >
+          <ListChecksIcon className="h-3.5 w-3.5 shrink-0 text-siemens" />
+          <span className="font-semibold">Reset al reconocer, en bloque</span>
+          <span className="text-slate-500 dark:text-slate-400">
+            {filtro.trim()
+              ? `para las ${visibles.length} alarmas que deja ver el buscador («${filtro.trim()}»):`
+              : `para las ${visibles.length} alarmas de la lista (usa el buscador para acotar):`}
+          </span>
+          <div className="w-[280px] rounded-md bg-white dark:bg-navy">
+            <SelectorTagPlc
+              valor={resetBloque}
+              tags={tagsReset}
+              cargando={cargandoTags}
+              sinPlcs={!hayPlcs}
+              placeholder="Elige el tag de reset…"
+              etiqueta="Tag de reset para aplicar en bloque"
+              onElegir={(tag) => setResetBloque(tag)}
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => aplicarResetEnBloque(resetBloque)}
+            disabled={!resetBloque.trim() || visibles.length === 0}
+            title="Pone este tag de reset en todas las alarmas de la lista. Se guarda solo, como cualquier otro cambio."
+            className="rounded-lg bg-siemens px-2.5 py-1 font-semibold text-white transition hover:bg-siemens-600 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Poner en las {visibles.length}
+          </button>
+          <button
+            type="button"
+            onClick={() => aplicarResetEnBloque('')}
+            disabled={!visibles.some((a) => a.resetTag)}
+            title="Quita el tag de reset de todas las alarmas de la lista: reconocerlas vuelve a ser solo darse por enterado."
+            className="rounded-lg border border-slate-300 px-2.5 py-1 font-semibold text-slate-600 transition hover:bg-white disabled:cursor-not-allowed disabled:opacity-50 dark:border-navy-slate dark:text-slate-300 dark:hover:bg-navy"
+          >
+            Quitar de las {visibles.length}
+          </button>
+          <button
+            type="button"
+            onClick={() => setBloqueAbierto(false)}
+            aria-label="Cerrar el reset en bloque"
+            className="ml-auto flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-slate-400 transition hover:bg-white hover:text-slate-600 dark:hover:bg-navy"
+          >
+            <XIcon className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* ══ Tabla ═══════════════════════════════════════════════ */}
       <div className="flex-1 overflow-hidden p-4">
         {/* Ancha a propósito. Con el tope de antes (`max-w-6xl`, 1152 px) la
@@ -1077,7 +1269,7 @@ export function AlarmsEditor() {
               <Cargando texto="Leyendo las alarmas de la base de datos…" />
             ) : (
               <>
-                <table className="w-full min-w-[1330px] border-collapse text-left">
+                <table className="w-full min-w-[1560px] border-collapse text-left">
                   <thead className="sticky top-0 z-20">
                     <tr className="bg-slate-100 dark:bg-navy">
                       <Th className="w-[72px] text-center">ID</Th>
@@ -1097,6 +1289,30 @@ export function AlarmsEditor() {
                       <Th className="w-[84px]">
                         <span title="Histéresis: cuánto tiene que volver el valor para darla por normalizada. Solo en analógicas.">
                           Banda
+                        </span>
+                      </Th>
+                      {/* El RESET: el tag que recibe un pulso cuando alguien
+                          reconoce la alarma. Con su «en bloque», porque lo
+                          normal es el mismo tag para decenas de alarmas. */}
+                      <Th className="w-[230px]">
+                        <span className="flex items-center justify-between gap-2">
+                          <span title="Al RECONOCER la alarma, el servidor escribe un pulso en este tag (1 y, un segundo después, 0): es el reset que desenclava la falla en la máquina. Vacío = reconocer no escribe nada.">
+                            Reset al reconocer
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setBloqueAbierto((v) => !v)}
+                            aria-expanded={bloqueAbierto}
+                            title="Poner el mismo tag de reset en todas las alarmas de la lista (las que deja ver el buscador)"
+                            className={`flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold normal-case tracking-normal outline-none transition focus-visible:ring-2 focus-visible:ring-siemens/40 ${
+                              bloqueAbierto
+                                ? 'bg-siemens text-white'
+                                : 'text-siemens hover:bg-siemens/10'
+                            }`}
+                          >
+                            <ListChecksIcon className="h-3 w-3" />
+                            En bloque
+                          </button>
                         </span>
                       </Th>
                       <Th className="w-[56px] text-center">
@@ -1366,6 +1582,39 @@ export function AlarmsEditor() {
                                 }
                                 className="w-full rounded-md border border-transparent bg-transparent py-1.5 px-2 text-right font-mono text-xs tabular-nums text-navy outline-none transition placeholder:text-slate-300 hover:border-slate-200 hover:bg-white focus:border-siemens focus:bg-white focus:ring-2 focus:ring-siemens/20 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-transparent disabled:hover:bg-transparent dark:text-slate-100 dark:placeholder:text-slate-600 dark:hover:border-navy-slate dark:hover:bg-navy dark:focus:bg-navy"
                               />
+                            </td>
+
+                            {/* Reset al reconocer — el tag que recibe el
+                                pulso. Marcado en ámbar si le falta estar
+                                habilitado para escritura: así configurado,
+                                el servidor rechazaría el reconocimiento. */}
+                            <td className="px-1 py-1">
+                              <div className="flex items-center gap-1">
+                                <div className="min-w-0 flex-1">
+                                  <SelectorTagPlc
+                                    valor={a.resetTag}
+                                    tags={tagsReset}
+                                    cargando={cargandoTags}
+                                    sinPlcs={!hayPlcs}
+                                    placeholder="Sin reset"
+                                    etiqueta={`Tag de reset de la alarma ${a.id}`}
+                                    onElegir={(tag, _tipoTia, deLaLista) =>
+                                      elegirReset(a, tag, deLaLista === true)
+                                    }
+                                  />
+                                </div>
+                                {faltaHabilitar(a.resetTag) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void habilitarReset(a.resetTag)}
+                                    aria-label={`Habilitar para escritura el tag de reset de la alarma ${a.id}`}
+                                    title="Este tag no está habilitado para escritura: al reconocer la alarma, el reset se rechazará. Pulsa para habilitarlo (se verá en Configuración → Escritura)."
+                                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-state-warn outline-none transition hover:bg-state-warn/10 focus-visible:ring-2 focus-visible:ring-state-warn/40"
+                                  >
+                                    <ShieldAlertIcon className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
                             </td>
 
                             {/* Activo — silenciar sin borrar */}

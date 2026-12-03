@@ -16,30 +16,34 @@
 // en el sinóptico. Sin poder moverla, la ventana tapa precisamente lo que se
 // quería vigilar.
 //
+// LA X ES GRANDE Y ROJA
+// La misma que la de la ventana de Alarmas (`ui/Ventana.tsx`): ocupa todo el
+// alto de la barra, pegada a la esquina. La de antes era un aspa de 14 px y
+// en planta costaba acertarle.
+//
 // SE CIERRAN AL NAVEGAR
 // Un faceplate pertenece a la pantalla desde la que se abrió. Dejarlo
 // flotando sobre otra sección deja al operario mirando los datos de un equipo
 // que ya no está en pantalla, creyendo que son del que sí está. Eso es peor
 // que cerrar de más.
 // =========================================================================
-import { Suspense, lazy, useEffect, useRef, useState } from 'react';
-import { XIcon, Loader2Icon } from 'lucide-react';
+import { Suspense, lazy, useEffect } from 'react';
+import { Loader2Icon } from 'lucide-react';
 import { usePopups, cerrarPopup, cerrarTodos, type PopupAbierto } from './popups';
 import { useVistaActiva, GRUPO_POR_DEFECTO } from '../navegacion/store';
 import { useTamanoPantalla } from '../navegacion/PantallaEmbebida';
+import { BotonCerrarVentana, useVentanaArrastrable } from '../../../ui/Ventana';
 
 const PantallaEmbebida = lazy(() => import('../navegacion/PantallaEmbebida'));
 
-/** Alto de la barra de título, en px. Hace falta para las cuentas del arrastre. */
-const BARRA = 36;
-/** Lo que queda de ventana visible como mínimo al arrastrarla fuera. */
-const ASIDERO = 90;
+/**
+ * Alto de la barra de título, en px. Hace falta para las cuentas del
+ * arrastre. (Eran 36: con 40 el botón de cerrar da para el dedo.)
+ */
+const BARRA = 40;
 
 function Ventana({ popup, indice }: { popup: PopupAbierto; indice: number }) {
   const tam = useTamanoPantalla(popup.tipo);
-  const ref = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
-  const agarre = useRef<{ dx: number; dy: number } | null>(null);
 
   // El tamaño con el que se DIBUJÓ el tipo, salvo que la acción diga otro.
   // Es lo que uno espera: la ventana sale como la dibujaste, no encogida a
@@ -47,34 +51,8 @@ function Ventana({ popup, indice }: { popup: PopupAbierto; indice: number }) {
   const ancho = popup.ancho || tam?.ancho || 520;
   const alto = (popup.alto || tam?.alto || 380) + BARRA;
 
-  const bajar = (e: React.PointerEvent) => {
-    const r = ref.current?.getBoundingClientRect();
-    if (!r) return;
-    agarre.current = { dx: e.clientX - r.left, dy: e.clientY - r.top };
-    // Al empezar a arrastrar se pasa de «centrada» a coordenadas fijas, y hay
-    // que sembrarlas con las que tiene AHORA MISMO: sin esto la ventana da un
-    // salto al primer movimiento.
-    setPos({ x: r.left, y: r.top });
-    e.currentTarget.setPointerCapture(e.pointerId);
-  };
-
-  const mover = (e: React.PointerEvent) => {
-    const g = agarre.current;
-    if (!g) return;
-    const maxX = window.innerWidth - ASIDERO;
-    const maxY = window.innerHeight - BARRA;
-    setPos({
-      x: Math.min(Math.max(e.clientX - g.dx, ASIDERO - ancho), maxX),
-      y: Math.min(Math.max(e.clientY - g.dy, 0), maxY),
-    });
-  };
-
-  const soltar = (e: React.PointerEvent) => {
-    agarre.current = null;
-    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-  };
+  // Se arrastra por la barra (ver `ui/Ventana.tsx`).
+  const { ref, pos, asa, arrastrando } = useVentanaArrastrable(ancho, BARRA);
 
   const z = 1000 + indice * 2;
 
@@ -124,29 +102,15 @@ function Ventana({ popup, indice }: { popup: PopupAbierto; indice: number }) {
         }}
       >
         <div
-          onPointerDown={bajar}
-          onPointerMove={mover}
-          onPointerUp={soltar}
-          onPointerCancel={soltar}
-          className="flex shrink-0 select-none items-center justify-between gap-2 border-b border-tema-borde-suave bg-tema-superficie-alt px-3"
-          style={{ height: BARRA, cursor: agarre.current ? 'grabbing' : 'grab', touchAction: 'none' }}
+          {...asa}
+          // Sin relleno a la derecha: el botón de cerrar llega a la esquina.
+          className="flex shrink-0 select-none items-center justify-between gap-2 border-b border-tema-borde-suave bg-tema-superficie-alt pl-3"
+          style={{ height: BARRA, cursor: arrastrando ? 'grabbing' : 'grab', touchAction: 'none' }}
         >
           <span className="truncate text-xs font-bold text-tema-sobre-superficie">
             {popup.titulo || 'Faceplate'}
           </span>
-          <button
-            type="button"
-            // El cierre va en `pointerup`: en `click` el arrastre que empieza
-            // sobre la X y termina fuera acaba cerrando igual.
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              cerrarPopup(popup.id);
-            }}
-            aria-label="Cerrar"
-            className="rounded-md p-1 text-tema-sobre-superficie-alt transition hover:bg-tema-superficie"
-          >
-            <XIcon className="h-3.5 w-3.5" />
-          </button>
+          <BotonCerrarVentana alto={BARRA} alCerrar={() => cerrarPopup(popup.id)} />
         </div>
 
         <div style={{ position: 'relative', flex: 1, minHeight: 0 }}>

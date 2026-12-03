@@ -116,11 +116,21 @@ interface PlcInfo {
   sin_monitorizar?: number;
   /** Variables de este PLC que usa el proyecto (pantallas, alarmas, histórico). */
   en_uso?: number;
+  /**
+   * Variables de este PLC que algún puesto tiene EN PANTALLA ahora mismo
+   * (lo declara cada runtime; ver `services/tagsALaVista.ts`).
+   */
+  a_la_vista?: number;
   /** Cómo va la lectura por turnos de las que no caben. */
   sondeo?: {
+    /** En pantalla y sin sitio en la subscription: se leen en cada ciclo. */
+    a_la_vista?: number;
+    /** De alarmas/histórico y sin sitio: también en cada ciclo. */
+    fijas?: number;
     rapidas: number;
     lentas: number;
     ciclo_ms: number;
+    vuelta_rapidas_ms?: number;
     vuelta_lentas_ms: number;
   };
 }
@@ -1459,18 +1469,32 @@ export function Configuracion() {
                               </FilaDato>
                               <FilaDato etiqueta="Por turnos">
                                 <span className="font-mono text-[12px] tabular-nums">
-                                  {plcInfoSel.sondeo?.rapidas ?? 0} del proyecto ·{' '}
-                                  {plcInfoSel.sondeo?.lentas ?? 0} resto
+                                  {(plcInfoSel.sondeo?.rapidas ?? 0) +
+                                    (plcInfoSel.sondeo?.fijas ?? 0)}{' '}
+                                  del proyecto · {plcInfoSel.sondeo?.lentas ?? 0} resto
                                 </span>
                               </FilaDato>
+                              {/* Lo que algún puesto tiene delante ahora
+                                  mismo: es lo que se lee primero. */}
+                              {(plcInfoSel.a_la_vista ?? 0) > 0 && (
+                                <FilaDato etiqueta="En pantalla ahora">
+                                  <span className="font-mono text-[12px] tabular-nums">
+                                    {plcInfoSel.a_la_vista}
+                                    {(plcInfoSel.sondeo?.a_la_vista ?? 0) > 0
+                                      ? ` · ${plcInfoSel.sondeo?.a_la_vista} leídas en cada ciclo`
+                                      : ''}
+                                  </span>
+                                </FilaDato>
+                              )}
                               <div className="border-t border-slate-100 px-3 py-2.5 dark:border-navy-slate/60">
                                 <p className="text-[11px] leading-relaxed text-slate-400">
                                   La CPU no admite más variables en tiempo real. Se
-                                  dan primero a las {plcInfoSel.en_uso ?? 0} que usa
-                                  el proyecto (pantallas, alarmas, histórico); el
-                                  resto se lee por turnos
+                                  dan primero a las de alarmas e histórico y después
+                                  al resto de las {plcInfoSel.en_uso ?? 0} que usa el
+                                  proyecto. Lo que esté en pantalla y no tenga sitio
+                                  se lee en cada ciclo; lo demás, por turnos
                                   {plcInfoSel.sondeo?.vuelta_lentas_ms
-                                    ? `, una vuelta cada ${(plcInfoSel.sondeo.vuelta_lentas_ms / 1000).toFixed(1)} s`
+                                    ? ` (una vuelta cada ${(plcInfoSel.sondeo.vuelta_lentas_ms / 1000).toFixed(1)} s las que nadie usa)`
                                     : ''}
                                   .
                                 </p>

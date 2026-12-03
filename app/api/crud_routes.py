@@ -35,7 +35,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from app.api.auth_routes import exigir_rol, usuario_de
-from app.core.auth_manager import Sesion
+from app.core.auth_manager import Sesion, tiene_permiso
 from app.core.crud_manager import ErrorCrud
 
 router = APIRouter()
@@ -51,6 +51,41 @@ def _crud(request: Request):
 
 def _error(exc: ErrorCrud) -> HTTPException:
     return HTTPException(exc.codigo, exc.mensaje)
+
+
+# El tag de RESET de una alarma (`alarmas_def.tag_reconocimiento`) decide en
+# qué variable del PLC se escribe cuando alguien reconoce esa alarma. Ponerlo
+# o cambiarlo es, a efectos prácticos, configurar una escritura en la
+# máquina: pide el MISMO rol que habilitar un tag para escritura, no el
+# `Usuarios` que basta para el resto de este CRUD. Sin esto, cualquiera con
+# sesión podría apuntar el reset de una alarma a otra variable y esperar a
+# que la reconozca alguien con permiso.
+ROL_TAG_DE_RESET = "Administradores"
+_CAMPOS_DE_RESET = ("tag_reconocimiento", "bit_reconocimiento")
+
+
+def _exigir_rol_para_reset(recurso: str, valores: Dict[str, Any],
+                           sesion: Optional[Sesion], al_crear: bool) -> None:
+    if recurso != "alarmas_def":
+        return
+    if al_crear:
+        # Al crear, los campos vacíos no cuentan: el editor los manda en
+        # NULL con cada alarma nueva.
+        toca = any(valores.get(c) not in (None, "") for c in _CAMPOS_DE_RESET)
+    else:
+        # Al actualizar cuenta que VENGAN: quitar el reset también cambia lo
+        # que hace la máquina al reconocer.
+        toca = any(c in valores for c in _CAMPOS_DE_RESET)
+    if not toca or sesion is None:
+        # `sesion` es None solo si `exigir_rol` dejó pasar sin sesión
+        # (autenticación desactivada o sistema sin cuentas todavía).
+        return
+    if not tiene_permiso(sesion.categoria, ROL_TAG_DE_RESET):
+        raise HTTPException(
+            403,
+            "El tag de reset de una alarma decide en qué variable del PLC se "
+            "escribe al reconocerla. Para cambiarlo hace falta al menos "
+            f"'{ROL_TAG_DE_RESET}' (tu categoría es '{sesion.categoria}').")
 
 
 class CuerpoLibre(BaseModel):
@@ -320,6 +355,7 @@ async def crear(
         },
     }),
 ) -> dict:
+    _exigir_rol_para_reset(recurso, cuerpo.model_dump(), sesion, al_crear=True)
     try:
         # El `usuario_id` sale de la SESIÓN, no del cuerpo: es la firma de
         # quién hizo la acción, y firmarla el propio cliente no valdría nada.
@@ -385,6 +421,7 @@ async def actualizar(
         },
     }),
 ) -> dict:
+    _exigir_rol_para_reset(recurso, cuerpo.model_dump(), sesion, al_crear=False)
     try:
         resultado = await _crud(request).actualizar(
             recurso, id_, cuerpo.model_dump(), db_id,

@@ -17,6 +17,9 @@
 //    dato real llega cuando el PLC cambia (sampling mínimo del S7 = 1000 ms).
 //  * La selección de variables (checkbox de Configuración) es 100% del
 //    frontend y se persiste en localStorage.
+//  * Por el mismo socket se le DICE al servidor qué variables hay en
+//    pantalla (`declararVista`): con un programa de miles de variables es lo
+//    que le permite leer primero las que alguien está mirando.
 // =========================================================================
 import { InfoPlc, PlcVariable, PlcVendor } from '../models/plc';
 import { toPlcVariables } from './plcAdapter';
@@ -72,6 +75,43 @@ class RealPLCServiceImpl {
     // esperando un token que nunca iba a llegar, se abre ya, sin esperar al
     // siguiente reintento.
     if (antes !== false && valor === false) this.openSocket();
+  }
+
+  // ---- Qué hay en pantalla -------------------------------------------- //
+  //
+  // Una CPU con miles de variables no deja monitorizarlas todas, y las que
+  // no caben se leen por turnos. Para que el turno de las que el operario
+  // TIENE DELANTE sea «en cada ciclo» y no «cuando toque», el runtime le
+  // dice al servidor cuáles son (ver `services/tagsALaVista.ts`, que es
+  // quien junta lo que dibuja cada pantalla y cada faceplate abierto).
+  //
+  // Se guarda lo último declarado para repetirlo al reconectar: el servidor
+  // lo olvida en cuanto se cae el socket, que es lo correcto —una vista que
+  // ya no está no mira nada—, así que al volver hay que decírselo otra vez.
+  private vista: string[] = [];
+  private firmaVista = '';
+
+  /**
+   * Declara las variables (`<plc>|<tag>`) que este puesto tiene en pantalla
+   * ahora mismo. SUSTITUYE a lo declarado antes; una lista vacía significa
+   * «nada». Repetir lo mismo no manda nada.
+   */
+  declararVista(claves: string[]) {
+    const firma = claves.join('\n');
+    if (firma === this.firmaVista) return;
+    this.firmaVista = firma;
+    this.vista = claves;
+    this.enviarVista();
+  }
+
+  private enviarVista() {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return; // irá en `onopen`
+    try {
+      ws.send(JSON.stringify({ tipo: 'viendo', claves: this.vista }));
+    } catch {
+      /* el socket se cerró entre medias: se repetirá al reconectar */
+    }
   }
 
   private rate = 1000;
@@ -260,7 +300,12 @@ class RealPLCServiceImpl {
     const ws = new WebSocket(url);
     this.ws = ws;
 
-    ws.onopen = () => this.marcarConexion(true);
+    ws.onopen = () => {
+      this.marcarConexion(true);
+      // Un socket nuevo es una vista nueva para el servidor: no sabe qué
+      // hay en pantalla hasta que se le repite.
+      if (this.vista.length > 0) this.enviarVista();
+    };
     // El resto del sistema escucha `hmi:conexion` para RESINCRONIZAR al
     // volver: mientras el socket estuvo caído se perdieron los eventos de
     // proyecto y de runtime, y el snapshot que manda el servidor al conectar

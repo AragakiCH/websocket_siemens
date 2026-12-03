@@ -150,8 +150,8 @@ _LIGHT = {
     "tertiary": "#4b607c", "onTertiary": "#ffffff",
     "tertiaryContainer": "#d3e4ff", "onTertiaryContainer": "#031c35",
     # Alarma, aviso y normal valen LO MISMO en claro y en oscuro, y son los
-    # tres que la aplicacion ya usa (tailwind `state.*`, la tabla de alarmas,
-    # el banner). Un rojo de alarma que cambia de tono al pasar a modo noche
+    # tres que la aplicacion ya usa (tailwind `state.*`, la tabla de
+    # alarmas). Un rojo de alarma que cambia de tono al pasar a modo noche
     # es exactamente lo que no puede pasar: el operario lo reconoce de lejos.
     "error": "#ef4444", "onError": "#ffffff",
     "errorContainer": "#ffdad6", "onErrorContainer": "#410002",

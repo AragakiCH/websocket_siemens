@@ -54,6 +54,29 @@ export const TIPO_OPC_A_TIA: Record<string, string> = {
 /** Alto máximo de la lista. Se usa también para decidir si cabe debajo. */
 const ALTO_LISTA = 288;
 
+// ─── ¿Existe ese tag? Sin recorrer la lista ──────────────────────
+//
+// Con un PLC de 3.300 variables y 260 alarmas hay 260 selectores en pantalla
+// —el doble desde que cada alarma tiene también su tag de reset—, y cada uno
+// preguntaba «¿este tag está entre los descubiertos?» RECORRIENDO la lista
+// entera en cada dibujo: casi un millón de comparaciones por cada tecla que
+// se escribía en cualquier celda de la tabla. Se notaba al teclear.
+//
+// Las claves de una lista se calculan UNA vez y se guardan junto a la propia
+// lista (un `WeakMap`: cuando la lista se tira, su índice se va con ella).
+// Todos los selectores que reciben la misma lista comparten el índice.
+const claves = new WeakMap<TagRemoto[], Set<string>>();
+
+function clavesDe(tags: TagRemoto[]): Set<string> {
+  let s = claves.get(tags);
+  if (!s) {
+    s = new Set();
+    for (const t of tags) s.add(claveTag(t));
+    claves.set(tags, s);
+  }
+  return s;
+}
+
 function resumirValor(v: any): string {
   if (v === null || v === undefined) return '—';
   if (typeof v === 'boolean') return v ? 'true' : 'false';
@@ -67,6 +90,8 @@ export function SelectorTagPlc({
   tags,
   cargando,
   sinPlcs,
+  placeholder = '<None>',
+  etiqueta = 'Tag del PLC',
 }: {
   valor: string;
   /**
@@ -84,6 +109,10 @@ export function SelectorTagPlc({
   cargando: boolean;
   /** No hay ningún PLC dado de alta (distinto de "hay, pero sin conectar"). */
   sinPlcs: boolean;
+  /** Lo que se lee con el campo vacío. */
+  placeholder?: string;
+  /** Nombre accesible del campo (para distinguir dos selectores en una fila). */
+  etiqueta?: string;
 }) {
   const [abierto, setAbierto] = useState(false);
   const [resaltado, setResaltado] = useState(0);
@@ -108,13 +137,17 @@ export function SelectorTagPlc({
 
   // Se filtra por PLC y por tag a la vez: escribir "temp" encuentra el tag,
   // escribir "PLC_2" acota al equipo.
+  //
+  // SOLO CON LA LISTA ABIERTA. Cerrada no se enseña ninguna sugerencia, así
+  // que filtrar miles de tags por cada fila de la tabla era trabajo tirado.
   const sugerencias = useMemo(() => {
+    if (!abierto) return [];
     const t = valor.trim().toLowerCase();
     const lista = t
       ? tags.filter((x) => `${x.plc}|${x.tag}`.toLowerCase().includes(t))
       : tags;
     return lista.slice(0, 60);
-  }, [tags, valor]);
+  }, [tags, valor, abierto]);
 
   const abrir = () => {
     const r = caja.current?.getBoundingClientRect();
@@ -154,7 +187,7 @@ export function SelectorTagPlc({
   };
 
   const puesto = !!valor.trim();
-  const conocido = puesto && tags.some((t) => claveTag(t) === valor.trim());
+  const conocido = puesto && clavesDe(tags).has(valor.trim());
 
   return (
     <div ref={caja} className="relative">
@@ -173,8 +206,8 @@ export function SelectorTagPlc({
         }}
         onFocus={abrir}
         onKeyDown={teclas}
-        placeholder="<None>"
-        aria-label="Tag del PLC"
+        placeholder={placeholder}
+        aria-label={etiqueta}
         aria-expanded={abierto}
         title={
           puesto && !conocido

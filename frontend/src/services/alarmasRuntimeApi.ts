@@ -28,9 +28,9 @@
 //   la lista cada dos segundos con cinco PCs abiertos serían 150 consultas
 //   por minuto contra la base para, casi siempre, recibir lo mismo.
 //
-//   El backend manda el evento COMPLETO, no un "algo cambió": así el banner
-//   se actualiza sin una sola petición extra. La recarga por REST queda para
-//   el arranque y para el botón de refrescar.
+//   El backend manda el evento COMPLETO, no un "algo cambió". La recarga por
+//   REST queda para el arranque, para cuando llega un evento y para el botón
+//   de refrescar.
 // =========================================================================
 import { fetchAuth } from './authApi';
 
@@ -70,7 +70,7 @@ export interface EventoAlarma {
 export interface Pendientes {
   alarmas: EventoAlarma[];
   total: number;
-  /** Cuántas hay de cada severidad. Lo calcula el backend para el banner. */
+  /** Cuántas hay de cada severidad. Lo calcula el backend. */
   por_severidad: Record<string, number>;
   /** La más grave y más antigua. `null` si no hay nada pendiente. */
   peor: EventoAlarma | null;
@@ -120,7 +120,7 @@ export const CLASE_DE_SEVERIDAD: Record<number, string> = {
  * verdad la va a ignorar igual.
  */
 export function tonoSeveridad(s: number): {
-  texto: string; fondo: string; borde: string; punto: string; banner: string;
+  texto: string; fondo: string; borde: string; punto: string;
 } {
   if (s <= 1) {
     return {
@@ -128,7 +128,6 @@ export function tonoSeveridad(s: number): {
       fondo: 'bg-state-error',
       borde: 'border-state-error',
       punto: 'bg-white',
-      banner: 'bg-state-error text-white',
     };
   }
   if (s === 2) {
@@ -137,7 +136,6 @@ export function tonoSeveridad(s: number): {
       fondo: 'bg-state-error/10',
       borde: 'border-state-error/30',
       punto: 'bg-state-error',
-      banner: 'bg-state-error/95 text-white',
     };
   }
   if (s === 3) {
@@ -146,7 +144,6 @@ export function tonoSeveridad(s: number): {
       fondo: 'bg-state-warn/10',
       borde: 'border-state-warn/30',
       punto: 'bg-state-warn',
-      banner: 'bg-state-warn text-white',
     };
   }
   if (s === 4) {
@@ -155,7 +152,6 @@ export function tonoSeveridad(s: number): {
       fondo: 'bg-siemens/10',
       borde: 'border-siemens/30',
       punto: 'bg-siemens',
-      banner: 'bg-siemens text-white',
     };
   }
   return {
@@ -163,7 +159,6 @@ export function tonoSeveridad(s: number): {
     fondo: 'bg-slate-100 dark:bg-navy-slate/40',
     borde: 'border-slate-200 dark:border-navy-slate',
     punto: 'bg-slate-400',
-    banner: 'bg-slate-600 text-white',
   };
 }
 
@@ -343,13 +338,57 @@ export async function fetchEstadoMotor(): Promise<EstadoMotor> {
 }
 
 // ─── Acciones ────────────────────────────────────────────────────
+//
+// RECONOCER PUEDE MANDAR UN RESET AL PLC. Si la alarma tiene tag de reset
+// (Configuración de alarmas → «Reset al reconocer»), el servidor escribe ahí
+// un pulso ANTES de darla por reconocida. Si no puede —el PLC no contesta, el
+// tag no está habilitado, la sesión no tiene permiso de escritura—, la
+// alarma NO se reconoce y contesta con el motivo: 403 (permiso) o 409 (no se
+// pudo escribir). `motivoDeRechazo()` lo deja listo para enseñarlo.
 
 export async function reconocer(id: number): Promise<any> {
   return fetchAuth(`/alarmas/${id}/reconocer`, { method: 'POST' });
 }
 
-export async function reconocerTodas(): Promise<any> {
-  return fetchAuth('/alarmas/reconocer-todas', { method: 'POST' });
+/** Lo que contesta «reconocer todas». */
+export interface ResultadoReconocerTodas {
+  reconocidas: number;
+  /** Las que se quedaron pendientes porque su reset no se pudo mandar. */
+  sin_reconocer: number;
+  /** Por qué, una frase por cada reset que falló. */
+  motivos: string[];
+}
+
+export async function reconocerTodas(): Promise<ResultadoReconocerTodas> {
+  const r = await fetchAuth('/alarmas/reconocer-todas', { method: 'POST' });
+  return {
+    reconocidas: Number(r?.reconocidas ?? 0),
+    sin_reconocer: Number(r?.sin_reconocer ?? 0),
+    motivos: Array.isArray(r?.motivos) ? r.motivos.map(String) : [],
+  };
+}
+
+/**
+ * Por qué no se pudo reconocer, en una frase para el operador.
+ *
+ * Lo que manda el servidor cuando el rechazo es por el RESET (viene
+ * explicado: qué tag, y qué pasó). Para el 403 de siempre —la sesión no
+ * llega a `Usuarios`— y el 401, la frase corta de esta pantalla.
+ */
+export function motivoDeRechazo(e: any, corto = false): string {
+  const texto = typeof e?.message === 'string' ? e.message : '';
+  const delReset = /reset/i.test(texto);
+  if (e?.status === 401) return 'Inicia sesión para reconocer.';
+  if (e?.status === 403 && !delReset) {
+    return corto
+      ? 'Tu usuario no puede reconocer alarmas.'
+      : 'Reconocer una alarma queda firmado con tu nombre, así que hace ' +
+          'falta haber iniciado sesión con categoría Usuarios o superior.';
+  }
+  if ((e?.status === 403 || e?.status === 409) && texto) return texto;
+  return corto
+    ? 'No se pudo reconocer. Inténtalo de nuevo.'
+    : texto || 'No se pudo reconocer la alarma.';
 }
 
 // ─── Eventos en vivo ─────────────────────────────────────────────

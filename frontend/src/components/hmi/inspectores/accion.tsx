@@ -127,8 +127,8 @@ const TIPOS: { valor: TipoAccion; label: string; ayuda: string }[] = [
     valor: 'ir-a-seccion',
     label: 'Ir a una sección',
     ayuda:
-      'Abre una sección del Menú Lateral. Usa el mismo mando que el menú y ' +
-      'que las pestañas de la barra, así que los tres se sincronizan solos.',
+      'Abre una sección del Menú Lateral. Usa el mismo mando que el menú, ' +
+      'así que el botón y el menú se sincronizan solos.',
   },
   {
     valor: 'abrir-en-panel',

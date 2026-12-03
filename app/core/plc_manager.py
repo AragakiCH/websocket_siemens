@@ -202,6 +202,14 @@ class PlcManager:
         # preferencias y cada PLC reparte en el orden de su browse.
         self._tags_en_uso = None
 
+        # Y qué hay EN PANTALLA ahora mismo: lo dice cada vista por su
+        # WebSocket (ver `ConnectionManager.declarar_vista`). Cuando cambia
+        # —alguien navega a otra pantalla— se avisa a los PLCs para que lean
+        # ya lo que acaba de quedar a la vista.
+        escuchar = getattr(manager, "al_cambiar_vista", None)
+        if escuchar is not None:
+            escuchar(self._vista_cambiada)
+
     def _persistir(self) -> None:
         """Vuelca a disco los PLCs gestionados actualmente."""
         self._store.guardar(list(self._endpoints.values()))
@@ -351,8 +359,12 @@ class PlcManager:
             # vistas ya abiertas (ver SubscriptionHandler._conectar_y_suscribir).
             snapshot_global=self.build_snapshot_message,
             tags_store=self._tags_store,
-            # Para repartir los MonitoredItems cuando no caben todos.
+            # Para repartir los MonitoredItems cuando no caben todos: qué
+            # usa el proyecto, qué necesita el servidor a todas horas y qué
+            # hay en pantalla ahora mismo.
             prioridad=self.tags_en_uso_de,
+            permanentes=self.tags_permanentes_de,
+            a_la_vista=getattr(self._manager, "tags_a_la_vista", None),
         )
         self._handlers[plc_id] = handler
         self._endpoints[plc_id] = ep
@@ -626,6 +638,27 @@ class PlcManager:
             return frozenset()
         return self._tags_en_uso.de_plc(plc_id)
 
+    def tags_permanentes_de(self, plc_id: str):
+        """
+        De esos, los que el servidor necesita a todas horas (alarmas,
+        histórico, grabaciones), haya o no alguien mirándolos.
+        """
+        if self._tags_en_uso is None:
+            return frozenset()
+        permanentes = getattr(self._tags_en_uso, "permanentes_de", None)
+        return permanentes(plc_id) if permanentes is not None else frozenset()
+
+    def _vista_cambiada(self) -> None:
+        """
+        Una vista ha cambiado de pantalla (o se ha conectado, o se ha ido).
+        Se avisa a cada PLC para que lea YA lo que acaba de quedar a la
+        vista, sin esperar a su siguiente ciclo.
+        """
+        for handler in list(self._handlers.values()):
+            avisar = getattr(handler, "avisar_vista", None)
+            if avisar is not None:
+                avisar()
+
     # ------------------------------------------------------------------ #
     # Para exportar / importar proyectos (ver app/api/intercambio.py)
     # ------------------------------------------------------------------ #
@@ -754,7 +787,7 @@ class PlcManager:
         plcs = [h.health() for h in self._handlers.values()]
         conectados = sum(1 for p in plcs if p["conectado"])
         total_tags = sum(p["num_tags"] for p in plcs)
-        return {
+        salud = {
             "status": "ok",
             "num_plcs": len(plcs),
             "plcs_conectados": conectados,
@@ -762,6 +795,12 @@ class PlcManager:
             "clientes_ws": self._manager.count(),
             "plcs": plcs,
         }
+        # Cuántos puestos han dicho qué tienen en pantalla, y cuántas
+        # variables suman (ver `ConnectionManager.declarar_vista`).
+        resumen = getattr(self._manager, "resumen_vistas", None)
+        if resumen is not None:
+            salud["vistas"] = resumen()
+        return salud
 
     # ------------------------------------------------------------------ #
     # Escritura en el PLC

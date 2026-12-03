@@ -3,27 +3,33 @@
 // Las alarmas pendientes, DENTRO del lienzo.
 //
 // QUÉ HUECO LLENA
-// Hasta ahora las alarmas se veían en tres sitios: la franja de arriba (solo
-// la peor), la pantalla de Alarmas (todas, fuera del HMI) y un contador en el
-// menú. Ninguno vive en la pantalla que el operador mira: quien diseña la
-// sinóptica de la Línea 2 no podía poner "las alarmas de la Línea 2" al lado
-// de sus válvulas. Este widget es eso: una lista que se coloca, se estira y
-// se filtra como cualquier otro widget.
+// Las alarmas se veían en la pantalla de Alarmas (todas, fuera del HMI) y en
+// un contador del menú. Ninguno vive en la pantalla que el operador mira:
+// quien diseña la sinóptica de la Línea 2 no podía poner "las alarmas de la
+// Línea 2" al lado de sus válvulas. Este widget es eso: una lista que se
+// coloca, se estira y se filtra como cualquier otro widget.
+//
+// ES EL AVISO DE ALARMAS DEL RUNTIME
+// Hubo además una franja roja arriba de toda la aplicación, que aparecía al
+// saltar una alarma y empujaba la pantalla hacia abajo. En planta pidieron
+// quitarla (dic 2026): con este widget en la pantalla ya se ve lo que hay.
+// Una pantalla que no lo lleve NO avisa de las alarmas.
 //
 // NO REINVENTA NADA
-// Consume `/alarmas/pendientes` con los mismos helpers que la franja y la
-// pantalla de Alarmas (`alarmasRuntimeApi`): mismos colores por severidad,
-// mismo "hace X", misma regla de qué es pendiente. Si mañana cambia el orden
-// o el significado de "pendiente" en el backend, aquí cambia solo.
+// Consume `/alarmas/pendientes` con los mismos helpers que la pantalla de
+// Alarmas (`alarmasRuntimeApi`): mismos colores por severidad, mismo "hace
+// X", misma regla de qué es pendiente. Si mañana cambia el orden o el
+// significado de "pendiente" en el backend, aquí cambia solo.
 //
 // DE DÓNDE SALEN LOS DATOS, Y POR QUÉ ASÍ
 // Una lectura al montar y, a partir de ahí, los eventos del WebSocket que ya
 // está abierto (`alarma.activada` / `normalizada` / `reconocida`). Sin
-// polling, igual que la franja: con cinco pantallas y tres widgets en cada
-// una, preguntar cada dos segundos serían cientos de consultas por minuto a
-// la base para recibir lo mismo casi siempre. Al recibir un evento se RECARGA
-// la lista en vez de tocarla en memoria, por el mismo motivo que allí: las
-// reglas de qué es pendiente y en qué orden son del backend.
+// polling: con cinco pantallas y tres widgets en cada una, preguntar cada
+// dos segundos serían cientos de consultas por minuto a la base para recibir
+// lo mismo casi siempre. Al recibir un evento se RECARGA la lista en vez de
+// tocarla en memoria: las reglas de qué es pendiente y en qué orden son del
+// backend, y duplicarlas aquí es garantizar que un día digan cosas
+// distintas.
 //
 // EL FILTRO ES LO QUE LO HACE ÚTIL EN UNA PANTALLA
 // Sin filtro sería la pantalla de Alarmas en pequeño. Con él, cada pantalla
@@ -56,9 +62,9 @@
 // cambia: ahí no sobra nada, y el aire saldría del mensaje.
 //
 // EL BOTÓN «VER TODAS»
-// Lleva a la pantalla de Alarmas (pendientes e histórico), como el de la
-// franja de arriba. Desde allí, la flecha de volver devuelve a esta misma
-// pantalla del HMI.
+// Abre la VENTANA de Alarmas (pendientes e histórico) encima de la pantalla,
+// sin salir de ella: ver `alarms/VentanaAlarmas.tsx`. Al cerrarla se sigue
+// donde se estaba.
 //
 // Y tiene que poder pulsarse SIEMPRE. Un widget de adorno colocado encima se
 // queda con el puntero en toda su caja, también donde no pinta nada, y el
@@ -87,12 +93,14 @@ import {
 import type { CustomWidgetDef, RenderCtx, InspectorCtx } from '../types';
 import { estiloDeParte } from '../../partes';
 import { SimboloClase } from '../../../alarms/SimboloClase';
+import { abrirVentanaAlarmas } from '../../../alarms/ventanaAlarmas';
 import {
   alRecibirAlarma,
   colorBarra,
   colorSimbolo,
   fetchPendientes,
   haceCuanto,
+  motivoDeRechazo,
   nombreUsuario,
   partesTag,
   reconocer as apiReconocer,
@@ -130,7 +138,7 @@ export interface ConfigAlarmas {
    * (Es el mismo ajuste que antes enseñaba «hace X» en cada fila.)
    */
   hora: boolean;
-  /** Botón de la cabecera que abre la pantalla de Alarmas. */
+  /** Botón de la cabecera que abre la ventana de Alarmas. */
   verTodas: boolean;
   /** Columna SÍMBOLO – ID: el icono de la clase y el número de la alarma. */
   colId: boolean;
@@ -332,13 +340,10 @@ function WidgetAlarmas({ widget, interactivo }: RenderCtx) {
       await apiReconocer(a.id);
       await refrescar();
     } catch (e: any) {
-      setAviso(
-        e?.status === 403
-          ? 'Tu usuario no puede reconocer alarmas.'
-          : e?.status === 401
-            ? 'Inicia sesión para reconocer.'
-            : 'No se pudo reconocer. Inténtalo de nuevo.'
-      );
+      // Con tag de reset, reconocer manda antes un pulso al PLC. Si no sale,
+      // la alarma sigue pendiente y el servidor dice por qué: se enseña tal
+      // cual, que es lo que el operador necesita saber.
+      setAviso(motivoDeRechazo(e, true));
     } finally {
       setOcupada(null);
     }
@@ -883,11 +888,15 @@ function BotonReconocer({
 // ─── El botón «Ver todas» ────────────────────────────────────────
 
 /**
- * Abre la pantalla de Alarmas.
+ * Abre las Alarmas: pendientes e histórico.
  *
- * Navega DENTRO de la aplicación (sin recargar): así la flecha de volver de
- * esa pantalla devuelve aquí, a la misma sección del HMI, y el WebSocket y
- * los valores del PLC no se pierden por el camino.
+ * EN EL RUNTIME, EN UNA VENTANA encima de la pantalla (`VentanaAlarmas`):
+ * el operador no sale del sinóptico, y al cerrarla sigue en la misma
+ * sección con sus valores en vivo.
+ *
+ * Donde no hay quien dibuje esa ventana (`abrirVentanaAlarmas()` devuelve
+ * `false`) se va a la página `/alarmas`, navegando DENTRO de la aplicación
+ * para no perder el WebSocket por el camino.
  *
  * `useNavigate` revienta si no hay enrutador por encima. Hoy lo hay siempre
  * —el Diseñador y la vista previa cuelgan del mismo—, pero un botón no puede
@@ -898,13 +907,25 @@ function BotonVerTodas(props: { interactivo: boolean; soloIcono: boolean }) {
   return useInRouterContext() ? (
     <BotonVerTodasSpa {...props} />
   ) : (
-    <CuerpoVerTodas {...props} alPulsar={() => window.location.assign('/alarmas')} />
+    <CuerpoVerTodas
+      {...props}
+      alPulsar={() => {
+        if (!abrirVentanaAlarmas()) window.location.assign('/alarmas');
+      }}
+    />
   );
 }
 
 function BotonVerTodasSpa(props: { interactivo: boolean; soloIcono: boolean }) {
   const navigate = useNavigate();
-  return <CuerpoVerTodas {...props} alPulsar={() => navigate('/alarmas')} />;
+  return (
+    <CuerpoVerTodas
+      {...props}
+      alPulsar={() => {
+        if (!abrirVentanaAlarmas()) navigate('/alarmas');
+      }}
+    />
+  );
 }
 
 function CuerpoVerTodas({
@@ -923,8 +944,8 @@ function CuerpoVerTodas({
       disabled={!interactivo}
       title={
         interactivo
-          ? 'Abrir la pantalla de Alarmas: pendientes e histórico'
-          : 'Abre la pantalla de Alarmas. Funciona en la vista previa, no en el Diseñador'
+          ? 'Abrir la ventana de Alarmas: pendientes e histórico'
+          : 'Abre la ventana de Alarmas. Funciona en la vista previa, no en el Diseñador'
       }
       aria-label="Ver todas las alarmas"
       className="hover:bg-siemens/15"
@@ -1134,7 +1155,7 @@ function InspectorAlarmas({ config, setConfig }: InspectorCtx) {
       <Casilla
         marcada={cfg.verTodas}
         alCambiar={(v) => poner({ verTodas: v })}
-        texto="Botón «Ver todas» (abre la pantalla de Alarmas)"
+        texto="Botón «Ver todas» (abre la ventana de Alarmas)"
       />
 
       <Casilla
@@ -1211,6 +1232,16 @@ function InspectorAlarmas({ config, setConfig }: InspectorCtx) {
         el Diseñador los botones se ven pero no actúan. El título se estiliza
         en <b>Apariencia → Título</b> y las filas en{' '}
         <b>Apariencia → Texto</b>.
+      </div>
+
+      {/* Dónde se pone el reset: es lo primero que se busca aquí, y no
+          está aquí. Va por alarma para que el pulso salga igual se
+          reconozca desde este widget, desde la ventana o con «todas». */}
+      <div className="rounded-lg bg-slate-100 px-2.5 py-2 text-[11px] leading-relaxed text-slate-500 dark:bg-navy-slate/40 dark:text-slate-400">
+        <b>Reset de la máquina al reconocer.</b> Se pone por alarma, no en
+        este widget: en <b>Alarmas → columna «Reset al reconocer»</b> («En
+        bloque» lo pone en muchas a la vez). Al reconocer una alarma que lo
+        tenga, el PLC recibe un pulso en ese tag.
       </div>
     </>
   );

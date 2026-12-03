@@ -64,12 +64,37 @@ Por eso «pendiente» NO es `estado != 'normalizada'`, sino:
 
 y `estado` guarda la última transición, que es otra pregunta distinta.
 
+RECONOCER PUEDE MANDAR UN RESET A LA MÁQUINA
+-------------------------------------------
+En muchas plantas una falla ENCLAVA: la máquina se para, un contacto se
+queda cerrado y no vuelve a arrancar hasta que alguien lo desenclava. En el
+SCADA de antes eso lo hacía el propio «reconocer»: no era solo darse por
+enterado, también mandaba el reset.
+
+Aquí es `tag_reconocimiento` (el «HMI acknowledgment tag» de TIA): si la
+regla lo tiene, al reconocer su alarma el servidor ESCRIBE en ese tag un
+PULSO —1 y, pasado `alarmas_pulso_reset_ms`, 0—, que es lo que hace un
+pulsador de reset. Sin tag, reconocer sigue siendo lo de siempre.
+
+Tres decisiones que conviene saber:
+
+  1. PRIMERO SE ESCRIBE, DESPUÉS SE RECONOCE. Si el reset no se puede mandar
+     (el PLC no contesta, el tag no existe, no está habilitado para
+     escritura, quien pulsa no tiene permiso de escritura), la alarma NO se
+     reconoce y se dice por qué. Al revés quedaría «reconocida» con la
+     máquina enclavada y sin ningún botón ya con el que mandar el reset.
+  2. ESCRIBE COMO CUALQUIER OTRA ESCRITURA: por `PlcManager.escribir_tags`,
+     con su lista blanca, su conversión de tipos y su auditoría. Aquí no hay
+     un camino aparte hacia el PLC (ver `usar_escritor`).
+  3. UN TAG, UN PULSO. «Reconocer todas» con veinte alarmas que comparten
+     el reset de la línea manda un pulso, no veinte.
+
 QUÉ NO HACE (todavía)
 ---------------------
   · Alarmas de comunicación ("se perdió el PLC"). La tabla las contempla
     (`tipo='comunicacion'`) y el sitio natural es `PlcManager`, no aquí.
-  · Reconocimiento desde el PLC (`tag_reconocimiento`). La columna existe y
-    se lee, pero nada la evalúa: haría falta escribir en el PLC.
+  · Reconocimiento DESDE el PLC (que un pulsador de campo reconozca la
+    alarma en el HMI). `bit_reconocimiento` sigue sin uso.
   · Retardo de activación (un valor que pasa el límite medio segundo). La
     banda muerta cubre el caso frecuente (oscilación en el límite); un
     retardo temporal es otra cosa y no hay columna para él.
@@ -78,9 +103,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("alarm_engine")
 
@@ -127,6 +153,27 @@ INTERVALO_RECARGA_S = 60.0
 PAGINA_REGLAS = 500
 MAX_REGLAS = 20000
 
+#: Lo que dura el pulso de reset si no se configura otra cosa. Un segundo:
+#: de sobra para cualquier ciclo de PLC, y lo que tarda en soltarse un
+#: pulsador de verdad.
+PULSO_RESET_MS = 1000
+
+
+class ErrorReconocimiento(Exception):
+    """
+    No se pudo reconocer la alarma, y `codigo` dice de qué tipo es el
+    motivo (es el código HTTP con el que contesta la API):
+
+      403  quien pulsa no tiene permiso para escribir en el PLC
+      409  el reset no se pudo mandar (PLC sin conexión, tag que no existe
+           o no está habilitado, el PLC lo rechazó…)
+    """
+
+    def __init__(self, mensaje: str, codigo: int = 409) -> None:
+        super().__init__(mensaje)
+        self.mensaje = mensaje
+        self.codigo = codigo
+
 
 def _ahora() -> str:
     """Instante actual en ISO 8601 con offset UTC explícito."""
@@ -158,6 +205,9 @@ class Regla:
     banda_muerta: float
     area: Optional[str]
     activo: bool
+    #: Tag en el que se escribe el pulso de RESET al reconocer la alarma
+    #: (`"<plc>|<tag>"`). Vacío = reconocer no escribe nada.
+    tag_reconocimiento: str = ""
 
     #: Si la condición se cumplía en la evaluación anterior. Es lo que
     #: convierte una comparación en un FLANCO: sin esta memoria, un valor que
@@ -328,6 +378,20 @@ class MotorAlarmas:
         self._running = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
+        # ---- Reset al reconocer -----------------------------------------
+        #: Con qué se escribe en el PLC: `await escritor(clave, valor,
+        #: usuario)`, que lanza si no pudo. Lo pone `main.py`; sin él, una
+        #: alarma con tag de reset no se puede reconocer (y se dice).
+        self._escritor: Optional[
+            Callable[[str, bool, str], Awaitable[None]]] = None
+        #: Lo que dura el pulso. 0 = no se devuelve a 0: lo baja el PLC.
+        self.pulso_reset_ms: int = max(0, int(getattr(
+            settings, "alarmas_pulso_reset_ms", PULSO_RESET_MS) or 0))
+        #: Pulsos en curso: tag -> (cuándo toca bajarlo, quién lo mandó).
+        self._pulsos: Dict[str, Tuple[float, str]] = {}
+        self._tareas_pulso: Dict[str, asyncio.Task] = {}
+        self.resets_enviados = 0
+
         #: En qué base están las alarmas. None = la de por defecto del CRUD.
         self.db_id: Optional[str] = getattr(settings, "alarmas_db_id", "") or None
 
@@ -374,6 +438,9 @@ class MotorAlarmas:
         # Un último volcado: los eventos encolados en el último medio segundo
         # se perderían al apagar, y son justo los del momento del apagado.
         await self._volcar()
+        # Y ningún reset se queda a 1 porque el servicio se apague a mitad
+        # de un pulso.
+        await self._soltar_pulsos()
         logger.info("Motor de alarmas detenido.")
 
     # ------------------------------------------------------------------ #
@@ -421,6 +488,8 @@ class MotorAlarmas:
                 banda_muerta=float(fila.get("banda_muerta") or 0.0),
                 area=fila.get("area"),
                 activo=bool(fila.get("activo", 1)),
+                tag_reconocimiento=str(
+                    fila.get("tag_reconocimiento") or "").strip(),
             )
             viejo = antes.get(rid)
             if viejo is not None:
@@ -444,6 +513,13 @@ class MotorAlarmas:
         logger.info("Reglas de alarma recargadas: %d (%d activas, %d con tag).",
                     len(nuevas), activas,
                     sum(1 for r in nuevas.values() if r.tag))
+        # Las reglas se leyeron: la base responde. Un error de ANTES (el
+        # típico: «no hay base dada de alta», al arrancar el servicio antes
+        # de configurarla) ya no describe nada, y la ventana de Alarmas lo
+        # seguía enseñando en rojo hasta que saltaba la primera alarma. Si
+        # el fallo era al ESCRIBIR y sigue ahí, `_volcar()` lo vuelve a
+        # apuntar en medio segundo.
+        self.ultimo_error = ""
         return {"reglas": len(nuevas), "activas": activas}
 
     async def _leer_reglas(self) -> List[dict]:
@@ -863,23 +939,124 @@ class MotorAlarmas:
                                   str(f.get("ts_activacion") or "")))
         return filas
 
-    async def reconocer(self, evento_id: int,
-                        usuario_id: Optional[int] = None) -> dict:
+    # ------------------------------------------------------------------ #
+    # Reset al reconocer
+    # ------------------------------------------------------------------ #
+    def usar_escritor(
+            self,
+            escritor: Optional[Callable[[str, bool, str], Awaitable[None]]],
+    ) -> None:
         """
-        El operador se da por enterado.
+        Con qué se manda el reset: `await escritor("<plc>|<tag>", valor,
+        usuario)`. Tiene que LANZAR si no escribió.
 
-        `usuario_id` NO viene del cliente: lo pone el router desde la sesión,
-        igual que en el resto del CRUD. Firmar el reconocimiento de una alarma
-        es justo el sitio donde no puede haber dudas de quién fue.
+        Se inyecta en vez de importar `PlcManager` aquí por lo mismo que el
+        `ConnectionManager` llega por `start()`: el motor no conoce a los
+        PLCs, y así la escritura pasa por el único sitio que ya valida la
+        lista blanca, convierte el tipo y audita.
         """
+        self._escritor = escritor
+
+    def tag_de_reset(self, def_id: Any) -> str:
+        """El tag de reset de esa regla, o `''` si no tiene (o ya no existe)."""
+        try:
+            regla = self.reglas.get(int(def_id))
+        except (TypeError, ValueError):
+            return ""
+        return regla.tag_reconocimiento if regla is not None else ""
+
+    async def _pulsar(self, tag: str, usuario: str) -> None:
+        """
+        Manda el pulso de reset: escribe 1 AHORA (y lanza si no puede) y
+        deja programado el 0.
+
+        Si ese tag ya está en mitad de un pulso —dos alarmas con el mismo
+        reset reconocidas una detrás de otra—, el pulso se ALARGA en vez de
+        mandar un 0 a destiempo que cortaría el segundo.
+        """
+        if self._escritor is None:
+            raise ErrorReconocimiento(
+                "Esta alarma manda un reset al PLC al reconocerla, pero el "
+                "servicio no tiene con qué escribir. Revisa el arranque.")
+        try:
+            await self._escritor(tag, True, usuario)
+        except ErrorReconocimiento:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise ErrorReconocimiento(
+                f"No se pudo mandar el reset ({tag.replace('|', ' · ')}): "
+                f"{exc}") from exc
+        self.resets_enviados += 1
+        logger.info("RESET %s · pulso de %d ms (por %s).", tag,
+                    self.pulso_reset_ms, usuario or "?")
+        if self.pulso_reset_ms <= 0:
+            return                  # el 0 lo pone el programa del PLC
+        self._pulsos[tag] = (
+            time.monotonic() + self.pulso_reset_ms / 1000.0, usuario)
+        tarea = self._tareas_pulso.get(tag)
+        if tarea is None or tarea.done():
+            self._tareas_pulso[tag] = asyncio.create_task(
+                self._bajar_pulso(tag))
+
+    async def _bajar_pulso(self, tag: str) -> None:
+        """Espera a que acabe el pulso de `tag` y escribe el 0."""
+        try:
+            while True:
+                pendiente = self._pulsos.get(tag)
+                if pendiente is None:
+                    return
+                falta = pendiente[0] - time.monotonic()
+                if falta <= 0:
+                    break
+                await asyncio.sleep(falta)
+        except asyncio.CancelledError:
+            # Se apaga el servicio: el 0 lo manda `_soltar_pulsos()`.
+            raise
+        _, usuario = self._pulsos.pop(tag, (0.0, ""))
+        self._tareas_pulso.pop(tag, None)
+        await self._escribir_cero(tag, usuario)
+
+    async def _escribir_cero(self, tag: str, usuario: str) -> None:
+        if self._escritor is None:
+            return
+        try:
+            await self._escritor(tag, False, usuario)
+        except Exception as exc:  # noqa: BLE001
+            # No hay a quién contestar: el reconocimiento ya se dio por
+            # bueno. Queda en el registro, y bien visible: un reset que se
+            # queda a 1 es justo lo que hay que saber.
+            self.ultimo_error = (
+                f"El reset {tag} se quedó a 1: no se pudo devolver a 0 "
+                f"({exc}).")
+            logger.error("El reset %s se quedó a 1: no se pudo devolver a "
+                         "0: %s", tag, exc)
+
+    async def _soltar_pulsos(self) -> None:
+        """Al apagar: los pulsos a medias se bajan ya."""
+        tareas = list(self._tareas_pulso.values())
+        self._tareas_pulso.clear()
+        for t in tareas:
+            t.cancel()
+        for t in tareas:
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        pendientes, self._pulsos = self._pulsos, {}
+        for tag, (_, usuario) in pendientes.items():
+            await self._escribir_cero(tag, usuario)
+
+    # ------------------------------------------------------------------ #
+    # Reconocer
+    # ------------------------------------------------------------------ #
+    async def _marcar_reconocida(self, evento_id: int, fila: dict,
+                                 usuario_id: Optional[int]) -> str:
+        """Apunta quién y cuándo, y avisa a las vistas. Devuelve la hora."""
         ts = _ahora()
         # Si sigue disparada se queda en 'activa' con la marca de
         # reconocimiento: decir 'reconocida' de algo que sigue ocurriendo
         # daría a entender que ya pasó.
-        actual = await self._crud.obtener("alarmas", evento_id, db_id=self.db_id)
-        fila = actual.get("fila") or {}
         sigue_activa = not fila.get("ts_normalizacion")
-
         await self._crud.actualizar(
             "alarmas", evento_id,
             {"ts_reconocimiento": ts,
@@ -892,21 +1069,107 @@ class MotorAlarmas:
                 "alarma": {"id": evento_id, "ts": ts,
                            "usuario_id": usuario_id},
             })
-        return {"ok": True, "id": evento_id, "ts_reconocimiento": ts}
+        return ts
+
+    async def reconocer(self, evento_id: int,
+                        usuario_id: Optional[int] = None,
+                        usuario: str = "",
+                        puede_escribir: bool = True) -> dict:
+        """
+        El operador se da por enterado — y, si la regla tiene tag de reset,
+        la máquina recibe el pulso.
+
+        `usuario_id` NO viene del cliente: lo pone el router desde la sesión,
+        igual que en el resto del CRUD. Firmar el reconocimiento de una alarma
+        es justo el sitio donde no puede haber dudas de quién fue.
+
+        `puede_escribir` es si esa sesión tiene permiso de escritura en el
+        PLC (lo decide el router con la misma regla que `POST /escritura`).
+        Solo cuenta cuando hay reset que mandar.
+
+        Lanza `ErrorReconocimiento` si había que mandar el reset y no se
+        pudo: en ese caso la alarma se queda como estaba, sin reconocer.
+        """
+        actual = await self._crud.obtener("alarmas", evento_id, db_id=self.db_id)
+        fila = actual.get("fila") or {}
+
+        # Ya estaba reconocida (dos operadores pulsan la misma a la vez): se
+        # queda con la firma del primero, y no se manda un segundo reset.
+        if fila.get("ts_reconocimiento"):
+            return {"ok": True, "id": evento_id, "ya_reconocida": True,
+                    "ts_reconocimiento": fila.get("ts_reconocimiento")}
+
+        tag = self.tag_de_reset(fila.get("alarma_def_id"))
+        if tag:
+            if not puede_escribir:
+                raise ErrorReconocimiento(
+                    "Reconocer esta alarma manda un reset a la máquina "
+                    f"({tag.replace('|', ' · ')}), y tu categoría no permite "
+                    "escribir en el PLC. Tiene que reconocerla alguien con "
+                    "permiso de escritura.", 403)
+            await self._pulsar(tag, usuario)
+
+        ts = await self._marcar_reconocida(evento_id, fila, usuario_id)
+        r = {"ok": True, "id": evento_id, "ts_reconocimiento": ts}
+        if tag:
+            r["reset"] = {"tag": tag, "pulso_ms": self.pulso_reset_ms}
+        return r
 
     async def reconocer_todas(self,
-                              usuario_id: Optional[int] = None) -> dict:
-        """Reconoce todo lo pendiente de una vez, tras una parada larga."""
+                              usuario_id: Optional[int] = None,
+                              usuario: str = "",
+                              puede_escribir: bool = True) -> dict:
+        """
+        Reconoce todo lo pendiente de una vez, tras una parada larga.
+
+        Los resets se mandan UNA vez por tag, antes de reconocer nada: con
+        veinte alarmas de la misma línea es un pulso, no veinte. Las alarmas
+        cuyo reset no se pudo mandar se quedan sin reconocer, y la respuesta
+        dice cuántas y por qué.
+        """
         filas = await self.pendientes(limite=500)
-        hechas = 0
+
+        tags: List[str] = []
         for f in filas:
+            tag = self.tag_de_reset(f.get("alarma_def_id"))
+            if tag and tag not in tags:
+                tags.append(tag)
+
+        enviados: List[str] = []
+        fallidos: Dict[str, str] = {}       # tag -> el motivo, para leerlo
+        for tag in tags:
+            if not puede_escribir:
+                fallidos[tag] = (
+                    f"{tag.replace('|', ' · ')}: es un reset a la máquina y "
+                    f"tu categoría no permite escribir en el PLC.")
+                continue
             try:
-                await self.reconocer(int(f["id"]), usuario_id)
+                await self._pulsar(tag, usuario)
+                enviados.append(tag)
+            except ErrorReconocimiento as exc:
+                fallidos[tag] = exc.mensaje
+
+        hechas = 0
+        sin_reconocer = 0
+        for f in filas:
+            tag = self.tag_de_reset(f.get("alarma_def_id"))
+            if tag and tag in fallidos:
+                sin_reconocer += 1
+                continue
+            try:
+                await self._marcar_reconocida(int(f["id"]), f, usuario_id)
                 hechas += 1
             except Exception as exc:  # noqa: BLE001
+                sin_reconocer += 1
                 logger.warning("No se pudo reconocer la alarma %s: %s",
                                f.get("id"), exc)
-        return {"ok": True, "reconocidas": hechas}
+        r: Dict[str, Any] = {"ok": True, "reconocidas": hechas,
+                             "sin_reconocer": sin_reconocer}
+        if enviados:
+            r["resets"] = enviados
+        if fallidos:
+            r["motivos"] = list(fallidos.values())
+        return r
 
     def estado(self) -> dict:
         """Diagnóstico del motor, para la pantalla de configuración."""
@@ -920,6 +1183,10 @@ class MotorAlarmas:
             "valores_evaluados": self.valores_vistos,
             "eventos_abiertos": self.eventos_abiertos,
             "eventos_cerrados": self.eventos_cerrados,
+            # Reglas que mandan un reset al PLC al reconocerlas, y cuántos
+            # pulsos se han mandado desde el arranque.
+            "reglas_con_reset": sum(1 for r in activas if r.tag_reconocimiento),
+            "resets_enviados": self.resets_enviados,
             "en_cola": len(self._cola),
             "ultima_recarga": self.ultima_recarga,
             "ultimo_error": self.ultimo_error,

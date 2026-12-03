@@ -155,12 +155,14 @@ async def lifespan(app: FastAPI):
     # de alarmas se crea al final del arranque).
     tags_en_uso = TagsEnUso()
     tags_en_uso.agregar_fuente("pantallas", project_store.claves_referenciadas)
+    # Las tres siguientes son PERMANENTES: el servidor necesita esas
+    # variables a todas horas, no solo cuando alguien las mira.
     tags_en_uso.agregar_fuente("historico", lambda: [
         clave for grupo in historizador.grupos.values() if grupo.activo
-        for clave in grupo.tags])
+        for clave in grupo.tags], permanente=True)
     tags_en_uso.agregar_fuente("grabaciones", lambda: [
         clave for g in grabador.grabaciones.values() if not g.terminada
-        for clave in g.tags])
+        for clave in g.tags], permanente=True)
 
     def _tags_de_alarmas():
         motor = getattr(app.state, "motor_alarmas", None)
@@ -168,7 +170,7 @@ async def lifespan(app: FastAPI):
             return []
         return [r.tag for r in motor.reglas.values() if r.activo and r.tag]
 
-    tags_en_uso.agregar_fuente("alarmas", _tags_de_alarmas)
+    tags_en_uso.agregar_fuente("alarmas", _tags_de_alarmas, permanente=True)
     plc_manager.usar_tags_en_uso(tags_en_uso)
     # El nivel de arriba: PROYECTOS, cada uno con sus pantallas y su
     # numeración propia. `project_store` guarda las pantallas (se llama así
@@ -270,6 +272,39 @@ async def lifespan(app: FastAPI):
     if settings.alarmas_enabled:
         motor_alarmas = MotorAlarmas(crud_manager, settings)
         app.state.motor_alarmas = motor_alarmas
+
+        # RESET AL RECONOCER. Una regla puede llevar un tag de reset: al
+        # reconocer su alarma, el motor manda ahí un pulso. Lo manda por
+        # AQUÍ, que es `escribir_tags` con la lista blanca de siempre: la
+        # misma validación, la misma conversión de tipo y la misma auditoría
+        # que un botón del HMI. Tiene que lanzar si no escribió.
+        async def _escribir_reset(clave: str, valor: bool, usuario: str) -> None:
+            plc_id, _, tag = clave.partition("|")
+            peticion = [{"plc_id": plc_id, "tag": tag, "valor": valor}]
+            try:
+                resultado = await plc_manager.escribir_tags(
+                    peticion, usuario=usuario, permitidos=escritura_store)
+            except Exception as exc:  # noqa: BLE001
+                auditoria.registrar(
+                    "plc.escritura.denegada", usuario=usuario,
+                    recurso="escritura", resultado="denegado",
+                    detalle={"peticion": peticion, "motivo": str(exc),
+                             "via": "reconocer alarma"})
+                # `KeyError` trae el mensaje entre comillas: se le quitan.
+                raise RuntimeError(str(exc).strip("'\"")) from exc
+            ok = bool(resultado.get("ok"))
+            auditoria.registrar(
+                "plc.escritura" if ok else "plc.escritura.fallida",
+                usuario=usuario, recurso="escritura",
+                resultado="ok" if ok else "error",
+                detalle={"resultados": resultado.get("resultados"),
+                         "fallo_en": resultado.get("fallo_en"),
+                         "via": "reconocer alarma"})
+            if not ok:
+                raise RuntimeError(
+                    resultado.get("motivo") or "el PLC rechazó la escritura")
+
+        motor_alarmas.usar_escritor(_escribir_reset)
         await motor_alarmas.start(manager)
     else:
         motor_alarmas = None

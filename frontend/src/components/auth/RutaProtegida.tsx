@@ -115,9 +115,10 @@ export function RutaProtegida({ children, rolMinimo }: Props) {
   //              ya en /preview, que no pinta nada, y el operador de un
   //              puesto visor se quedaba delante de una pantalla en blanco.
   //   /alarmas   la pantalla de alarmas. Es de operación —lo dice su ruta en
-  //              App.tsx: «la ve todo el mundo»— y a ella llevan el botón
-  //              «Ver todas» de la franja y el del widget de alarmas. Con el
-  //              desvío, pulsarlos devolvía al HMI sin enseñar nada.
+  //              App.tsx: «la ve todo el mundo»—. En el runtime se abre como
+  //              ventana, pero la página sigue existiendo y un visor tiene
+  //              que poder abrirla: con el desvío, devolvía al HMI sin
+  //              enseñar nada.
   if (
     soloRuntime(esVisor, sesion.categoria) &&
     !RUTAS_DE_OPERACION.includes(donde.pathname)

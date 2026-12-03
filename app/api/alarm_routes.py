@@ -29,7 +29,7 @@ por falta de un endpoint sino porque reconocer no es un UPDATE:
     marca de normalización;
   · hay que sellar QUIÉN desde el token, nunca desde el cuerpo;
   · hay que avisar a los demás operadores por WebSocket, o cada uno seguiría
-    viendo su banner rojo hasta que recargara.
+    viéndola pendiente hasta que recargara.
 
 Un PATCH suelto haría lo primero mal y no haría lo tercero.
 
@@ -46,6 +46,17 @@ Consultar no pide nada: en una planta, el estado de las alarmas es lo primero
 que hay que poder ver, y esconderlo detrás de un login no protege nada (los
 valores del PLC ya viajan por el WebSocket). Reconocer sí pide `Usuarios`,
 porque queda firmado con el nombre.
+
+RECONOCER CON RESET
+-------------------
+Si la regla de la alarma tiene un TAG DE RESET (`tag_reconocimiento`),
+reconocerla manda además un pulso a ese tag: es lo que desenclava la falla
+en la máquina. Eso ya es ESCRIBIR EN EL PLC, así que para esas alarmas hace
+falta el mismo permiso que `POST /escritura` (`Administradores` o más), y el
+tag tiene que estar en la lista blanca de escritura. Si el reset no se puede
+mandar, la alarma NO se reconoce: contesta 403 (permiso) o 409 (no se pudo
+escribir) con el motivo. La explicación larga está en
+`app/core/alarm_engine.py`.
 """
 from __future__ import annotations
 
@@ -55,7 +66,9 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.api.auth_routes import exigir_rol, usuario_de
-from app.core.auth_manager import Sesion
+from app.api.escritura_routes import ROL_ESCRITURA
+from app.core.alarm_engine import ErrorReconocimiento
+from app.core.auth_manager import Sesion, tiene_permiso
 from app.core.crud_manager import ErrorCrud, ErrorPapelera
 from app.db.sql_driver import _nombre_seguro
 
@@ -109,10 +122,26 @@ def _motor(request: Request):
 
 
 def _auditar(request: Request, accion: str, sesion: Optional[Sesion],
-             recurso: str = "", detalle: Optional[dict] = None) -> None:
+             recurso: str = "", detalle: Optional[dict] = None,
+             resultado: str = "ok") -> None:
     aud = getattr(request.app.state, "auditoria", None)
     if aud is not None:
-        aud.registrar(accion, recurso=recurso, detalle=detalle, sesion=sesion)
+        aud.registrar(accion, recurso=recurso, detalle=detalle,
+                      resultado=resultado, sesion=sesion)
+
+
+def _puede_escribir(sesion: Optional[Sesion]) -> bool:
+    """
+    ¿Esta sesión puede escribir en el PLC? La MISMA regla que aplica
+    `POST /escritura` con `exigir_rol(ROL_ESCRITURA)`.
+
+    `sesion` es None solo cuando `exigir_rol` dejó pasar sin sesión (la
+    autenticación está desactivada, o el sistema aún no tiene cuentas): ahí
+    `POST /escritura` también deja escribir, y aquí se hace lo mismo.
+    """
+    if sesion is None:
+        return True
+    return tiene_permiso(sesion.categoria, ROL_ESCRITURA)
 
 
 # ====================================================================== #
@@ -217,8 +246,8 @@ async def pendientes(
         "ok": True,
         "alarmas": filas,
         "total": len(filas),
-        # El resumen evita que la vista tenga que contar: el banner solo
-        # necesita saber cuántas hay y cuál es la peor.
+        # El resumen evita que la vista tenga que contar: a quien solo
+        # avisa le basta saber cuántas hay y cuál es la peor.
         "por_severidad": _resumen(filas),
         "peor": filas[0] if filas else None,
     }
@@ -300,7 +329,18 @@ async def estado(request: Request) -> Dict[str, Any]:
     summary="Reconocer todo lo pendiente",
     description="Para después de una parada, cuando se acumularon decenas.\n\n"
                 "Queda firmado igual que una a una: cada fila lleva quién y "
-                "cuándo.",
+                "cuándo.\n\n"
+                "**Resets.** Las alarmas cuya regla tiene tag de reset mandan "
+                "su pulso, UNO por tag aunque lo compartan veinte alarmas. Si "
+                "un reset no se puede mandar (o la sesión no tiene permiso de "
+                "escritura), sus alarmas se quedan SIN reconocer: la "
+                "respuesta trae `sin_reconocer` y `motivos`.",
+    responses={200: {"content": {"application/json": {"example": {
+        "ok": True, "reconocidas": 18, "sin_reconocer": 2,
+        "resets": ["192.168.0.2|MOTORL34.RESET_FALLAS"],
+        "motivos": ["No se pudo mandar el reset (192.168.0.2 · "
+                    "LAZOSL34.RESET): El PLC '192.168.0.2' no está "
+                    "conectado ahora mismo."]}}}}},
 )
 async def reconocer_todas(
     request: Request,
@@ -313,11 +353,16 @@ async def reconocer_todas(
     motor = _motor(request)
     try:
         r = await motor.reconocer_todas(
-            usuario_id=getattr(sesion, "usuario_id", None))
+            usuario_id=getattr(sesion, "usuario_id", None),
+            usuario=usuario_de(sesion),
+            puede_escribir=_puede_escribir(sesion))
     except ErrorCrud as exc:
         raise _error(exc)
     _auditar(request, "alarma.reconocidas_todas", sesion,
-             detalle={"cuantas": r.get("reconocidas", 0)})
+             detalle={"cuantas": r.get("reconocidas", 0),
+                      "sin_reconocer": r.get("sin_reconocer", 0),
+                      "resets": r.get("resets"),
+                      "motivos": r.get("motivos")})
     return r
 
 
@@ -329,7 +374,19 @@ async def reconocer_todas(
                 "en `activa` con marca de reconocimiento: decir 'reconocida' "
                 "de algo que aún está pasando daría a entender que ya pasó. "
                 "Si ya se había normalizado, pasa a `reconocida` y sale de "
-                "los pendientes.",
+                "los pendientes.\n\n"
+                "**Reset.** Si la regla de la alarma tiene tag de reset "
+                "(`tag_reconocimiento`), ANTES de reconocer se escribe en él "
+                "un pulso (1 y, tras `PLC_ALARMAS_PULSO_RESET_MS`, 0): es lo "
+                "que desenclava la falla en el PLC. La respuesta lo dice en "
+                "`reset`. Si no se puede mandar, la alarma NO se reconoce.",
+    responses={
+        403: {"description": "La alarma manda un reset y la sesión no tiene "
+                             "permiso de escritura en el PLC."},
+        409: {"description": "No se pudo mandar el reset (PLC sin conexión, "
+                             "tag inexistente o no habilitado para "
+                             "escritura). La alarma sigue sin reconocer."},
+    },
 )
 async def reconocer(
     evento_id: int,
@@ -339,10 +396,21 @@ async def reconocer(
     motor = _motor(request)
     try:
         r = await motor.reconocer(
-            evento_id, usuario_id=getattr(sesion, "usuario_id", None))
+            evento_id, usuario_id=getattr(sesion, "usuario_id", None),
+            usuario=usuario_de(sesion),
+            puede_escribir=_puede_escribir(sesion))
+    except ErrorReconocimiento as exc:
+        # Había que mandar un reset y no se pudo: la alarma sigue pendiente.
+        # Se audita: un reset que no sale es justo lo que luego se pregunta.
+        _auditar(request, "alarma.reconocimiento.rechazado", sesion,
+                 recurso=str(evento_id), detalle={"motivo": exc.mensaje},
+                 resultado="denegado" if exc.codigo == 403 else "error")
+        raise HTTPException(exc.codigo, exc.mensaje)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, f"No se pudo reconocer la alarma: {exc}")
-    _auditar(request, "alarma.reconocida", sesion, recurso=str(evento_id))
+    if not r.get("ya_reconocida"):
+        _auditar(request, "alarma.reconocida", sesion, recurso=str(evento_id),
+                 detalle={"reset": r["reset"]["tag"]} if r.get("reset") else None)
     return r
 
 

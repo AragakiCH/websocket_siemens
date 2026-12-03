@@ -13,7 +13,7 @@ import {
 'lucide-react';
 import { useAppStore } from '../context/AppStore';
 import { Logo } from '../components/ui/Logo';
-import { fetchPendientes } from '../services/alarmasRuntimeApi';
+import { alRecibirAlarma, fetchPendientes } from '../services/alarmasRuntimeApi';
 export function MainMenu() {
   const navigate = useNavigate();
   const { disconnect, t, permisos, presentes } = useAppStore();
@@ -51,16 +51,32 @@ export function MainMenu() {
     (p) => !p.usuario.includes('anónimo')
   ).length;
 
-  // Cuántas alarmas esperan a que alguien las reconozca. Se pide una vez al
-  // entrar al menú: el banner de arriba ya avisa en vivo, y aquí solo sirve
-  // para que la tarjeta diga si hay algo que mirar antes de entrar.
+  // Cuántas alarmas esperan a que alguien las reconozca: es lo que dice la
+  // tarjeta de Alarmas antes de entrar. Se pide al llegar al menú y se
+  // vuelve a pedir cuando salta, se normaliza o se reconoce alguna: desde
+  // que no hay franja arriba, este número es el único aviso que tiene quien
+  // está en el menú, y uno que solo se pone al día al volver a entrar no
+  // avisa de nada. Con una pequeña espera, para que una ráfaga de veinte
+  // alarmas sea una consulta y no veinte.
   const [pendientes, setPendientes] = React.useState(0);
   React.useEffect(() => {
     let vivo = true;
-    fetchPendientes(1)
-      .then((p) => { if (vivo) setPendientes(p.total); })
-      .catch(() => { /* motor apagado o BD caída: la tarjeta va sin número */ });
-    return () => { vivo = false; };
+    let espera: ReturnType<typeof setTimeout> | null = null;
+    const pedir = () => {
+      fetchPendientes(1)
+        .then((p) => { if (vivo) setPendientes(p.total); })
+        .catch(() => { /* motor apagado o BD caída: la tarjeta va sin número */ });
+    };
+    pedir();
+    const baja = alRecibirAlarma(() => {
+      if (espera) return;
+      espera = setTimeout(() => { espera = null; pedir(); }, 400);
+    });
+    return () => {
+      vivo = false;
+      baja();
+      if (espera) clearTimeout(espera);
+    };
   }, []);
   const handleLogout = () => {
     disconnect();

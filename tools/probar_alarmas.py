@@ -33,6 +33,9 @@ Y lo que se añadió con las observaciones de planta sobre las alarmas:
                      estrena sola al eliminar la primera.
   9. SILENCIAR.      Con la alarma activa, el evento no se queda colgado.
  10. QUIÉN.          El id de quien reconoció se traduce a su nombre.
+ 11. RESET.          Reconocer una alarma con tag de reset manda un pulso al
+                     PLC (1 y luego 0), una vez por tag; y si el reset no se
+                     puede mandar, la alarma NO se reconoce.
 
 POR QUÉ NO LEVANTA UVICORN
 --------------------------
@@ -70,8 +73,11 @@ os.environ["PLC_AI_ENABLED"] = "false"
 os.environ["PLC_DISCOVERY_ENABLED"] = "false"
 
 from app.config.settings import get_settings          # noqa: E402
-from app.core.alarm_engine import MotorAlarmas        # noqa: E402
-from app.core.crud_manager import CrudManager         # noqa: E402
+from app.core.alarm_engine import (                   # noqa: E402
+    ErrorReconocimiento,
+    MotorAlarmas,
+)
+from app.core.crud_manager import CrudManager, ErrorCrud   # noqa: E402
 from app.core.db_manager import DbManager             # noqa: E402
 from app.db.provision import provisionar              # noqa: E402
 
@@ -605,8 +611,157 @@ async def main() -> int:
     sin_tabla = await nombres_de_usuarios(crud, "no_existe", "test", [id_ana])
     ck("si los nombres no se pueden leer, no se rompe la lista", sin_tabla == {})
 
+    # ── 11 · RESET AL RECONOCER ───────────────────────────────────
+    print("\n--- Reconocer con tag de reset: un pulso al PLC ---")
+
+    class PlcFalso:
+        """Lo que `main.py` le da al motor para escribir: apunta y, si se
+        le pide, falla como fallaría un PLC sin conexión."""
+
+        def __init__(self) -> None:
+            self.escrito = []          # [(clave, valor, usuario)]
+            self.rotos = set()
+
+        async def __call__(self, clave, valor_, usuario):
+            if clave in self.rotos:
+                raise RuntimeError("El PLC 'PLC_1' no está conectado ahora mismo.")
+            self.escrito.append((clave, valor_, usuario))
+
+        def de(self, clave):
+            return [v for c, v, _ in self.escrito if c == clave]
+
+    plc = PlcFalso()
+    motor2.usar_escritor(plc)
+    motor2.pulso_reset_ms = 80          # corto, para no dormir un segundo
+
+    RESET_L3 = "PLC_1|DB1.reset_l3"
+    RESET_L4 = "PLC_1|DB1.reset_l4"
+
+    async def disparar(nombre, tag, reset):
+        rid = await nueva_regla(nombre=nombre, texto=nombre, tag=tag,
+                                tag_reconocimiento=reset)
+        await motor2.recargar()
+        motor2.on_mensaje(valor(*tag.split("|"), True))
+        await esperar_volcado(motor2)
+        return rid, int(motor2.reglas[rid].evento_id)
+
+    try:
+        await nueva_regla(nombre="Reset mal escrito", texto="x",
+                          tag="PLC_1|DB1.x", tag_reconocimiento="sin_barra")
+        ck("un tag de reset que no es `<plc>|<tag>` se rechaza", False)
+    except ErrorCrud:
+        ck("un tag de reset que no es `<plc>|<tag>` se rechaza", True)
+
+    _, ev_r1 = await disparar("Falla motor 1", "PLC_1|DB1.f1", RESET_L3)
+    ck("la regla trae su tag de reset",
+       motor2.estado()["reglas_con_reset"] >= 1)
+
+    # Sin permiso de escritura: ni se escribe ni se reconoce.
+    try:
+        await motor2.reconocer(ev_r1, usuario="pepe", puede_escribir=False)
+        ck("sin permiso de escritura no se puede reconocer", False)
+    except ErrorReconocimiento as exc:
+        ck("sin permiso de escritura no se puede reconocer (403)",
+           exc.codigo == 403, exc.mensaje[:70])
+    ck("...y no se escribió nada en el PLC", plc.escrito == [])
+    ck("...y la alarma sigue pendiente",
+       not (await evento(ev_r1))["ts_reconocimiento"])
+
+    # El PLC no contesta: tampoco se reconoce.
+    plc.rotos.add(RESET_L3)
+    try:
+        await motor2.reconocer(ev_r1, usuario="ana")
+        ck("si el reset no sale, la alarma no se reconoce", False)
+    except ErrorReconocimiento as exc:
+        ck("si el reset no sale, la alarma no se reconoce (409)",
+           exc.codigo == 409 and "no está conectado" in exc.mensaje,
+           exc.mensaje[:80])
+    ck("...y sigue pendiente",
+       not (await evento(ev_r1))["ts_reconocimiento"])
+    plc.rotos.clear()
+
+    # Ahora sí: 1, se reconoce, y al acabar el pulso, 0.
+    r = await motor2.reconocer(ev_r1, usuario_id=id_ana, usuario="ana")
+    ck("reconocer escribe un 1 en el tag de reset",
+       plc.de(RESET_L3) == [True], str(plc.escrito))
+    ck("...firmado por quien reconoció", plc.escrito[-1][2] == "ana")
+    ck("la respuesta dice qué reset mandó",
+       (r.get("reset") or {}).get("tag") == RESET_L3, str(r))
+    ck("y la alarma queda reconocida",
+       bool((await evento(ev_r1))["ts_reconocimiento"]))
+    await asyncio.sleep(0.25)
+    ck("al acabar el pulso vuelve a 0",
+       plc.de(RESET_L3) == [True, False], str(plc.de(RESET_L3)))
+
+    # Reconocerla otra vez (dos operadores a la vez): ni firma ni pulso.
+    r = await motor2.reconocer(ev_r1, usuario="otro")
+    ck("reconocerla dos veces no manda un segundo reset",
+       r.get("ya_reconocida") is True and plc.de(RESET_L3) == [True, False])
+    ck("...y se queda con la firma del primero",
+       (await evento(ev_r1))["usuario_id"] == id_ana)
+
+    # Dos alarmas con el mismo reset, una detrás de otra dentro del pulso:
+    # el 0 no puede llegar en medio.
+    plc.escrito.clear()
+    _, ev_r2 = await disparar("Falla motor 2", "PLC_1|DB1.f2", RESET_L3)
+    _, ev_r3 = await disparar("Falla motor 3", "PLC_1|DB1.f3", RESET_L3)
+    await motor2.reconocer(ev_r2, usuario="ana")
+    await asyncio.sleep(0.04)
+    await motor2.reconocer(ev_r3, usuario="ana")
+    ck("dos reconocimientos seguidos: dos 1 y ningún 0 a destiempo",
+       plc.de(RESET_L3) == [True, True], str(plc.de(RESET_L3)))
+    await asyncio.sleep(0.3)
+    ck("...y un solo 0 al final", plc.de(RESET_L3) == [True, True, False],
+       str(plc.de(RESET_L3)))
+
+    # «Reconocer todas»: un pulso por tag; lo que no se pudo, sin reconocer.
+    plc.escrito.clear()
+    _, ev_a = await disparar("Falla motor 4", "PLC_1|DB1.f4", RESET_L3)
+    _, ev_b = await disparar("Falla motor 5", "PLC_1|DB1.f5", RESET_L3)
+    _, ev_c = await disparar("Falla motor 6", "PLC_1|DB1.f6", RESET_L3)
+    _, ev_d = await disparar("Falla línea 4", "PLC_1|DB1.f7", RESET_L4)
+    _, ev_e = await disparar("Aviso sin reset", "PLC_1|DB1.f8", None)
+    plc.rotos.add(RESET_L4)
+    antes_pend = len(await motor2.pendientes())
+    r = await motor2.reconocer_todas(usuario_id=id_ana, usuario="ana")
+    ck("«reconocer todas»: UN pulso para tres alarmas con el mismo reset",
+       plc.de(RESET_L3) == [True], str(plc.escrito))
+    ck("...la del reset que falló se queda sin reconocer, y se dice por qué",
+       r.get("sin_reconocer") == 1 and len(r.get("motivos") or []) == 1
+       and not (await evento(ev_d))["ts_reconocimiento"], str(r))
+    ck("...las demás (con reset y sin él) quedan reconocidas",
+       r.get("reconocidas") == antes_pend - 1
+       and all([bool((await evento(e))["ts_reconocimiento"])
+                for e in (ev_a, ev_b, ev_c, ev_e)]), str(r))
+    ck("...y la respuesta lista los resets mandados",
+       r.get("resets") == [RESET_L3], str(r.get("resets")))
+
+    # Sin permiso, «reconocer todas» solo reconoce las que no escriben.
+    plc.rotos.clear()
+    plc.escrito.clear()
+    _, ev_f = await disparar("Aviso sin reset 2", "PLC_1|DB1.f9", None)
+    r = await motor2.reconocer_todas(usuario="pepe", puede_escribir=False)
+    ck("sin permiso, «reconocer todas» no manda ningún reset",
+       plc.escrito == [] and not (await evento(ev_d))["ts_reconocimiento"]
+       and bool((await evento(ev_f))["ts_reconocimiento"]), str(r))
+
+    # Pulso de 0 ms: se escribe el 1 y el 0 lo pone el PLC.
+    motor2.pulso_reset_ms = 0
+    await motor2.reconocer(ev_d, usuario="ana")
+    await asyncio.sleep(0.1)
+    ck("con pulso 0 se escribe el 1 y no se devuelve a 0",
+       plc.de(RESET_L4) == [True], str(plc.de(RESET_L4)))
+
+    # Apagar a mitad de un pulso: no se queda a 1.
+    motor2.pulso_reset_ms = 5000
+    plc.escrito.clear()
+    _, ev_g = await disparar("Falla al apagar", "PLC_1|DB1.f10", RESET_L3)
+    await motor2.reconocer(ev_g, usuario="ana")
+
     # ── Cierre ────────────────────────────────────────────────────
     await motor2.stop()
+    ck("apagar el servicio a mitad de un pulso lo devuelve a 0",
+       plc.de(RESET_L3) == [True, False], str(plc.de(RESET_L3)))
     await db.stop()
 
     print(f"\n{'=' * 58}")

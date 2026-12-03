@@ -26,6 +26,12 @@ uno, que es justo lo que no se ve con un DB de veinte variables.
     1511/1513, 2.000 en una 1515/1516).
   * «Actividad de planta» (`--actividad N`): N señales repartidas por todos
     los DBs que cambian solas cada `--periodo-actividad` segundos.
+  * Con las variables de TU proyecto (`--proyecto exportado.json`): además
+    de las generadas, crea las que el proyecto referencia en sus pantallas
+    y en sus alarmas, con el mismo nombre (`MOTORL34.N49.:10/0`). Así las
+    pantallas de verdad enseñan valores sin tener el PLC. Las palabras se
+    mueven solas; los bits no (son los que disparan alarmas): se cambian a
+    mano o con `pon`.
   * Límites opcionales para probar los caminos de reserva del cliente:
     `--max-refs` (referencias por nodo, con continuation points),
     `--max-cp`, `--max-nodos-browse`, `--max-nodos-read`,
@@ -39,6 +45,8 @@ Puerto de control (el de OPC UA + 1; una orden por línea, responde JSON):
               sesión sigue viva): es el fallo que cubre la reconciliación
     sordo <node id>   los cambios de ESE nodo no se notifican nunca, como
               una señal que parpadea más rápido de lo que se muestrea
+    pon <node id> <valor>   escribe ese valor, como haría el programa del
+              PLC (un bit de falla que se enciende, por ejemplo)
 
 Lo usa `tools/probar_plc_grande.py`. Depende de las tripas del servidor de
 asyncua 1.1.x (la versión fijada en requirements.txt).
@@ -276,6 +284,56 @@ def _nid(texto: str, idx: int) -> ua.NodeId:
     return ua.NodeId(texto, idx)
 
 
+def variables_de_proyecto(ruta: str, plc: str = ""):
+    """
+    Las variables de un PLC que referencia un proyecto exportado
+    (Diseñador → Exportar): las de sus pantallas y las de sus alarmas.
+
+    Devuelve `(plc, [(nombre, es_bit, de_alarma)])`. `plc` vacío = el PLC
+    con más referencias. Qué es un bit se deduce del nombre, que es lo
+    único que hay en el fichero: `N49.:10/0`, `B3:0.11`, un miembro de una
+    palabra (`N7.:7.10`) o la variable de una alarma de bit.
+    """
+    with open(ruta, encoding="utf-8") as f:
+        doc = json.load(f)
+    claves: set = set()
+    pila = [doc.get("pantallas")]
+    while pila:
+        x = pila.pop()
+        if isinstance(x, str):
+            if "|" in x and len(x) <= 400:
+                claves.add(x)
+        elif isinstance(x, dict):
+            pila.extend(x.values())
+        elif isinstance(x, (list, tuple)):
+            pila.extend(x)
+    de_alarma: set = set()
+    tablas = ((doc.get("datos_bd") or {}).get("tablas") or {})
+    for fila in tablas.get("alarmas_def") or []:
+        if isinstance(fila, dict) and fila.get("tag"):
+            claves.add(fila["tag"])
+            if str(fila.get("comparador") or "bit") in ("bit", "!bit"):
+                de_alarma.add(fila["tag"])
+    por_plc: Counter = Counter()
+    for c in claves:
+        pre, _, resto = c.partition("|")
+        if resto and pre not in ("interno", "constante") and not pre.startswith("receta"):
+            por_plc[pre] += 1
+    if not plc:
+        plc = por_plc.most_common(1)[0][0] if por_plc else ""
+    salida = []
+    for c in sorted(claves):
+        pre, _, nombre = c.partition("|")
+        partes = nombre.split(".")
+        if pre != plc or len(partes) < 2 or not all(partes) or '"' in nombre:
+            continue
+        es_bit = ("/" in partes[-1] or len(partes) >= 4
+                  or partes[-2].startswith("B") or c in de_alarma
+                  or len(partes) == 2)
+        salida.append((nombre, es_bit, c in de_alarma))
+    return plc, salida
+
+
 async def _como_array(nodo, n: int) -> None:
     """ValueRank y ArrayDimensions, como los publica el S7 para un Array."""
     await nodo.write_attribute(
@@ -348,9 +406,43 @@ async def construir(server: Server, total: int):
         await v.set_writable()
         return v
 
+    # ── Las variables del proyecto, con su nombre ──────────────────
+    # DB → structs → variable, igual que las publica el S7: cada tramo del
+    # nombre (separado por puntos) es un nivel del árbol.
+    hechos: dict = {}        # ruta -> nodo (DBs y structs ya creados)
+    dbs_proyecto: set = set()
+    for nombre, es_bit, de_alarma in CFG.variables_proyecto:
+        partes = nombre.split(".")
+        dbs_proyecto.add(partes[0])
+        ruta = f'"{partes[0]}"'
+        padre = hechos.get(ruta)
+        if padre is None:
+            padre = hechos[ruta] = await dbs.add_object(
+                _nid(ruta, idx), ua.QualifiedName(partes[0], idx))
+        for tramo in partes[1:-1]:
+            ruta += f'."{tramo}"'
+            nodo = hechos.get(ruta)
+            if nodo is None:
+                nodo = hechos[ruta] = await padre.add_variable(
+                    _nid(ruta, idx), ua.QualifiedName(tramo, idx),
+                    ua.Variant(opaco, ua.VariantType.ExtensionObject),
+                    datatype=dt_opaco.nodeid)
+            padre = nodo
+        ruta += f'."{partes[-1]}"'
+        if es_bit:
+            v = await var(padre, ruta, partes[-1], False, ua.VariantType.Boolean)
+            hojas.append((v.nodeid, ua.VariantType.Boolean, "proyecto:bit"))
+        else:
+            v = await var(padre, ruta, partes[-1], 0, ua.VariantType.Int16)
+            hojas.append((v.nodeid, ua.VariantType.Int16,
+                          "proyecto:alarma" if de_alarma else "proyecto:palabra"))
+        n_hojas += 1
+
     while n_hojas < total:
         k += 1
         db = f"{familias[k % len(familias)]}{k:02d}"
+        if db in dbs_proyecto:
+            continue
         base = f'"{db}"'
         nodo_db = await dbs.add_object(_nid(base, idx), ua.QualifiedName(db, idx))
         if k % 5 == 0:
@@ -437,6 +529,12 @@ async def _actividad(server: Server, hojas) -> None:
                   if h[2] in ("Run", "Velocidad", "Corriente", "T_Marcha")]
     paso = max(1, len(candidatas) // CFG.actividad)
     vivas = candidatas[::paso][:CFG.actividad]
+    # Y, con `--proyecto`, sus palabras: es lo que hace que las pantallas
+    # de verdad se muevan. Los bits y lo que vigila una alarma, no.
+    palabras = [h for h in hojas if h[2] == "proyecto:palabra"]
+    if palabras and CFG.actividad_proyecto:
+        paso = max(1, len(palabras) // CFG.actividad_proyecto)
+        vivas = vivas + palabras[::paso][:CFG.actividad_proyecto]
     i = 0
     while True:
         i += 1
@@ -445,12 +543,24 @@ async def _actividad(server: Server, hojas) -> None:
                 valor = (i + j) % 2 == 0
             elif vt == ua.VariantType.Float:
                 valor = round(random.uniform(0, 100), 2)
+            elif _nombre == "proyecto:palabra":
+                # Una medida que se mueve poco a poco alrededor de su valor.
+                valor = 400 + (j * 37) % 500 + ((i + j) % 9) - 4
             else:
                 valor = (i * 7 + j) % 30000
             await server.write_attribute_value(
                 nid, ua.DataValue(ua.Variant(valor, vt)))
         STATS["cambios_planta"] += len(vivas)
         await asyncio.sleep(CFG.periodo_actividad)
+
+
+def _a_valor(texto: str, vt):
+    t = texto.strip()
+    if vt == ua.VariantType.Boolean:
+        return t.lower() in ("1", "true", "si", "sí", "on")
+    if vt in (ua.VariantType.Float, ua.VariantType.Double):
+        return float(t)
+    return int(float(t))
 
 
 async def _control(reader, writer) -> None:
@@ -470,6 +580,19 @@ async def _control(reader, writer) -> None:
             elif orden.startswith("sordo "):
                 _SORDOS.add(orden[6:].strip())
                 respuesta = {"sordos": len(_SORDOS)}
+            elif orden.startswith("pon "):
+                # `pon <node id> <valor>`: el valor es lo último de la línea
+                # (un node id puede llevar espacios).
+                nid_txt, _, valor_txt = orden[4:].rpartition(" ")
+                try:
+                    nid = ua.NodeId.from_string(nid_txt.strip())
+                    vt = (await CFG.server.get_node(nid).read_data_value()
+                          ).Value.VariantType
+                    await CFG.server.write_attribute_value(
+                        nid, ua.DataValue(ua.Variant(_a_valor(valor_txt, vt), vt)))
+                    respuesta = {"ok": True}
+                except Exception as exc:  # noqa: BLE001
+                    respuesta = {"ok": False, "error": str(exc)}
             else:
                 respuesta = dict(STATS)
             writer.write((json.dumps(respuesta) + "\n").encode())
@@ -487,11 +610,14 @@ async def main() -> None:
     server.set_endpoint(f"opc.tcp://{CFG.host}:{CFG.puerto}")
     server.set_server_name("S7-1500 simulado (Psi Core)")
     server.set_security_policy([ua.SecurityPolicyType.NoSecurity])
+    CFG.server = server
     t0 = time.monotonic()
     hojas, n_dbs = await construir(server, CFG.tags)
     async with server:
         ctl = await asyncio.start_server(_control, "127.0.0.1", CFG.puerto + 1)
         print(f"LISTO opc.tcp://{CFG.host}:{CFG.puerto}  dbs={n_dbs}  "
+              f"variables={len(hojas)}  "
+              f"del_proyecto={len(CFG.variables_proyecto)}  "
               f"construido_en={time.monotonic() - t0:.1f}s", flush=True)
         try:
             await _actividad(server, hojas)
@@ -520,6 +646,15 @@ if __name__ == "__main__":
     p.add_argument("--actividad", type=int, default=200,
                    help="señales que cambian solas (0 = ninguna)")
     p.add_argument("--periodo-actividad", type=float, default=0.5)
+    p.add_argument("--proyecto", default="",
+                   help="proyecto exportado (.json): crea además las "
+                        "variables que referencia, con su nombre")
+    p.add_argument("--plc", default="",
+                   help="con --proyecto: de qué PLC del fichero (su id, p. "
+                        "ej. 192.168.0.2). Vacío = el más referenciado")
+    p.add_argument("--actividad-proyecto", type=int, default=150,
+                   help="con --proyecto: cuántas de sus palabras se mueven "
+                        "solas (0 = ninguna)")
     p.add_argument("--max-refs", type=int, default=0)
     p.add_argument("--max-cp", type=int, default=0)
     p.add_argument("--max-nodos-browse", type=int, default=0)
@@ -531,6 +666,11 @@ if __name__ == "__main__":
     p.parse_args(namespace=CFG)
     if CFG.latencia_item_reg_us < 0:
         CFG.latencia_item_reg_us = CFG.latencia_item_us
+    CFG.variables_proyecto = []
+    if CFG.proyecto:
+        plc, CFG.variables_proyecto = variables_de_proyecto(CFG.proyecto, CFG.plc)
+        print(f"Proyecto: {len(CFG.variables_proyecto)} variables del PLC "
+              f"«{plc}».", flush=True)
     logging.basicConfig(level=logging.ERROR)
     try:
         asyncio.run(main())

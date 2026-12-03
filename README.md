@@ -241,7 +241,12 @@ archivo `.env` en la raíz. Valores por defecto en `app/config/settings.py`.
 
 **Programas grandes (miles de variables):** la CPU pone un tope de variables
 monitorizadas (1.000 en una S7-1511/1513). Qué hace Psi Core cuando no caben
-todas, cómo verlo y cómo probarlo sin PLC: [`docs/PLC_GRANDE.md`](docs/PLC_GRANDE.md).
+todas —primero las de alarmas e histórico, después lo que cada puesto tiene
+en pantalla—, cómo verlo y cómo probarlo sin PLC: [`docs/PLC_GRANDE.md`](docs/PLC_GRANDE.md).
+
+**Alarmas:** cómo se configuran, la ventana de alarmas del runtime y el
+*reset al reconocer* (reconocer una alarma manda un pulso a un tag del PLC
+para desenclavar la falla): [`docs/ALARMAS.md`](docs/ALARMAS.md).
 
 ### Descubrimiento de PLCs y modo multi-PLC
 

@@ -28,10 +28,15 @@
 //   Qué condiciones se ofrecen depende del TIPO del tag (`comparadoresPara`):
 //   un Bool solo admite bit activo / inactivo, un decimal solo comparaciones.
 //
-//   Lo que sigue sin tener dónde editarse (`tag_reconocimiento`,
-//   `bit_reconocimiento`, `area`) se crea en NULL a propósito: una columna
-//   vacía se ve vacía, mientras que un valor inventado —un área "General"—
-//   parece configurado y se comportaría como si alguien lo hubiera decidido.
+//   Y el RESET: `Reset al reconocer → tag_reconocimiento` (el «HMI
+//   acknowledgment tag» de TIA). Si la alarma lo tiene, reconocerla manda un
+//   pulso a ese tag: es lo que desenclava la falla en la máquina. Vacío =
+//   reconocer es solo darse por enterado, como siempre.
+//
+//   Lo que sigue sin tener dónde editarse (`bit_reconocimiento`, `area`) se
+//   crea en NULL a propósito: una columna vacía se ve vacía, mientras que un
+//   valor inventado —un área "General"— parece configurado y se comportaría
+//   como si alguien lo hubiera decidido.
 //
 //   `eliminado_en` es la PAPELERA: no la escribe la vista con un PATCH, sino
 //   el servidor por su propio camino (`eliminarAlarma` / `restaurarAlarma`).
@@ -210,6 +215,16 @@ export interface Alarm {
   /** `false` silencia la regla sin borrarla: se conserva y se puede reactivar. */
   activo: boolean;
   /**
+   * TAG DE RESET (`<plc>|<tag>`), o `''` si no tiene.
+   *
+   * Al RECONOCER esta alarma el servidor escribe un pulso en él —1 y, un
+   * segundo después, 0—: lo que hace un pulsador de reset, y lo que
+   * desenclava la falla en el PLC. Tiene que ser un Bool (o un entero: ahí
+   * el pulso es 1 y luego 0) y estar habilitado para escritura; si el reset
+   * no se puede mandar, la alarma no se reconoce. Ver `alarm_engine.py`.
+   */
+  resetTag: string;
+  /**
    * LA PAPELERA. `null` = la alarma está en uso. Con fecha = alguien la
    * eliminó ese día: baja a la tabla de eliminadas, el motor deja de
    * vigilarla y se puede restaurar. La fila sigue en la base con su mismo
@@ -268,6 +283,7 @@ export function aAlarma(f: FilaCrud): Alarm {
     // La columna es NOT NULL DEFAULT 1, pero una base vieja sin migrar podría
     // no traerla: se asume que vigila, que es lo que espera quien la creó.
     activo: f.activo === undefined || f.activo === null ? true : Boolean(Number(f.activo)),
+    resetTag: txt(f.tag_reconocimiento).trim(),
     // Una base de antes de la papelera no trae la columna: ninguna alarma
     // suya está eliminada, que es justo lo que da `null`.
     eliminadoEn: txt(f.eliminado_en) || null,
@@ -297,7 +313,21 @@ export function patchAlarmaADb(p: Partial<Alarm>): FilaCrud {
   if (p.limite !== undefined) d.valor_limite = p.limite;
   if (p.bandaMuerta !== undefined) d.banda_muerta = p.bandaMuerta;
   if (p.activo !== undefined) d.activo = p.activo ? 1 : 0;
+  // Vacío viaja como `null`, igual que el Trigger tag: «sin reset».
+  if (p.resetTag !== undefined) d.tag_reconocimiento = p.resetTag.trim() || null;
   return d;
+}
+
+/**
+ * ¿Ese tipo de tag sirve como tag de reset?
+ *
+ * Un Bool (se escribe `true` y luego `false`) o un entero (1 y luego 0). Un
+ * decimal o un texto no son un pulsador. Cuando el tipo no se sabe (el PLC
+ * está apagado, el tag se tecleó) no se descarta: lo dirá el servidor al
+ * reconocer.
+ */
+export function sirveDeReset(tipo: TipoTag): boolean {
+  return tipo === 'bool' || tipo === 'entero' || tipo === 'otro';
 }
 
 /**
@@ -333,10 +363,11 @@ export function nuevaAlarmaDb(
     valor_limite: null,
     banda_muerta: 0,
     activo: 1,
-    // --- lo que sigue sin tener dónde editarse ---
-    // El reconocimiento DESDE el PLC exige escribir en el autómata, que es
-    // otra conversación. `area` espera a que haya agrupación por zonas.
+    // --- el reset al reconocer: vacío hasta que alguien lo elija ---
     tag_reconocimiento: null,
+    // --- lo que sigue sin tener dónde editarse ---
+    // `bit_reconocimiento` no se usa (el reset es un tag entero, no un bit
+    // de una palabra). `area` espera a que haya agrupación por zonas.
     bit_reconocimiento: null,
     area: null,
   };
@@ -559,6 +590,7 @@ export function leerAlarmasLocales(): Alarm[] {
         limite: null,
         bandaMuerta: 0,
         activo: true,
+        resetTag: '',
         eliminadoEn: null,
       }));
   } catch {

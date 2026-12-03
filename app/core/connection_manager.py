@@ -14,11 +14,17 @@ import asyncio
 import json
 import logging
 import math
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set
 
 from fastapi import WebSocket
 
 logger = logging.getLogger("connection_manager")
+
+#: Cuántas variables puede declarar una vista como «las que tengo en pantalla»
+#: y lo que mide como mucho una clave. Una pantalla de planta enseña decenas
+#: o cientos; el tope solo está para que un cliente roto no llene la memoria.
+MAX_CLAVES_A_LA_VISTA = 5000
+LARGO_CLAVE_A_LA_VISTA = 400
 
 #: Segundos que se le dan a UN cliente para aceptar un mensaje. Un socket
 #: cuyo búfer TCP está lleno (portátil dormido, VPN caída sin FIN) no falla:
@@ -60,6 +66,9 @@ def a_json(message: dict) -> str:
                           allow_nan=False)
 
 
+_NADA_A_LA_VISTA: FrozenSet[str] = frozenset()
+
+
 class ConnectionManager:
     """Administra las conexiones WebSocket activas y el broadcast."""
 
@@ -75,6 +84,19 @@ class ConnectionManager:
         # Observadores internos del backend (historizador, alarmas futuras...).
         # Reciben TODOS los mensajes, sin filtro de PLC y sin ser clientes WS.
         self._observadores: List[Callable[[dict], None]] = []
+
+        # ---- Qué tiene en pantalla cada vista ---------------------------
+        #
+        # Cada runtime dice qué variables está enseñando AHORA (la sección
+        # abierta, la pantalla del panel, los faceplates). Con un programa
+        # más grande que el tope de MonitoredItems de la CPU, esas son las
+        # que el PLC tiene que contestar primero: ver
+        # `SubscriptionHandler._sondear`. Misma vida que el filtro y el
+        # usuario: se pone con la conexión abierta y se va con ella.
+        self._vistas: Dict[WebSocket, FrozenSet[str]] = {}
+        # La unión, por PLC: plc_id -> nombres de tag. Se rehace al cambiar.
+        self._a_la_vista: Dict[str, FrozenSet[str]] = {}
+        self._oyentes_vista: List[Callable[[], None]] = []
 
     # ------------------------------------------------------------------ #
     # Alta / baja de clientes
@@ -108,11 +130,92 @@ class ConnectionManager:
             self._active.discard(websocket)
             self._filtros.pop(websocket, None)
             self._usuarios.pop(websocket, None)
+        self._olvidar_vista(websocket)
         logger.info("Cliente WS desconectado. Total: %d", len(self._active))
 
     def count(self) -> int:
         """Número de clientes conectados."""
         return len(self._active)
+
+    # ------------------------------------------------------------------ #
+    # Qué tiene en pantalla cada vista
+    # ------------------------------------------------------------------ #
+    def declarar_vista(self, websocket: WebSocket,
+                       claves: Iterable[Any]) -> int:
+        """
+        Una vista dice qué variables tiene en pantalla AHORA: claves
+        `"<plc>|<tag>"`. Sustituye a lo que hubiera dicho antes (una lista
+        vacía = «nada»). Devuelve cuántas se quedó.
+
+        No pide permisos ni toca nada del PLC: solo sirve para decidir qué
+        se lee primero. Lo que no sea una clave con esa forma se descarta, y
+        el servidor solo se queda con las que existen en algún PLC.
+        """
+        if websocket not in self._active:
+            return 0
+        limpio: Set[str] = set()
+        try:
+            for clave in claves or ():
+                if (isinstance(clave, str) and "|" in clave
+                        and len(clave) <= LARGO_CLAVE_A_LA_VISTA):
+                    limpio.add(clave)
+                    if len(limpio) >= MAX_CLAVES_A_LA_VISTA:
+                        break
+        except TypeError:
+            limpio = set()
+        nuevo = frozenset(limpio)
+        if self._vistas.get(websocket, frozenset()) == nuevo:
+            return len(nuevo)
+        if nuevo:
+            self._vistas[websocket] = nuevo
+        else:
+            self._vistas.pop(websocket, None)
+        self._rehacer_a_la_vista()
+        return len(nuevo)
+
+    def _olvidar_vista(self, websocket: WebSocket) -> None:
+        if self._vistas.pop(websocket, None) is not None:
+            self._rehacer_a_la_vista()
+
+    def _rehacer_a_la_vista(self) -> None:
+        por_plc: Dict[str, Set[str]] = {}
+        for claves in self._vistas.values():
+            for clave in claves:
+                plc, _, tag = clave.partition("|")
+                if plc and tag:
+                    por_plc.setdefault(plc, set()).add(tag)
+        self._a_la_vista = {plc: frozenset(tags)
+                            for plc, tags in por_plc.items()}
+        for oyente in list(self._oyentes_vista):
+            try:
+                oyente()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Aviso de cambio de vista falló: %s", exc)
+
+    def tags_a_la_vista(self, plc_id: str) -> FrozenSet[str]:
+        """
+        Los nombres de tag de ese PLC que ALGUNA vista tiene en pantalla.
+
+        Devuelve el MISMO objeto mientras nada cambie: quien lo consulta en
+        cada ciclo puede comparar por identidad y no rehacer sus cuentas.
+        """
+        return self._a_la_vista.get(plc_id, _NADA_A_LA_VISTA)
+
+    def al_cambiar_vista(self, oyente: Callable[[], None]) -> None:
+        """
+        `oyente()` se llama cada vez que cambia lo que hay en pantalla (una
+        vista navega, se conecta o se va). Síncrono y rápido: se ejecuta
+        dentro del bucle del WebSocket.
+        """
+        if oyente not in self._oyentes_vista:
+            self._oyentes_vista.append(oyente)
+
+    def resumen_vistas(self) -> dict:
+        """Para `/health`: cuántas vistas han dicho qué miran, y cuánto."""
+        return {
+            "vistas": len(self._vistas),
+            "variables": sum(len(t) for t in self._a_la_vista.values()),
+        }
 
     # ------------------------------------------------------------------ #
     # Presencia
@@ -274,6 +377,8 @@ class ConnectionManager:
                     self._active.discard(ws)
                     self._filtros.pop(ws, None)
                     self._usuarios.pop(ws, None)
+            for ws in caidos:
+                self._olvidar_vista(ws)
             logger.info("Depurados %d clientes WS caídos. Total: %d",
                         len(caidos), len(self._active))
             # Se cierra el socket de verdad, no solo se olvida. Si solo se

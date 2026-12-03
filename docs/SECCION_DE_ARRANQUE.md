@@ -27,6 +27,26 @@ estando en el menú. Se llegaba a una sección borrada por tres caminos:
 - El Diseñador no cambia: ahí se sigue pudiendo abrir una sección que ya no
   está en el menú, que es como se ven y se rescatan sus widgets.
 
+## «En mi laptop no pasa, en la PC de planta sí»
+
+Es el camino 2, y por eso solo se ve en el otro equipo. La laptop donde se
+quitaron las secciones tiene su copia local al día. La PC de planta guarda
+en su navegador la copia de cuando LÍNEA 2 era la primera del menú, y
+arrancaba con ella.
+
+Pasa también cuando el proyecto llega **exportado e importado**. Si en el
+equipo de destino se borra el proyecto importado la vez anterior y se
+importa el fichero nuevo, sus pantallas reciben **los mismos
+identificadores** que tenían (`principal_2`, `pantalla_2`…): la copia local
+vieja sigue correspondiendo a esas pantallas, y era la que se pintaba.
+
+Se arregla instalando en ese equipo una versión con este cambio (1.5.2 o
+posterior); en el proyecto no hay que tocar nada. Está comprobado con ese
+caso: un equipo que tiene el proyecto de antes, al que se le importa el
+exportado sin LÍNEA 2 ni LÍNEA 5 y se le planta la copia local vieja. Con
+la versión anterior el runtime se queda en la sección quitada, con nueve
+tarjetas «Sin destino»; con esta acaba en LÍNEA 3, también al recargar.
+
 ## Cuál es la sección de arranque
 
 **La primera sección del menú que navega**, en el orden del menú (las que

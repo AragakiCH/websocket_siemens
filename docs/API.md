@@ -156,7 +156,7 @@ se usa**: llamarlo de más solo añade otro handshake OPC UA (lento).
 | Endpoint | Devuelve |
 |---|---|
 | `GET /plcs` | `{ "plcs": ["PLC_2", "192.168.1.1"] }` — ids gestionados |
-| `GET /health` | Estado de cada PLC: `conectado`, `estado_conexion`, `num_tags`, `clientes_ws`. Con programas grandes, además: `fase` (`conectando`, `descubriendo`, `suscribiendo`, `leyendo`, `en_linea`), `sin_monitorizar` (variables que no caben en la subscription), `en_uso` (las que usa el proyecto) y `sondeo` (cómo va la lectura por turnos). Ver [PLC_GRANDE.md](PLC_GRANDE.md) |
+| `GET /health` | Estado de cada PLC: `conectado`, `estado_conexion`, `num_tags`, `clientes_ws`. Con programas grandes, además: `fase` (`conectando`, `descubriendo`, `suscribiendo`, `leyendo`, `en_linea`), `sin_monitorizar` (variables que no caben en la subscription), `en_uso` (las que usa el proyecto), `a_la_vista` (las que algún puesto tiene en pantalla ahora) y `sondeo` (cómo va la lectura por turnos). Ver [PLC_GRANDE.md](PLC_GRANDE.md) |
 | `GET /tags?plc=<id>` | Tags con su último valor (`plc` es opcional) |
 | `GET /browse?plc=<id>` | Árbol de tags agrupado por Data Block / programa |
 
@@ -174,8 +174,31 @@ const ws = new WebSocket(`${proto}://${location.host}/ws`);
 ws.onmessage = (e) => procesar(JSON.parse(e.data));
 ```
 
-Es un canal de **solo lectura**: el cliente no envía nada (las acciones van por
-REST). Conviene reconectar solo cada ~3 s si se cierra.
+Es, sobre todo, un canal de **lectura**: las acciones van por REST. Conviene
+reconectar solo cada ~3 s si se cierra. El cliente puede enviar dos cosas:
+una escritura (`{"tipo": "write", …}`, con las mismas comprobaciones que
+`POST /escritura`; ver [API_ESCRITURA.md](API_ESCRITURA.md)) y qué tiene en
+pantalla.
+
+### Qué tiene en pantalla el cliente (`viendo`)
+
+```json
+{ "tipo": "viendo", "claves": ["PLC_2|DB_snap7.temperatura", "PLC_2|DB_snap7.marcha"] }
+```
+
+Es opcional y no cambia nada de lo que se recibe. Sirve para que, con un PLC
+de miles de variables, el servidor lea **primero** las que este cliente
+tiene delante (ver [PLC_GRANDE.md](PLC_GRANDE.md), «Lo que está en pantalla
+va primero»).
+
+- `claves` **sustituye** a lo declarado antes por esta conexión; `[]` = nada.
+- Hay que repetirlo al reconectar: el servidor lo olvida cuando se cierra el
+  socket.
+- Como mucho 5.000 claves de hasta 400 caracteres. Lo que no sea una variable
+  de un PLC conectado se ignora.
+- No pide permisos y no escribe nada en el PLC: solo ordena las lecturas.
+
+El runtime de Psi Core ya lo hace solo (`frontend/src/services/tagsALaVista.ts`).
 
 ### Mensajes que envía el servidor
 

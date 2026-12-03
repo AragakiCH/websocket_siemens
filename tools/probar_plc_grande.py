@@ -8,11 +8,11 @@ a las variables que el proyecto usa.
 
     python tools/probar_plc_grande.py
     python tools/probar_plc_grande.py descubrimiento     # solo una parte:
-                                                         # descubrimiento | handler | otros
+                                                         # descubrimiento | handler | vista | otros
 
 No toca tu .env, tu base ni tus PLCs: levanta un S7-1500 simulado
 (`tools/plc_simulado.py`) en 127.0.0.1 y habla con él usando el driver y el
-SubscriptionHandler de verdad. Entera tarda unos cuatro minutos.
+SubscriptionHandler de verdad. Entera tarda unos cinco minutos.
 
 Lo que verifica:
 
@@ -39,6 +39,13 @@ Lo que verifica:
   9. NaN                       · un REAL sin valor no deja la vista vacía.
  10. Otros drivers             · un driver sin tope de items se comporta
                                  como siempre (y tampoco recrea sin motivo).
+ 11. Lo que está en pantalla   · las variables de la pantalla ABIERTA se leen
+                                 en cada ciclo aunque el proyecto use muchas
+                                 más de las que la CPU deja monitorizar, y
+                                 nada más abrirla; las de alarmas e
+                                 histórico se quedan los MonitoredItems.
+ 12. Órdenes del operador      · una escritura no hace cola detrás de la
+                                 lectura por turnos, ni con una CPU lenta.
 """
 from __future__ import annotations
 
@@ -184,7 +191,8 @@ def ajustes(puerto: int, **extra) -> Settings:
     return Settings().model_copy(update=base)
 
 
-def crear_handler(puerto: int, usados: Optional[set] = None, **extra):
+def crear_handler(puerto: int, usados: Optional[set] = None,
+                  permanentes=None, a_la_vista=None, **extra):
     s = ajustes(puerto, **extra)
     drv = OpcUaDriver(s)
     man = Manager()
@@ -196,7 +204,8 @@ def crear_handler(puerto: int, usados: Optional[set] = None, **extra):
     h = SubscriptionHandler(
         drv, man, s, plc_id="sim", endpoint=s.opcua_endpoint,
         snapshot_global=snapshot,
-        prioridad=(lambda _plc: usados) if usados is not None else None)
+        prioridad=(lambda _plc: usados) if usados is not None else None,
+        permanentes=permanentes, a_la_vista=a_la_vista)
     caja["h"] = h
     return h, drv, man
 
@@ -684,6 +693,225 @@ async def prueba_otros_drivers() -> None:
         await h.stop()
 
 
+# ====================================================================== #
+# 11 · Lo que está en pantalla va primero
+# ====================================================================== #
+async def prueba_vista() -> None:
+    """
+    Una CPU LENTA (1,5 ms por variable leída, registrada o no) y un proyecto
+    que usa 1.200 de sus 1.500 variables con un tope de 300 items: las 900
+    que no caben tardan más de un segundo en leerse, así que no dan la
+    vuelta en un ciclo. Es el caso en el que importa qué hay en pantalla.
+    """
+    puerto = PUERTO_BASE + 140
+    tope = 300
+    sim = lanzar_sim(puerto, "--tags", "1500", "--latencia-ms", "2",
+                     "--latencia-item-us", "1500", "--latencia-item-reg-us", "1500",
+                     "--tope-items", str(tope), "--actividad", "0")
+    inyector = Client(url=f"opc.tcp://127.0.0.1:{puerto}")
+    await inyector.connect()
+    h = None
+    try:
+        titulo("11 · Lo que está en pantalla va primero")
+        usados: set = set()
+        fijos: set = set()
+        pantalla = {"tags": frozenset()}
+
+        h, drv, man = crear_handler(
+            puerto, usados,
+            permanentes=lambda _plc: fijos,
+            a_la_vista=lambda _plc: pantalla["tags"])
+        original = h._consultar_prioridad
+
+        def consultar():
+            if not usados and h.num_tags():
+                cat = h.catalogo()
+                usados.update(t.full_name for t in cat[-1200:])
+                # «Alarmas e histórico»: 320 variables del FINAL — más de
+                # las que caben en la subscription (300).
+                fijos.update(t.full_name for t in cat[-320:])
+            return original()
+        h._consultar_prioridad = consultar
+        await h.start()
+        seg = await esperar_conectado(h, man, limite=180.0)
+        ck("conecta", seg >= 0, f"{seg:.1f} s")
+        fuera = set(drv.sin_monitorizar)
+        cat = h.catalogo()
+        con_item = [t.full_name for t in cat if t.full_name not in fuera]
+        ck("los MonitoredItems son para alarmas e histórico antes que para "
+           "las pantallas", len(con_item) == tope and set(con_item) <= fijos,
+           f"{len(set(con_item) & fijos)} de {len(con_item)} items")
+        salud = h.health()["sondeo"]
+        ck("las de alarmas/histórico que no cupieron se leen en cada ciclo",
+           salud["fijas"] == 20 and salud["rapidas"] == 1200 - 320,
+           str(salud))
+
+        # ── Sin nadie mirando: las 880 rápidas no caben en un ciclo ──
+        await asyncio.sleep(9)
+        salud = h.health()["sondeo"]
+        ck("con tantas en uso, la vuelta a las rápidas ya no cabe en un ciclo",
+           salud["vuelta_rapidas_ms"] > 1.5 * max(salud["ciclo_ms"], 1),
+           f"ciclo {salud['ciclo_ms']} ms, vuelta {salud['vuelta_rapidas_ms']} ms")
+        cods = [t for t in cat if t.name == "Codigo"]
+        rapidas = [t for t in cods if t.full_name in usados
+                   and t.full_name in fuera and t.full_name not in fijos]
+        fija = [t for t in cods if t.full_name in fijos and t.full_name in fuera]
+        lejos = rapidas[len(rapidas) // 2]
+        sin_vista = [await escribir_y_medir(inyector, man, lejos, 31000 + i, 20)
+                     for i in range(4)]
+
+        # ── Se abre una pantalla con 60 de esas variables ────────────
+        grupo = [t for t in cat if t.full_name in usados and t.full_name in fuera
+                 and t.full_name not in fijos]
+        i0 = next(i for i, t in enumerate(grupo) if t.full_name == lejos.full_name)
+        de_la_pantalla = grupo[max(0, i0 - 30):max(0, i0 - 30) + 60]
+        pantalla["tags"] = frozenset(t.full_name for t in de_la_pantalla)
+        h.avisar_vista()
+        await asyncio.sleep(2.5)
+        salud = h.health()
+        ck("el estado dice cuántas hay en pantalla",
+           salud["a_la_vista"] == 60 and salud["sondeo"]["a_la_vista"] == 60,
+           f"a_la_vista={salud['a_la_vista']} sondeo={salud['sondeo']}")
+        con_vista = [await escribir_y_medir(inyector, man, lejos, 31100 + i, 20)
+                     for i in range(5)]
+        ciclo = h.health()["sondeo"]["ciclo_ms"] / 1000.0
+        ck("una variable EN PANTALLA se pone al día en cada ciclo",
+           max(con_vista) <= ciclo + 0.9,
+           f"en pantalla: {' '.join(f'{x:.2f}' for x in con_vista)} s "
+           f"(ciclo {ciclo:.2f} s) · antes de abrirla: "
+           f"{' '.join(f'{x:.2f}' for x in sin_vista)} s")
+        ck("y más deprisa que cuando nadie la miraba",
+           sum(con_vista) / len(con_vista) < sum(sin_vista) / len(sin_vista),
+           f"media {sum(con_vista) / len(con_vista):.2f} s frente a "
+           f"{sum(sin_vista) / len(sin_vista):.2f} s")
+        if fija:
+            lat = await escribir_y_medir(inyector, man, fija[0], 31200, 20)
+            ck("una de alarmas sin item también llega en un ciclo",
+               lat <= ciclo + 0.9, f"{lat:.2f} s")
+
+        # ── Abrir OTRA pantalla: sus valores se leen en el acto ──────
+        # Se cambia en el PLC una variable que nadie mira, y justo después
+        # se abre la pantalla que la tiene. No hay que esperar a su turno.
+        otra = rapidas[5] if rapidas[5].full_name not in pantalla["tags"] else rapidas[-5]
+        f = man.esperar(otra.full_name, 31300)
+        await inyector.get_node(otra.node_id).write_value(
+            ua.DataValue(ua.Variant(31300, ua.VariantType.Int16)))
+        await asyncio.sleep(0.15)
+        llego_sola = f.done()
+        i1 = next(i for i, t in enumerate(grupo) if t.full_name == otra.full_name)
+        pantalla["tags"] = frozenset(
+            t.full_name for t in grupo[max(0, i1 - 20):max(0, i1 - 20) + 40])
+        t0 = time.monotonic()
+        h.avisar_vista()
+        try:
+            lat = (await asyncio.wait_for(f, 10)) - t0
+        except asyncio.TimeoutError:
+            lat = float("inf")
+        ck("al abrir una pantalla, sus variables se leen en el acto "
+           "(sin esperar al ciclo)", lat < 0.7 or llego_sola,
+           "ya había llegado por su turno" if llego_sola else f"{lat:.2f} s")
+
+        # ── Nadie mira nada: se vuelve a lo de antes ─────────────────
+        pantalla["tags"] = frozenset()
+        h.avisar_vista()
+        await asyncio.sleep(2.5)
+        salud = h.health()
+        ck("al cerrarse las vistas no queda nada «en pantalla»",
+           salud["a_la_vista"] == 0 and salud["sondeo"]["a_la_vista"] == 0)
+        lat = await escribir_y_medir(inyector, man, lejos, 31400, 20)
+        ck("y las variables se siguen leyendo, por turnos", lat < 20, f"{lat:.2f} s")
+        st = await ctl(puerto)
+        ck("sin crear un solo MonitoredItem de más por navegar",
+           st.get("CreateMonitoredItems", 0) <= 2,
+           f"{st.get('CreateMonitoredItems', 0)} petición(es) en toda la prueba")
+
+        # ── Una orden del operador no hace cola ──────────────────────
+        # Esta CPU tarda 1,5 ms por variable y pasa la mitad del tiempo
+        # leyendo por turnos. Una orden son tres peticiones (leer lo que
+        # había, escribir, releer); si cada una espera detrás de una tanda
+        # de 250 variables, es más de un segundo entre pulsar y que la
+        # máquina se entere.
+        titulo("12 · Una orden de escritura va antes que la lectura por turnos")
+        destino = rapidas[len(rapidas) // 3]
+        ordenes = []
+        for i in range(10):
+            # Que caigan en momentos distintos del ciclo de lectura.
+            await asyncio.sleep(0.37 + 0.11 * (i % 4))
+            f = man.esperar(destino.full_name, 31500 + i)
+            t0 = time.monotonic()
+            await h.leer(destino.node_id)
+            await h.escribir(destino.node_id, 31500 + i)
+            ordenes.append(time.monotonic() - t0)
+            try:
+                await asyncio.wait_for(f, 5)
+            except asyncio.TimeoutError:
+                ordenes[-1] = float("inf")
+        media = sum(ordenes) / len(ordenes)
+        ck("una orden completa (leer, escribir, releer) no espera a la "
+           "lectura por turnos", max(ordenes) < 0.45 and media < 0.22,
+           f"media {media * 1000:.0f} ms, máx {max(ordenes) * 1000:.0f} ms "
+           f"(con el PLC leyendo {salud['sondeo']['rapidas']} variables por turnos)")
+        ck("con una CPU lenta las tandas de lectura se achican",
+           25 <= h._lote() < 250, f"{h._lote()} variables por petición")
+        lat = await escribir_y_medir(inyector, man, lejos, 31600, 20)
+        ck("y la lectura por turnos sigue su marcha", lat < 20, f"{lat:.2f} s")
+        await h.stop()
+        h = None
+    finally:
+        if h is not None:
+            await h.stop()
+        try:
+            await inyector.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+        parar_sim(sim)
+
+
+def prueba_vistas_del_gestor() -> None:
+    titulo("11b · Lo que cada vista dice tener en pantalla")
+    from app.core.connection_manager import ConnectionManager
+
+    man = ConnectionManager()
+    a, b = object(), object()
+    man._active.update({a, b})
+    avisos: list = []
+    man.al_cambiar_vista(lambda: avisos.append(1))
+
+    n = man.declarar_vista(a, ["p1|DB.x", "p1|DB.y", "p2|DB.z", 7, "sin_barra",
+                               "p1|" + "x" * 500])
+    ck("se queda con las claves que tienen forma de variable", n == 3, str(n))
+    ck("las reparte por PLC",
+       man.tags_a_la_vista("p1") == frozenset({"DB.x", "DB.y"})
+       and man.tags_a_la_vista("p2") == frozenset({"DB.z"})
+       and man.tags_a_la_vista("nadie") == frozenset())
+    mismo = man.tags_a_la_vista("p1")
+    man.declarar_vista(a, ["p1|DB.y", "p1|DB.x", "p2|DB.z"])
+    ck("repetir lo mismo no avisa a nadie ni cambia el objeto",
+       len(avisos) == 1 and man.tags_a_la_vista("p1") is mismo, f"{len(avisos)} aviso(s)")
+    man.declarar_vista(b, ["p1|DB.x", "p1|DB.w"])
+    ck("es la unión de todas las vistas",
+       man.tags_a_la_vista("p1") == frozenset({"DB.x", "DB.y", "DB.w"})
+       and len(avisos) == 2)
+    man.declarar_vista(a, [])
+    ck("una vista que navega sustituye lo suyo, no lo de las demás",
+       man.tags_a_la_vista("p1") == frozenset({"DB.x", "DB.w"})
+       and man.tags_a_la_vista("p2") == frozenset())
+    man._olvidar_vista(b)
+    ck("al desconectarse una vista, lo suyo deja de estar en pantalla",
+       man.tags_a_la_vista("p1") == frozenset() and man.resumen_vistas()["vistas"] == 0)
+    ck("lo de una conexión que no existe se ignora",
+       man.declarar_vista(object(), ["p1|DB.x"]) == 0
+       and man.tags_a_la_vista("p1") == frozenset())
+
+    uso = TagsEnUso(vigencia_s=0.0)
+    uso.agregar_fuente("pantallas", lambda: ["p1|DB.a", "p1|DB.b"])
+    uso.agregar_fuente("alarmas", lambda: ["p1|DB.b", "p1|DB.c"], permanente=True)
+    ck("las de alarmas e histórico se distinguen de las de pantalla",
+       uso.de_plc("p1") == frozenset({"DB.a", "DB.b", "DB.c"})
+       and uso.permanentes_de("p1") == frozenset({"DB.b", "DB.c"})
+       and uso.permanentes_de("nadie") == frozenset())
+
+
 def prueba_tags_en_uso() -> None:
     titulo("4c · Qué variables usa el proyecto")
     salida: set = set()
@@ -709,7 +937,7 @@ def prueba_tags_en_uso() -> None:
        and uso.de_plc("nadie") == frozenset())
 
 
-PARTES = ("descubrimiento", "handler", "otros")
+PARTES = ("descubrimiento", "handler", "vista", "otros")
 
 
 async def principal(partes) -> None:
@@ -720,10 +948,13 @@ async def principal(partes) -> None:
         await prueba_corte(referencia)
     if "handler" in partes:
         await prueba_handler()
+    if "vista" in partes:
+        await prueba_vista()
     if "otros" in partes:
         await prueba_sin_registro()
         await prueba_otros_drivers()
         prueba_tags_en_uso()
+        prueba_vistas_del_gestor()
 
 
 if __name__ == "__main__":

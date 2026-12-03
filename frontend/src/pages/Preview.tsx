@@ -35,7 +35,15 @@
 // LA BARRA DE ARRIBA ES DEL OPERADOR, NO DEL DISEÑADOR
 // Por eso enseña lo que hace falta en planta y nada más: la marca, en qué
 // pantalla y en qué sección estás, si el enlace con el backend está vivo, y
-// la hora. Nada que se pueda tocar.
+// la fecha y la hora, grandes. Nada que se pueda tocar, y SIN PESTAÑAS: de
+// una sección a otra se va con el Menú Lateral, que ya enseña todas. Las
+// pestañas de «secciones hermanas» que hubo aquí repetían ese mismo menú en
+// pequeño, y en planta pidieron quitarlas (observaciones de dic 2026).
+//
+// SU ALTO ES FIJO (`ALTO_BARRA`). Antes medía una cosa con pestañas y otra
+// sin ellas, así que al cambiar de sección la barra crecía o encogía y el
+// sinóptico entero se reescalaba un poco. Ahora mide siempre lo mismo —lo
+// que medía con pestañas, que es el alto que se dio por bueno—.
 //
 // DE DÓNDE SALEN LOS DATOS
 //   * El diseño, del SERVIDOR (`/pantallas/<id>`), con la caché local como
@@ -67,6 +75,7 @@ import { WidgetRenderer } from '../components/hmi/WidgetRenderer';
 import { Logo } from '../components/ui/Logo';
 import { RealPLCService } from '../services/RealPLCService';
 import CapaPopups from '../components/hmi/custom/faceplate/CapaPopups';
+import VentanaAlarmas from '../components/alarms/VentanaAlarmas';
 import { dejanPasarElPuntero } from '../components/hmi/puntero';
 import {
   precargarPantallas,
@@ -80,11 +89,7 @@ import {
   sigueConPanelAbierto,
   useRutaDeVista,
   publicarPantallas,
-  useEstructura,
-  hermanosDe,
-  setVistaActiva,
   esNivel,
-  type Seccion,
   setPantalla,
   esWidgetDeNavegacion,
   GRUPO_POR_DEFECTO,
@@ -110,6 +115,7 @@ import {
   type MensajeProjectUpdated,
 } from '../utils/aplicarCambio';
 import { fetchRuntime, type RuntimeChanged } from '../services/runtimeApi';
+import { useTagsALaVista } from '../services/tagsALaVista';
 
 // ─── Reloj ───────────────────────────────────────────────────────
 
@@ -133,7 +139,7 @@ function useReloj(): { hora: string; fecha: string } {
     const dd = (n: number) => String(n).padStart(2, '0');
     return {
       hora: `${dd(ahora.getHours())}:${dd(ahora.getMinutes())}:${dd(ahora.getSeconds())}`,
-      fecha: `${ahora.getDate()}/${ahora.getMonth() + 1}/${ahora.getFullYear()}`,
+      fecha: `${dd(ahora.getDate())}/${dd(ahora.getMonth() + 1)}/${ahora.getFullYear()}`,
     };
   }, [ahora]);
 }
@@ -165,6 +171,16 @@ function useEnVivo(): boolean {
 }
 
 // ─── Piezas de la barra ──────────────────────────────────────────
+
+/**
+ * Alto de la barra de operación, en px (sin contar su línea inferior).
+ *
+ * FIJO. Es lo que medía cuando llevaba la fila de pestañas —el alto que se
+ * dio por bueno en planta—, y ahora lo mide en todas las secciones. Con un
+ * alto que dependiera del contenido, cambiar de sección movería la barra y
+ * reescalaría el sinóptico de debajo.
+ */
+const ALTO_BARRA = 74;
 
 function Separador() {
   return (
@@ -227,9 +243,7 @@ function Ruta({
 
   return (
     <div className="flex min-w-0 flex-col justify-center leading-tight">
-      {/* `mb-1.5` = los mismos 6 px que la rejilla deja hasta las pestañas.
-          Sin esto el camino y el título quedaban pegados y la tercera fila
-          muy por debajo: dos líneas juntas y una suelta. */}
+      {/* `mb-1.5`: sin él, el camino y el título quedaban pegados. */}
       <span className="mb-1.5 flex min-w-0 items-center gap-1 font-mono text-[10px] uppercase tracking-wider text-tema-sobre-superficie-alt">
         {camino.map((label, i) => (
           <span key={`${label}-${i}`} className="flex min-w-0 items-center gap-1">
@@ -239,69 +253,16 @@ function Ruta({
         ))}
       </span>
       <span className="flex min-w-0 items-baseline gap-1.5">
-        <span className="truncate text-[13px] font-bold text-tema-sobre-superficie">
+        <span className="truncate text-[15px] font-bold text-tema-sobre-superficie">
           {titulo}
         </span>
         {nivel && (
-          <span className="shrink-0 truncate text-[11px] text-tema-sobre-superficie-alt">
+          <span className="shrink-0 truncate text-[12px] text-tema-sobre-superficie-alt">
             · {nivel}
           </span>
         )}
       </span>
     </div>
-  );
-}
-
-/**
- * Tercer segmento: las secciones que están al MISMO nivel que la abierta.
- *
- * Pulsan el mismo `setVistaActiva` que el Menú Lateral, así que no son una
- * segunda navegación compitiendo con él sino otro mando de la misma: al
- * pulsar una pestaña se enciende también su botón en el menú.
- *
- * Con una sola hermana no se dibuja nada. Una pestaña suelta no es una
- * elección: es una fila que le roba alto al sinóptico para no ofrecer nada.
- */
-function Hermanas({
-  hermanas,
-  activa,
-  grupo,
-}: {
-  hermanas: Seccion[];
-  activa: string;
-  grupo: string;
-}) {
-  if (hermanas.length < 2) return null;
-
-  return (
-    <nav
-      aria-label="Secciones del mismo nivel"
-      className="flex min-w-0 items-stretch gap-5 overflow-x-auto"
-    >
-      {hermanas.map((s) => {
-        const esActiva = s.id === activa;
-        return (
-          <button
-            key={s.id}
-            type="button"
-            onClick={() => setVistaActiva(grupo, s.id)}
-            aria-current={esActiva ? 'page' : undefined}
-            title={s.label || s.id}
-            /* `-mb-px` monta el subrayado sobre la línea de la cabecera, en
-               vez de dejarlo flotando un píxel por encima. Es lo que hace el
-               proyecto de ejemplo con `border-bottom` en la fila y en el
-               botón activo. */
-            className={`-mb-px shrink-0 whitespace-nowrap border-b-2 px-0.5 pb-2 text-xs transition ${
-              esActiva
-                ? 'border-tema-primario font-semibold text-tema-primario'
-                : 'border-transparent text-tema-sobre-superficie-alt hover:text-tema-sobre-superficie'
-            }`}
-          >
-            {s.label || s.id}
-          </button>
-        );
-      })}
-    </nav>
   );
 }
 
@@ -330,14 +291,23 @@ function PastillaEnVivo({ vivo }: { vivo: boolean }) {
   );
 }
 
+/**
+ * La hora y, debajo, la fecha. GRANDES: en planta se miran desde lejos, y
+ * es con lo que el operador apunta cuándo pasó algo. (Eran de 15 y 10 px;
+ * pidieron agrandarlas.) La barra tiene alto de sobra desde que no lleva
+ * pestañas, así que crecen sin quitarle sitio a nadie.
+ */
 function Reloj() {
   const { hora, fecha } = useReloj();
   return (
-    <div className="flex shrink-0 flex-col items-end leading-tight">
-      <span className="font-mono text-[15px] font-bold tabular-nums text-navy dark:text-slate-100">
+    <div
+      className="flex shrink-0 flex-col items-end leading-none"
+      aria-label={`${hora}, ${fecha}`}
+    >
+      <span className="font-mono text-[26px] font-bold tabular-nums text-navy dark:text-slate-100">
         {hora}
       </span>
-      <span className="font-mono text-[10px] tabular-nums text-tema-sobre-superficie-alt">
+      <span className="mt-1.5 font-mono text-[15px] font-semibold tabular-nums text-tema-sobre-superficie-alt">
         {fecha}
       </span>
     </div>
@@ -386,7 +356,6 @@ export function Preview() {
   // esconden; ver el filtro de abajo.
   const panel = usePanel(GRUPO_POR_DEFECTO);
   const ruta = useRutaDeVista(GRUPO_POR_DEFECTO);
-  const estructura = useEstructura(GRUPO_POR_DEFECTO);
   const enVivo = useEnVivo();
 
   // ── Qué proyecto es este HMI ────────────────────────────────────
@@ -435,9 +404,9 @@ export function Preview() {
    *
    * Antes esta misma acción escondía también la barra, para que un diseño de
    * 1920x1080 cupiera clavado en un monitor de 1920x1080. Era un mal negocio:
-   * la barra es la ÚNICA navegación del runtime —las pestañas de sección, el
-   * camino de dónde estás, el reloj y el «en vivo»—, así que escondiéndola el
-   * operario se quedaba a pantalla completa y sin poder cambiar de pantalla.
+   * la barra es lo que dice dónde estás, qué hora es y si los datos están en
+   * vivo, y lleva el botón para SALIR de pantalla completa: escondiéndola,
+   * el operario se quedaba sin nada de eso.
    *
    * Y lo que se ganaba era poco: el lienzo ya se escala solo al hueco que
    * tenga, así que sin la barra ese diseño se ve al 100 % y con ella al 87 %.
@@ -472,9 +441,9 @@ export function Preview() {
   useEffect(() => {
     const el = hueco.current;
     if (!el) return;
-    // ResizeObserver y no el evento `resize` de la ventana: el hueco también
-    // cambia sin que la ventana se mueva —cuando aparece el banner de alarmas,
-    // por ejemplo—, y ahí `resize` no se dispara.
+    // ResizeObserver y no el evento `resize` de la ventana: lo que importa
+    // es lo que mide el hueco, y puede cambiar sin que la ventana se mueva
+    // (un aviso que aparece arriba, por ejemplo); ahí `resize` no se dispara.
     const ro = new ResizeObserver(([e]) => {
       const r = e.contentRect;
       setMedida({ ancho: r.width, alto: r.height });
@@ -791,27 +760,19 @@ export function Preview() {
     pantallas.find((p) => p.project_id === pantallaId)?.nombre ?? pantallaId;
 
   /**
-   * Los tres segmentos de la barra.
+   * Los dos segmentos de la barra.
    *
-   *   `direccion` — dónde está la pestaña abierta: proyecto, pantalla y los
+   *   `direccion` — dónde está la sección abierta: proyecto, pantalla y los
    *                 niveles por los que se ha bajado. SIN la vista actual,
    *                 que va en el segundo segmento.
    *   `titulo`    — la vista abierta.
    *   `nivel`     — de quién cuelga. El nivel más cercano por encima; si no
    *                 hay ninguno, la pantalla, que es el contenedor de todo.
-   *   `hermanas`  — las secciones a su misma altura, para el tercer segmento.
-   *                 Se descartan los niveles: son encabezados, no se pulsan.
    */
   const cabecera = useMemo(() => {
     const actual = ruta.length > 0 ? ruta[ruta.length - 1] : null;
     const ancestros = ruta.slice(0, -1);
     const nivelPadre = [...ancestros].reverse().find(esNivel);
-
-    const hermanas = actual
-      ? hermanosDe(estructura, actual.id)
-          .map((id) => estructura.find((s) => s.id === id))
-          .filter((s): s is Seccion => !!s && !esNivel(s))
-      : [];
 
     return {
       direccion: [
@@ -825,10 +786,8 @@ export function Preview() {
           ? nivelPadre.label || nivelPadre.id
           : nombreActual
         : '',
-      hermanas,
-      activa: actual?.id ?? '',
     };
-  }, [nombreProyecto, nombreActual, ruta, estructura]);
+  }, [nombreProyecto, nombreActual, ruta]);
   // Variable de cada widget por id, en O(1) (igual que en el Diseñador): con
   // muchos widgets y muchos tags, un `find` por widget en cada dato del PLC
   // era la parte más cara de repintar la pantalla.
@@ -837,7 +796,7 @@ export function Preview() {
   // las variables en cada lectura del PLC.
   const variablePorId = indice;
 
-  // ¿Esta pantalla lleva navegación (menú, panel, pestañas)? Si la lleva,
+  // ¿Esta pantalla lleva navegación (menú, panel)? Si la lleva,
   // hasta que el menú publique su primera vista no se sabe qué sección
   // toca, y pintar «todo» mientras tanto es montar las 172 piezas de una
   // pantalla principal —cuarenta tarjetas con sus miniaturas— para tirar
@@ -849,6 +808,53 @@ export function Preview() {
     [design]
   );
 
+  // ── Lo que se dibuja en el lienzo ───────────────────────────────
+  //
+  // En un `useMemo` y no suelto en el JSX porque hace falta en dos sitios:
+  // para pintarlo, y para decirle al servidor qué variables hay delante
+  // (abajo). Las reglas son las de siempre.
+  const panelAbierto = panel.abierta;
+  const dibujados = useMemo(
+    () =>
+      (design?.widgets ?? [])
+        .filter((w) => w.visible !== false)
+        // Navegación: aquí SÍ se ocultan los de otras vistas. Es lo que ve
+        // el operador, y ver a la vez el contenido de las tres secciones
+        // amontonado no tendría ningún sentido.
+        .filter((w) => {
+          const v = (w.vista ?? '').trim();
+          if (!v) return true;          // "En todas"
+          // Aún sin vista: con navegación, solo el armazón (ver
+          // `conNavegacion`); sin ella, todo.
+          if (!vistaActiva) return !conNavegacion || esWidgetDeNavegacion(w.kind);
+          if (v !== vistaActiva) return false;
+          // Es de la sección abierta. Pero si el Panel de Sección está
+          // enseñando OTRA pantalla por encima —abierta con uno de sus
+          // botones—, los widgets de la sección se apartan: son vecinos del
+          // panel, no están dentro de él, y quedarían dibujados encima de
+          // la pantalla empotrada. Al volver al origen reaparecen tal cual.
+          // Los de «En todas» (el menú, un logo, el propio panel) ya
+          // salieron arriba y se quedan, y el Botón de Pantalla también: es
+          // con lo que se vuelve.
+          return !panelAbierto || sigueConPanelAbierto(w.kind);
+        }),
+    [design, vistaActiva, conNavegacion, panelAbierto]
+  );
+  // Un widget que es SOLO DIBUJO y pisa al de Alarmas no se queda con el
+  // clic. La caja de un adorno llega más lejos de lo que pinta, y «Ver
+  // todas» dejaba de responder justo en las pantallas donde esa caja le
+  // caía encima. Ver puntero.ts. SIN `useMemo`: la función lleva su propia
+  // caché (por lista y por versión de los ZIP cargados), y memorizarla aquí
+  // dejaría el resultado viejo cuando un ZIP termina de cargarse.
+  const sinPuntero = dejanPasarElPuntero(dibujados);
+
+  // LO QUE HAY EN PANTALLA SE LEE PRIMERO. Con un programa de miles de
+  // variables el PLC no deja monitorizarlas todas, y el servidor lee en cada
+  // ciclo las que alguna vista le dice que tiene delante. Aquí van las del
+  // lienzo; cada pantalla empotrada y cada faceplate declaran las suyas
+  // (ver `services/tagsALaVista.ts`).
+  useTagsALaVista(dibujados, !sinSesion);
+
   return (
     <div className="relative flex h-full w-full flex-col bg-tema-fondo">
       {/* Las ventanas de faceplate. Van aqui, en la raiz del runtime, y no
@@ -856,36 +862,29 @@ export function Preview() {
           recorta ni las escala el `transform` del lienzo. */}
       <CapaPopups />
 
+      {/* La ventana de Alarmas: lo que abre «Ver todas» del widget de
+          alarmas. Encima del proceso, sin salir de él. */}
+      <VentanaAlarmas />
+
       {/* ── Barra de operación ────────────────────────────────────
           Sin un solo control: es informativa de principio a fin. Lo único
           que se puede tocar en esta vista es el HMI. */}
       <header className="shrink-0 border-b border-tema-borde-suave bg-tema-superficie px-4">
-        {/* Dos columnas: el logotipo manda el ancho de la primera y los tres
-            segmentos viven en la segunda. Así las pestañas caen alineadas con
-            el camino y el título sin medir nada ni escribir un ancho a mano,
-            que se quedaría desfasado el día que el logotipo cambie. */}
-        <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] gap-x-3 gap-y-1.5">
-        {/* El aire de ARRIBA lo pone esta fila. El de abajo lo pone el propio
-            botón de pestaña: la cabecera no puede llevar `pb` o el subrayado
-            de la activa dejaría de caer sobre su línea inferior. */}
+        {/* Tres columnas en UNA fila de alto fijo: el logotipo, dónde estás
+            y, a la derecha, los avisos y el reloj. Todo centrado en vertical.
+            El alto no depende de lo que haya dentro: ver `ALTO_BARRA`. */}
         <div
-          className={`flex items-center gap-3 ${
-            cabecera.hermanas.length > 1 ? 'row-span-2' : 'pt-2'
-          }`}
+          className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3"
+          style={{ height: ALTO_BARRA }}
         >
+        <div className="flex items-center gap-3">
           <Logo variante="barra" />
           <Separador />
         </div>
 
-        {/* Segmentos 1 y 2: dónde está la pestaña abierta, y qué vista es
-            —con el nivel del que cuelga—.
-
-            `self-end` y no centrado: así el borde inferior de este bloque ES
-            el de la fila, y lo que queda hasta las pestañas es exactamente el
-            hueco de la rejilla. Centrado, el alto lo marcaban el logotipo y
-            los controles —más altos— y esos píxeles sobrantes se sumaban al
-            hueco, que salía de 9 px donde arriba había 6. */}
-        <div className="min-w-0 self-end pt-2">
+        {/* Dónde está el operador, y qué vista es —con el nivel del que
+            cuelga—. */}
+        <div className="min-w-0">
         <Ruta
           direccion={cabecera.direccion}
           titulo={cabecera.titulo}
@@ -893,13 +892,8 @@ export function Preview() {
         />
         </div>
 
-        {/* Tercera columna: los avisos y el reloj. Fuera de la celda de los
-            segmentos, que es lo que les devuelve el ritmo. */}
-        <div
-          className={`flex shrink-0 items-center gap-3 pt-2 ${
-            cabecera.hermanas.length > 1 ? 'row-span-2' : ''
-          }`}
-        >
+        {/* Tercera columna: los avisos y el reloj. */}
+        <div className="flex shrink-0 items-center gap-3">
           {/* Lo que se ve NO viene del servidor. Decirlo no es un adorno: sin
               este aviso, una pantalla en caché es indistinguible de una en
               vivo, y alguien puede decidir algo mirando un diseño que ya no
@@ -960,20 +954,6 @@ export function Preview() {
           )}
         </div>
 
-        {/* Segmento 3, en la MISMA columna que los otros dos: lo coloca solo
-            el reparto de la rejilla, porque el logotipo ya ocupa la columna
-            de la izquierda en las dos filas. Un relleno vacío aquí empujaría
-            las pestañas a una TERCERA fila —se probó, y descentraba el
-            logotipo aún más—. */}
-        {cabecera.hermanas.length > 1 && (
-          <>
-            <Hermanas
-              hermanas={cabecera.hermanas}
-              activa={cabecera.activa}
-              grupo={GRUPO_POR_DEFECTO}
-            />
-          </>
-        )}
         </div>
       </header>
 
@@ -1065,38 +1045,10 @@ export function Preview() {
               transformOrigin: 'top left',
             }}
           >
-            {design.widgets
-              .filter((w) => w.visible !== false)
-              // Navegación: aquí SÍ se ocultan los de otras vistas. Es lo que
-              // ve el operador, y ver a la vez el contenido de las tres
-              // secciones amontonado no tendría ningún sentido.
-              //
-              // `vistaActiva` no se usa dentro, pero tenerlo como dependencia
-              // es lo que hace que este bloque se vuelva a dibujar cuando se
-              // pulsa un botón del menú.
-              .filter((w) => {
-                const v = (w.vista ?? '').trim();
-                if (!v) return true;          // "En todas"
-                // Aún sin vista: con navegación, solo el armazón (ver
-                // `conNavegacion`); sin ella, todo.
-                if (!vistaActiva) return !conNavegacion || esWidgetDeNavegacion(w.kind);
-                if (v !== vistaActiva) return false;
-                // Es de la sección abierta. Pero si el Panel de Sección está
-                // enseñando OTRA pantalla por encima —abierta con uno de sus
-                // botones—, los widgets de la sección se apartan: son
-                // vecinos del panel, no están dentro de él, y quedarían
-                // dibujados encima de la pantalla empotrada. Al volver al
-                // origen reaparecen tal cual. Los de «En todas» (el menú, un
-                // logo, el propio panel) ya salieron arriba y se quedan, y el
-                // Botón de Pantalla también: es con lo que se vuelve.
-                return !panel.abierta || sigueConPanelAbierto(w.kind);
-              })
-              .map((w, _i, dibujados) => {
-                // Un widget que es SOLO DIBUJO y pisa al de Alarmas no se
-                // queda con el clic. La caja de un adorno llega más lejos de
-                // lo que pinta, y «Ver todas» dejaba de responder justo en
-                // las pantallas donde esa caja le caía encima. Ver puntero.ts.
-                const dejaPasar = dejanPasarElPuntero(dibujados).has(w.id);
+            {dibujados.map((w) => {
+                // El adorno que pisa al widget de Alarmas deja pasar el
+                // clic: ver `sinPuntero`, arriba.
+                const dejaPasar = sinPuntero.has(w.id);
                 return (
                   <div
                     key={w.id}

@@ -14,7 +14,8 @@ clientes WebSocket. Es el "cerebro" por-PLC del servicio:
     exponencial recreando la subscription automáticamente.
   * Con programas GRANDES (más variables que MonitoredItems admite la CPU),
     reparte: los items de la subscription van primero a las variables que el
-    proyecto usa, y lo que no cabe se lee por turnos (ver `_sondear`).
+    proyecto usa, y lo que no cabe se lee por turnos —primero lo que alguna
+    vista tiene EN PANTALLA en ese momento— (ver `_sondear`).
 
 En modo MULTI-PLC hay una instancia de esta clase por cada PLC; el PlcManager
 las agrega. Cada handler etiqueta sus mensajes con `plc_id`, de modo que un PLC
@@ -26,6 +27,7 @@ de modo que soportar otro protocolo en el futuro no requiere tocar esta clase.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import time
@@ -40,12 +42,31 @@ logger = logging.getLogger("subscription_handler")
 
 # ---- Lectura por turnos (programas grandes) ----------------------------- #
 #
-# Variables por petición. El mismo lote que usa el driver OPC UA para leer.
+# Variables por petición, como mucho. El mismo lote que usa el driver OPC UA
+# para leer.
 LOTE_SONDEO = 250
+# …y como poco. Con una CPU LENTA las tandas se achican para que ninguna
+# petición tenga al PLC ocupado más de `DURACION_TANDA_S` de un tirón: es lo
+# que espera, en el peor caso, una orden del operador que llega justo cuando
+# acaba de salir una tanda. Con una CPU normal (250 variables en bastante
+# menos que eso) no cambia nada.
+LOTE_MINIMO = 25
+DURACION_TANDA_S = 0.1
+# LAS ÓRDENES DEL OPERADOR VAN ANTES. Mientras hay una escritura en marcha no
+# se lanzan tandas nuevas de lectura por turnos ni de contraste: la orden no
+# hace cola detrás de lecturas que pueden esperar. Como mucho se aguanta
+# esto, por si una orden se quedara colgada.
+ESPERA_MAX_ORDEN_S = 2.0
 # Parte de cada ciclo que, como mucho, se dedica a las variables «lentas»
 # (las que el proyecto no usa). Lo que no dé tiempo sigue en el ciclo
 # siguiente: las que SÍ se usan no esperan por ellas.
 PARTE_LENTAS = 0.6
+# Y a las «rápidas» (las usa el proyecto, pero nadie las tiene en pantalla
+# ahora). Normalmente se leen todas en cada ciclo y esto ni se nota; solo
+# cuenta cuando son tantas que la CPU no da para leerlas en ese rato:
+# entonces se reparten entre varios ciclos, para que las que SÍ están en
+# pantalla sigan poniéndose al día cada ciclo.
+PARTE_RAPIDAS = 0.4
 # Cada cuánto se vuelve a mirar qué variables usa el proyecto (alguien pudo
 # enlazar un widget nuevo) y, si hace falta, se cambian de turno.
 REVISION_PRIORIDAD_S = 30.0
@@ -81,6 +102,8 @@ class SubscriptionHandler:
         snapshot_global=None,
         tags_store=None,
         prioridad: Optional[Callable[[str], Iterable[str]]] = None,
+        permanentes: Optional[Callable[[str], Iterable[str]]] = None,
+        a_la_vista: Optional[Callable[[str], Iterable[str]]] = None,
     ) -> None:
         self._driver = driver
         self._manager = manager
@@ -162,19 +185,51 @@ class SubscriptionHandler:
         self._prioridad = prioridad
         self._en_uso: frozenset = frozenset()
         self._ultima_revision: float = 0.0
+        # De esas, las que el servidor necesita A TODAS HORAS (alarmas,
+        # histórico, grabaciones), haya o no alguien mirándolas.
+        self._permanentes_fn = permanentes
+        self._permanentes: frozenset = frozenset()
+        # Y las que ALGUNA VISTA tiene en pantalla ahora mismo: lo dice
+        # cada runtime por su WebSocket y cambia al navegar.
+        self._a_la_vista_fn = a_la_vista
         # Cómo se pone al día cada variable:
         #   monitorizadas  la subscription (tiempo real) + contraste
-        #   rápidas        en uso, pero sin MonitoredItem: se leen TODAS en
-        #                  cada ciclo (`poll_interval_ms`)
+        #   fijas          permanentes que se quedaron sin MonitoredItem:
+        #                  TODAS en cada ciclo (`poll_interval_ms`)
+        #   a la vista     sin MonitoredItem y en pantalla ahora: TODAS en
+        #                  cada ciclo, y nada más aparecer en pantalla
+        #   rápidas        en uso, pero sin MonitoredItem y sin nadie
+        #                  mirándolas: todas en cada ciclo si da tiempo; si
+        #                  no, por tandas
         #   lentas         nadie las usa: se leen por tandas, la vuelta
         #                  completa cada `poll_lento_interval_ms`
         self._monitorizados: List[TagInfo] = []
+        self._fijos: List[TagInfo] = []
         self._rapidos: List[TagInfo] = []
         self._lentos: List[TagInfo] = []
+        self._pos_rapidos: int = 0
         self._pos_lentos: int = 0
         self._tarea_sondeo: Optional[asyncio.Task] = None
-        # Para el estado: cuánto dura un ciclo y la vuelta a las lentas.
+        # «A la vista»: se rehace solo cuando cambia lo que dicen las
+        # vistas o cambia el reparto (`_actualizar_vista`).
+        self._vista: List[TagInfo] = []
+        self._vista_nombres: frozenset = frozenset()
+        self._vista_origen: object = None
+        self._vista_reparto: int = -1
+        self._reparto: int = 0
+        # Lo levanta `avisar_vista()` cuando una vista cambia de pantalla:
+        # despierta a la lectura por turnos para leer ya lo que llega.
+        self._vista_evento: Optional[asyncio.Event] = None
+        # Órdenes del operador en marcha (leer-para-escribir y escribir):
+        # mientras haya alguna, la lectura por turnos cede el paso.
+        self._ordenes: int = 0
+        # Lo que tarda el PLC en leer UNA variable por turnos (media móvil;
+        # 0 = aún no se sabe). Decide el tamaño de las tandas: ver `_lote`.
+        self._seg_por_variable: float = 0.0
+        # Para el estado: cuánto dura un ciclo y cada vuelta.
         self._ciclo_sondeo_s: float = 0.0
+        self._vuelta_rapidas_s: float = 0.0
+        self._inicio_vuelta_rapidas: float = 0.0
         self._vuelta_lentas_s: float = 0.0
         self._inicio_vuelta_lentas: float = 0.0
         # En qué anda la conexión: conectando | descubriendo | suscribiendo
@@ -364,10 +419,18 @@ class SubscriptionHandler:
             # Cuántas variables de este PLC usa el proyecto, y cómo se
             # reparten las que no caben en la subscription.
             "en_uso": len(self._en_uso),
+            # Cuántas tiene EN PANTALLA alguna vista ahora mismo (con
+            # MonitoredItem o sin él).
+            "a_la_vista": self._cuantas_a_la_vista(),
             "sondeo": {
+                # Sin MonitoredItem y leídas en CADA ciclo: las que están
+                # en pantalla y las de alarmas/histórico que no cupieron.
+                "a_la_vista": len(self._vista),
+                "fijas": len(self._fijos),
                 "rapidas": len(self._rapidos),
                 "lentas": len(self._lentos),
                 "ciclo_ms": round(self._ciclo_sondeo_s * 1000),
+                "vuelta_rapidas_ms": round(self._vuelta_rapidas_s * 1000),
                 "vuelta_lentas_ms": round(self._vuelta_lentas_s * 1000),
             },
         }
@@ -408,7 +471,8 @@ class SubscriptionHandler:
         if not self._driver.is_connected():
             raise ConnectionError(
                 f"El PLC '{self.plc_id}' ({self.endpoint}) no está conectado.")
-        return await self._driver.read_tag(node_id)
+        with self._orden():
+            return await self._driver.read_tag(node_id)
 
     async def escribir(self, node_id: str, valor: object) -> TagValue:
         """
@@ -425,7 +489,8 @@ class SubscriptionHandler:
             raise ConnectionError(
                 f"El PLC '{self.plc_id}' ({self.endpoint}) no está conectado.")
 
-        tv = await self._driver.write_tag(node_id, valor)
+        with self._orden():
+            tv = await self._driver.write_tag(node_id, valor)
         if tv is not None:
             # Se apunta CUÁNDO: una lectura por turnos que se pidió antes de
             # esta escritura traería el valor de antes, y sin esta marca lo
@@ -741,6 +806,74 @@ class SubscriptionHandler:
                       "usan: %s", exc)
             return self._en_uso
 
+    def _consultar_permanentes(self) -> frozenset:
+        """
+        De las variables en uso, las que el servidor necesita a todas horas
+        (alarmas, histórico, grabaciones). Sin quien lo diga, ninguna.
+        """
+        if self._permanentes_fn is None:
+            return frozenset()
+        try:
+            nombres = self._permanentes_fn(self.plc_id) or ()
+            if not isinstance(nombres, (set, frozenset)):
+                nombres = set(nombres)
+            if not nombres:
+                return frozenset()
+            return frozenset(t.full_name for t in self._tags
+                             if t.full_name in nombres or t.node_id in nombres)
+        except Exception as exc:  # noqa: BLE001
+            self._log(logging.DEBUG, "No se pudo saber qué variables son "
+                      "permanentes: %s", exc)
+            return self._permanentes
+
+    def _hay_turnos(self) -> bool:
+        """¿Hay variables fuera de la subscription (que leer por turnos)?"""
+        return bool(self._fijos or self._rapidos or self._lentos)
+
+    # ------------------------------------------------------------------ #
+    # Las órdenes del operador, antes que las lecturas que pueden esperar
+    # ------------------------------------------------------------------ #
+    @contextlib.contextmanager
+    def _orden(self):
+        """
+        Envuelve una orden del operador (leer-para-escribir, escribir).
+        Mientras dura, la lectura por turnos y la de contraste no lanzan
+        tandas nuevas: ver `_ceder_a_ordenes`.
+
+        POR QUÉ. Una CPU atiende las peticiones OPC UA de una sesión de una
+        en una. Con miles de variables leyéndose por turnos, una orden de
+        escribir (tres peticiones: leer lo que había, escribir, releer) se
+        ponía a la cola detrás de una tanda de lectura… tres veces. Con una
+        CPU lenta eso era medio segundo largo entre pulsar el botón y que la
+        máquina se enterase.
+        """
+        self._ordenes += 1
+        try:
+            yield
+        finally:
+            self._ordenes -= 1
+
+    async def _ceder_a_ordenes(self) -> None:
+        """Espera (poco) a que acaben las órdenes en marcha, si las hay."""
+        if self._ordenes <= 0:
+            return
+        limite = time.monotonic() + ESPERA_MAX_ORDEN_S
+        while (self._ordenes > 0 and self._running
+               and time.monotonic() < limite):
+            await asyncio.sleep(0.005)
+
+    def _lote(self) -> int:
+        """
+        Cuántas variables pedir de una vez en la lectura por turnos: las que
+        el PLC lee en `DURACION_TANDA_S`, entre `LOTE_MINIMO` y
+        `LOTE_SONDEO`. Hasta que no se ha medido, el lote entero.
+        """
+        por_variable = self._seg_por_variable
+        if por_variable <= 0:
+            return LOTE_SONDEO
+        return max(LOTE_MINIMO,
+                   min(LOTE_SONDEO, int(DURACION_TANDA_S / por_variable)))
+
     async def _suscribir(self) -> None:
         """
         Crea la subscription y reparte las variables.
@@ -749,13 +882,23 @@ class SubscriptionHandler:
         (1.000 en una 1511/1513) y se los queda quien llega primero. Antes
         llegaban en el orden del browse: los primeros DBs del programa iban
         en tiempo real y el resto —aunque fueran justo los de la pantalla
-        que mira el operario— esperaban a una lectura cada 5 s. Ahora van
-        primero las variables que el proyecto USA; las demás, detrás.
+        que mira el operario— esperaban a una lectura cada 5 s. Ahora van:
+
+          1. las PERMANENTES: alarmas, histórico y grabaciones. Las necesita
+             el servidor a todas horas, y un item es lo único que garantiza
+             que no llegan tarde aunque nadie esté mirando;
+          2. el resto de las que el proyecto USA (las de sus pantallas);
+          3. las demás.
         """
         self._en_uso = self._consultar_prioridad()
-        if self._en_uso:
-            orden = ([t for t in self._tags if t.full_name in self._en_uso]
-                     + [t for t in self._tags if t.full_name not in self._en_uso])
+        self._permanentes = self._consultar_permanentes()
+        if self._en_uso or self._permanentes:
+            perm, uso = self._permanentes, self._en_uso
+            orden = ([t for t in self._tags if t.full_name in perm]
+                     + [t for t in self._tags
+                        if t.full_name in uso and t.full_name not in perm]
+                     + [t for t in self._tags
+                        if t.full_name not in uso and t.full_name not in perm])
         else:
             orden = self._tags
         await self._driver.subscribe(orden, self.on_data_change)
@@ -775,27 +918,41 @@ class SubscriptionHandler:
 
     def _repartir(self) -> None:
         """Decide cómo se pone al día cada variable (ver `__init__`)."""
+        # Cambia el reparto: «a la vista» hay que rehacerlo.
+        self._reparto += 1
         fuera = getattr(self._driver, "sin_monitorizar", None) or {}
         if not fuera:
             # Todo cabe en la subscription (o el driver sondea por su
             # cuenta): no hay turnos, y el contraste lo mira todo.
             self._monitorizados = list(self._tags)
-            self._rapidos, self._lentos = [], []
+            self._fijos, self._rapidos, self._lentos = [], [], []
             return
+        perm, uso = self._permanentes, self._en_uso
         self._monitorizados = [t for t in self._tags if t.full_name not in fuera]
+        self._fijos = [t for t in self._tags
+                       if t.full_name in fuera and t.full_name in perm]
         self._rapidos = [t for t in self._tags
-                         if t.full_name in fuera and t.full_name in self._en_uso]
+                         if t.full_name in fuera and t.full_name in uso
+                         and t.full_name not in perm]
         self._lentos = [t for t in self._tags
-                        if t.full_name in fuera and t.full_name not in self._en_uso]
+                        if t.full_name in fuera and t.full_name not in uso
+                        and t.full_name not in perm]
+        ahora = time.monotonic()
+        self._pos_rapidos = 0
         self._pos_lentos = 0
-        self._inicio_vuelta_lentas = time.monotonic()
+        self._inicio_vuelta_rapidas = ahora
+        self._inicio_vuelta_lentas = ahora
         self._log(logging.INFO,
                   "Reparto de %d variables: %d en la subscription (tiempo "
                   "real), %d en uso leídas cada %d ms, %d sin uso leídas por "
-                  "tandas (vuelta cada %d ms). El proyecto usa %d.",
-                  len(self._tags), len(self._monitorizados), len(self._rapidos),
+                  "tandas (vuelta cada %d ms). El proyecto usa %d%s.",
+                  len(self._tags), len(self._monitorizados),
+                  len(self._fijos) + len(self._rapidos),
                   self._settings.poll_interval_ms, len(self._lentos),
-                  self._settings.poll_lento_interval_ms, len(self._en_uso))
+                  self._settings.poll_lento_interval_ms, len(self._en_uso),
+                  (f" ({len(self._fijos)} de alarmas/histórico sin "
+                   f"MonitoredItem: se leen siempre en cada ciclo)"
+                   if self._fijos else ""))
 
     async def _registrar_lecturas(self) -> None:
         """
@@ -805,10 +962,11 @@ class SubscriptionHandler:
         (todos menos OPC UA) no hace nada.
         """
         registrar = getattr(self._driver, "registrar_lectura", None)
-        if registrar is None or not (self._rapidos or self._lentos):
+        if registrar is None or not self._hay_turnos():
             return
         try:
-            await registrar([t.node_id for t in self._rapidos]
+            await registrar([t.node_id for t in self._fijos]
+                            + [t.node_id for t in self._rapidos]
                             + [t.node_id for t in self._lentos]
                             + [t.node_id for t in self._monitorizados])
         except asyncio.CancelledError:
@@ -823,25 +981,30 @@ class SubscriptionHandler:
         a leerse en cada ciclo; rehacer la subscription para darle un
         MonitoredItem se deja para más tarde y con cuentagotas.
         """
-        if not (self._rapidos or self._lentos):
+        if not self._hay_turnos():
             return
         ahora = time.monotonic()
         if ahora - self._ultima_revision < REVISION_PRIORIDAD_S:
             return
         en_uso = self._consultar_prioridad()
-        if en_uso != self._en_uso:
+        permanentes = self._consultar_permanentes()
+        if en_uso != self._en_uso or permanentes != self._permanentes:
             self._en_uso = en_uso
-            pos = self._pos_lentos
+            self._permanentes = permanentes
+            pos_r, pos_l = self._pos_rapidos, self._pos_lentos
             self._repartir()
-            self._pos_lentos = pos if pos < len(self._lentos) else 0
+            self._pos_rapidos = pos_r if pos_r < len(self._rapidos) else 0
+            self._pos_lentos = pos_l if pos_l < len(self._lentos) else 0
 
         # ¿Compensa rehacer la subscription? Solo si hay variables en uso
         # sin item Y items ocupados por variables que nadie usa.
-        if not self._rapidos:
+        sin_item = len(self._fijos) + len(self._rapidos)
+        if not sin_item:
             return
         libres = sum(1 for t in self._monitorizados
-                     if t.full_name not in self._en_uso)
-        ganan = min(len(self._rapidos), libres)
+                     if t.full_name not in self._en_uso
+                     and t.full_name not in self._permanentes)
+        ganan = min(sin_item, libres)
         if ganan <= 0:
             return
         espera = (REPARTO_ESPERA_MUCHAS_S if ganan >= REPARTO_MUCHAS
@@ -856,7 +1019,7 @@ class SubscriptionHandler:
         """Lanza la lectura por turnos si hay variables fuera de la subscription."""
         if self._tarea_sondeo is not None and not self._tarea_sondeo.done():
             return
-        if not (self._rapidos or self._lentos):
+        if not self._hay_turnos():
             return                  # todo cabe en la subscription
         if getattr(self._driver, "read_tags", None) is None:
             return
@@ -874,6 +1037,104 @@ class SubscriptionHandler:
         except Exception as exc:  # noqa: BLE001
             self._log(logging.DEBUG, "La lectura por turnos acabó con: %s", exc)
 
+    # ------------------------------------------------------------------ #
+    # Lo que está EN PANTALLA
+    # ------------------------------------------------------------------ #
+    def avisar_vista(self) -> None:
+        """
+        Una vista ha cambiado de pantalla (lo llama el PlcManager). Despierta
+        a la lectura por turnos para que lea YA lo que acaba de quedar a la
+        vista, en vez de esperar al ciclo siguiente.
+        """
+        evento = self._vista_evento
+        if evento is not None:
+            evento.set()
+
+    def _actualizar_vista(self) -> None:
+        """
+        Pone al día `_vista`: las variables SIN MonitoredItem que alguna
+        vista tiene en pantalla ahora mismo.
+
+        Barato a propósito —se llama en cada ciclo—: solo rehace la lista
+        cuando cambia lo que dicen las vistas (el gestor devuelve el mismo
+        objeto mientras nadie navega) o cuando cambia el reparto.
+        """
+        if self._a_la_vista_fn is None:
+            return
+        try:
+            nombres = self._a_la_vista_fn(self.plc_id)
+        except Exception as exc:  # noqa: BLE001
+            self._log(logging.DEBUG, "No se pudo saber qué hay en pantalla: "
+                      "%s", exc)
+            return
+        if nombres is self._vista_origen and self._vista_reparto == self._reparto:
+            return
+        self._vista_origen = nombres
+        self._vista_reparto = self._reparto
+        if not nombres:
+            self._vista, self._vista_nombres = [], frozenset()
+            return
+        # Las fijas ya se leen en cada ciclo: no hace falta repetirlas aquí.
+        self._vista = [t for t in self._rapidos if t.full_name in nombres]
+        self._vista += [t for t in self._lentos if t.full_name in nombres]
+        self._vista_nombres = frozenset(t.full_name for t in self._vista)
+
+    def _cuantas_a_la_vista(self) -> int:
+        """
+        Cuántas variables de este PLC tiene en pantalla alguna vista, tengan
+        MonitoredItem o no. Solo para `health()`: se cuenta al preguntar y
+        no en la lectura por turnos, que con un programa pequeño —todo cabe
+        en la subscription— ni siquiera está en marcha.
+        """
+        if self._a_la_vista_fn is None:
+            return 0
+        try:
+            nombres = self._a_la_vista_fn(self.plc_id)
+        except Exception:  # noqa: BLE001
+            return 0
+        if not nombres:
+            return 0
+        return sum(1 for t in self._tags if t.full_name in nombres)
+
+    async def _leer_recien_llegadas(self) -> None:
+        """Lee ahora las variables que acaban de aparecer en pantalla."""
+        antes = self._vista_nombres
+        self._actualizar_vista()
+        nuevas = [t for t in self._vista if t.full_name not in antes]
+        lote = self._lote()
+        for i in range(0, len(nuevas), lote):
+            await self._leer_y_difundir(nuevas[i:i + lote])
+
+    async def _descansar(self, pausa: float) -> None:
+        """
+        Espera `pausa` segundos entre un ciclo y el siguiente. Si entre
+        tanto una vista cambia de pantalla, se leen YA las variables que
+        acaban de aparecer en ella —el operador abre una pantalla y sus
+        valores son de ese instante, no de hace unos segundos— y se sigue
+        descansando lo que faltaba.
+        """
+        evento = self._vista_evento
+        if evento is None or self._a_la_vista_fn is None:
+            await asyncio.sleep(pausa)
+            return
+        fin = time.monotonic() + pausa
+        while self._running:
+            falta = fin - time.monotonic()
+            if falta <= 0:
+                return
+            try:
+                await asyncio.wait_for(evento.wait(), timeout=falta)
+            except asyncio.TimeoutError:
+                return
+            evento.clear()
+            try:
+                if self._hay_turnos() and self._en_linea():
+                    await self._leer_recien_llegadas()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._log(logging.DEBUG, "Lectura de lo recién abierto: %s", exc)
+
     async def _sondear(self) -> None:
         """
         LECTURA POR TURNOS de las variables que no caben en la subscription.
@@ -885,13 +1146,24 @@ class SubscriptionHandler:
         contestar a la ráfaga— y daba igual que la variable estuviera en la
         pantalla del operario o no la usara nadie.
 
-        QUÉ HACE. Un ciclo cada `poll_interval_ms` (1 s):
-          1. lee TODAS las «rápidas»: variables que el proyecto usa y que se
-             quedaron sin MonitoredItem;
-          2. lee una TANDA de las «lentas» (las que nadie usa), del tamaño
-             justo para dar la vuelta completa cada `poll_lento_interval_ms`
-             (5 s), sin gastar en ellas más de una parte del ciclo.
+        QUÉ HACE. Un ciclo cada `poll_interval_ms` (1 s), en este orden:
+          1. LO QUE NO PUEDE ESPERAR, entero: las variables que alguna vista
+             tiene EN PANTALLA ahora mismo, y las de alarmas/histórico que
+             se quedaron sin MonitoredItem;
+          2. las «rápidas» —las usa el proyecto, pero nadie las mira ahora—:
+             todas, si da tiempo; si son tantas que no, las que quepan en su
+             parte del ciclo, y se sigue por donde se quedó;
+          3. una TANDA de las «lentas» (las que nadie usa), del tamaño justo
+             para dar la vuelta completa cada `poll_lento_interval_ms` (5 s),
+             sin gastar en ellas más de una parte del ciclo.
         Solo se difunde lo que cambió.
+
+        LO QUE ESTÁ EN PANTALLA VA PRIMERO, SIEMPRE. Es lo que el operador
+        tiene delante: se lee en cada ciclo por grande que sea el proyecto, y
+        nada más aparecer —al abrir una pantalla no se espera al ciclo
+        siguiente (ver `_descansar`)—. Lo demás NO se deja de leer: las
+        alarmas y el histórico necesitan sus variables aunque nadie las mire,
+        y una pantalla que se abre tiene que encontrar valores recientes.
 
         NO AHOGA AL PLC. Si leer tarda más de lo previsto (CPU pequeña,
         carga de comunicación alta), el ciclo se alarga solo: después de
@@ -900,6 +1172,7 @@ class SubscriptionHandler:
         """
         intervalo = max(0.1, self._settings.poll_interval_ms / 1000.0)
         vuelta = max(intervalo, self._settings.poll_lento_interval_ms / 1000.0)
+        self._vista_evento = asyncio.Event()
         ultimo_inicio = 0.0
         while self._running:
             inicio = time.monotonic()
@@ -910,12 +1183,48 @@ class SubscriptionHandler:
             ultimo_inicio = inicio
             leyo = False
             try:
-                if (self._rapidos or self._lentos) and self._en_linea():
+                if self._hay_turnos() and self._en_linea():
                     leyo = True
-                    rapidos = list(self._rapidos)
-                    for i in range(0, len(rapidos), LOTE_SONDEO):
-                        await self._leer_y_difundir(rapidos[i:i + LOTE_SONDEO])
+                    # Lo que se avisó hasta aquí se atiende en este ciclo.
+                    self._vista_evento.clear()
+                    self._actualizar_vista()
 
+                    # 1 · Lo que no puede esperar.
+                    primero = self._fijos + self._vista
+                    lote = self._lote()
+                    for i in range(0, len(primero), lote):
+                        await self._leer_y_difundir(primero[i:i + lote])
+                    # Lo que ya se leyó por estar en pantalla no se repite.
+                    en_vista = self._vista_nombres
+
+                    # 2 · Las rápidas: una vuelta entera, o lo que quepa.
+                    rapidos = self._rapidos
+                    if rapidos:
+                        limite = inicio + intervalo * PARTE_RAPIDAS
+                        quedan = len(rapidos)
+                        while quedan > 0:
+                            if self._pos_rapidos >= len(rapidos):
+                                ahora = time.monotonic()
+                                self._vuelta_rapidas_s = (
+                                    ahora - self._inicio_vuelta_rapidas)
+                                self._inicio_vuelta_rapidas = ahora
+                                self._pos_rapidos = 0
+                            n = min(quedan, self._lote(),
+                                    len(rapidos) - self._pos_rapidos)
+                            tanda = rapidos[self._pos_rapidos:self._pos_rapidos + n]
+                            if en_vista:
+                                tanda = [t for t in tanda
+                                         if t.full_name not in en_vista]
+                            await self._leer_y_difundir(tanda)
+                            # `_repartir` pudo cambiar la lista entre tanto.
+                            if rapidos is not self._rapidos:
+                                break
+                            self._pos_rapidos += n
+                            quedan -= n
+                            if quedan > 0 and time.monotonic() >= limite:
+                                break
+
+                    # 3 · Una tanda de las lentas.
                     lentos = self._lentos
                     if lentos:
                         cuota = max(1, math.ceil(len(lentos) * intervalo / vuelta))
@@ -926,9 +1235,12 @@ class SubscriptionHandler:
                                 self._vuelta_lentas_s = ahora - self._inicio_vuelta_lentas
                                 self._inicio_vuelta_lentas = ahora
                                 self._pos_lentos = 0
-                            n = min(cuota, LOTE_SONDEO,
+                            n = min(cuota, self._lote(),
                                     len(lentos) - self._pos_lentos)
                             tanda = lentos[self._pos_lentos:self._pos_lentos + n]
+                            if en_vista:
+                                tanda = [t for t in tanda
+                                         if t.full_name not in en_vista]
                             await self._leer_y_difundir(tanda)
                             # `_repartir` pudo cambiar la lista entre tanto.
                             if lentos is not self._lentos:
@@ -943,14 +1255,24 @@ class SubscriptionHandler:
                 self._log(logging.DEBUG, "Lectura por turnos: %s", exc)
             duracion = time.monotonic() - inicio
             pausa = max(intervalo - duracion, duracion if leyo else 0.0, 0.05)
-            await asyncio.sleep(pausa)
+            await self._descansar(pausa)
 
     async def _leer_y_difundir(self, tags: List[TagInfo]) -> int:
         """Lee un lote AHORA y difunde lo que haya cambiado. Devuelve cuántos."""
         if not tags:
             return 0
+        # Una orden del operador en marcha va antes que esta tanda.
+        await self._ceder_a_ordenes()
         pedido = time.monotonic()
         leidos = await self._driver.read_tags([t.node_id for t in tags])
+        # Lo que tarda el PLC por variable decide el tamaño de las tandas
+        # siguientes (`_lote`). Solo con tandas de cierto tamaño: en una de
+        # diez variables manda lo que cuesta la petición, no las variables.
+        if len(tags) >= LOTE_MINIMO:
+            por_variable = (time.monotonic() - pedido) / len(tags)
+            self._seg_por_variable = (
+                por_variable if not self._seg_por_variable
+                else 0.7 * self._seg_por_variable + 0.3 * por_variable)
         cambios = 0
         for info, tv in zip(tags, leidos):
             if tv is None:
@@ -1054,13 +1376,22 @@ class SubscriptionHandler:
 
         # Con lectura por turnos en marcha, aquí solo se contrasta lo que
         # está en la subscription; sin ella, todo, como siempre.
-        tags = (self._monitorizados if (self._rapidos or self._lentos)
-                else self._tags)
+        tags = (self._monitorizados if self._hay_turnos() else self._tags)
 
         leidos: List[Optional[TagValue]] = []
         if tags:
             try:
-                leidos = await leer([t.node_id for t in tags])
+                if self._hay_turnos():
+                    # Programa grande: el contraste son cientos de variables.
+                    # Por tandas, y cediendo el paso entre una y otra a las
+                    # órdenes del operador, igual que la lectura por turnos.
+                    lote = self._lote()
+                    for i in range(0, len(tags), lote):
+                        await self._ceder_a_ordenes()
+                        leidos.extend(await leer(
+                            [t.node_id for t in tags[i:i + lote]]))
+                else:
+                    leidos = await leer([t.node_id for t in tags])
             except Exception as exc:  # noqa: BLE001
                 # Sin lectura no hay contraste; el watchdog de sesión ya
                 # decidirá si la conexión está viva.

@@ -7,7 +7,6 @@ import { Login } from './pages/Login';
 import { Actividad } from './pages/Actividad';
 import { Usuarios } from './pages/Usuarios';
 import { Alarmas } from './pages/Alarmas';
-import { BannerAlarmas } from './components/alarms/BannerAlarmas';
 import { RutaProtegida } from './components/auth/RutaProtegida';
 import { MainMenu } from './pages/MainMenu';
 import { Configuracion } from './pages/Configuracion';
@@ -46,17 +45,12 @@ export function App() {
           y se verían distintos durante el primer fotograma. */}
       <TemaProvider>
       <BrowserRouter>
-        {/* `flex-col` y no el `h-full` de antes: el banner de alarmas es un
-            hermano de las páginas, no un elemento flotante encima. Así,
-            cuando aparece, EMPUJA la pantalla hacia abajo en vez de taparle
-            los primeros píxeles — que en el Diseñador serían la barra de
-            herramientas y en la Vista Previa, widgets del operador. */}
+        {/* SIN FRANJA DE ALARMAS. Aquí arriba, por encima de todas las
+            páginas, hubo una franja roja que aparecía al saltar una alarma y
+            empujaba la pantalla hacia abajo. En planta pidieron quitarla
+            (observaciones de dic 2026): las alarmas se ven en el widget de
+            Alarmas de la propia pantalla y en su ventana («Ver todas»). */}
         <div className="flex h-full w-full flex-col">
-          {/* Fuera de <Routes> a propósito: así sobrevive a los cambios de
-              pantalla sin desmontarse ni volver a consultar, y una alarma que
-              salta mientras navegas no se pierde. Él decide en qué rutas no
-              pintarse (ver RUTAS_SIN_BANNER). */}
-          <BannerAlarmas />
           <div className="min-h-0 flex-1">
           <AnimatePresence mode="wait">
             <Routes>
@@ -142,7 +136,9 @@ export function App() {
                   </RutaProtegida>
                 } />
 
-              {/* Alarmas en ejecución. SIN `rolMinimo`: en una planta, el
+              {/* Alarmas en ejecución, como PÁGINA (desde el menú). En el
+                  runtime lo mismo sale en una ventana encima del proceso:
+                  ver `VentanaAlarmas`. SIN `rolMinimo`: en una planta, el
                   estado de las alarmas es lo primero que cualquiera tiene
                   que poder ver, y esconderlo detrás de un rol no protege
                   nada (los valores del PLC ya viajan por el WebSocket).
