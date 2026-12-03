@@ -332,7 +332,7 @@ Por WebSocket llegan `alarma.activada`, `alarma.normalizada` y `alarma.reconocid
 | `app/api/alarm_routes.py` | Los endpoints |
 | `frontend/src/components/alarms/AlarmsEditor.tsx` | Configurar las reglas |
 | `frontend/src/components/alarms/PanelAlarmas.tsx` | Pendientes e histórico: el contenido común a la ventana y a la página |
-| `frontend/src/components/alarms/VentanaAlarmas.tsx` · `ventanaAlarmas.ts` | La ventana del runtime y quién la abre |
+| `frontend/src/components/alarms/VentanaAlarmas.tsx` · `estadoVentanaAlarmas.ts` | La ventana del runtime y quién la abre |
 | `frontend/src/components/ui/Ventana.tsx` | La X roja y el arrastre, compartidos con los faceplates |
 | `frontend/src/components/hmi/custom/alarmas/Alarmas.tsx` | El widget de alarmas del lienzo |
 | `frontend/src/components/hmi/puntero.ts` | Quién se queda con el clic cuando un adorno pisa al widget |

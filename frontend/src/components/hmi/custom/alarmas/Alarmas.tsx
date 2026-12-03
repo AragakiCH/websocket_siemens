@@ -93,7 +93,7 @@ import {
 import type { CustomWidgetDef, RenderCtx, InspectorCtx } from '../types';
 import { estiloDeParte } from '../../partes';
 import { SimboloClase } from '../../../alarms/SimboloClase';
-import { abrirVentanaAlarmas } from '../../../alarms/ventanaAlarmas';
+import { abrirVentanaAlarmas } from '../../../alarms/estadoVentanaAlarmas';
 import {
   alRecibirAlarma,
   colorBarra,

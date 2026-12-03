@@ -1,5 +1,5 @@
 // =========================================================================
-// alarms/ventanaAlarmas.ts
+// alarms/estadoVentanaAlarmas.ts
 // ¿Está abierta la ventana de Alarmas del runtime?
 //
 // FUERA DE REACT, como `faceplate/popups.ts` y por lo mismo: quien la abre es

@@ -20,7 +20,7 @@
 //     Escape NO la cierra: en pantalla completa Escape ya significa otra
 //     cosa, y en los faceplates se quitó por cerrarlos sin querer.
 //
-// La monta el runtime, una vez, y se abre desde `ventanaAlarmas.ts`.
+// La monta el runtime, una vez, y se abre desde `estadoVentanaAlarmas.ts`.
 // =========================================================================
 import { useEffect } from 'react';
 import { BARRA_VENTANA_ALARMAS, PanelAlarmas } from './PanelAlarmas';
@@ -28,7 +28,7 @@ import {
   cerrarVentanaAlarmas,
   registrarAnfitrionAlarmas,
   useVentanaAlarmasAbierta,
-} from './ventanaAlarmas';
+} from './estadoVentanaAlarmas';
 import { useVentanaArrastrable } from '../ui/Ventana';
 
 /** Tamaño de la ventana. La tabla pide 1.100 px; se le da algo más. */
