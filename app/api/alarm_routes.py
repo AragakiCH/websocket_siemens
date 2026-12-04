@@ -7,8 +7,8 @@ Las alarmas EN EJECUCIÓN. Configurarlas es otra cosa y va por otro sitio.
   GET  /alarmas/pendientes        -> lo que el operador tiene que ver ahora
   GET  /alarmas/historico         -> qué pasó y cuándo, con filtros
   GET  /alarmas/estado            -> diagnóstico del motor
-  POST /alarmas/{id}/reconocer    -> darse por enterado          [Usuarios]
-  POST /alarmas/reconocer-todas   -> lo mismo, en bloque         [Usuarios]
+  POST /alarmas/{id}/reconocer    -> darse por enterado     [«Reconocer alarmas»]
+  POST /alarmas/reconocer-todas   -> lo mismo, en bloque    [«Reconocer alarmas»]
   POST /alarmas/recargar          -> releer las reglas          [Administradores]
 
 Y la PAPELERA de las reglas, que sí es configuración pero vive aquí porque
@@ -65,10 +65,15 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from app.api.auth_routes import exigir_rol, usuario_de
-from app.api.escritura_routes import ROL_ESCRITURA
+from app.api.auth_routes import (
+    exigir_permiso,
+    exigir_rol,
+    puede_en_runtime,
+    usuario_de,
+)
+from app.api.escritura_routes import PERMISO_OPERAR
 from app.core.alarm_engine import ErrorReconocimiento
-from app.core.auth_manager import Sesion, tiene_permiso
+from app.core.auth_manager import Sesion
 from app.core.crud_manager import ErrorCrud, ErrorPapelera
 from app.db.sql_driver import _nombre_seguro
 
@@ -130,18 +135,17 @@ def _auditar(request: Request, accion: str, sesion: Optional[Sesion],
                       resultado=resultado, sesion=sesion)
 
 
-def _puede_escribir(sesion: Optional[Sesion]) -> bool:
+def _puede_escribir(request: Request, sesion: Optional[Sesion]) -> bool:
     """
     ¿Esta sesión puede escribir en el PLC? La MISMA regla que aplica
-    `POST /escritura` con `exigir_rol(ROL_ESCRITURA)`.
+    `POST /escritura`: el permiso del runtime «Operar: escribir en el PLC».
+    El reset de una alarma es una escritura como cualquier otra.
 
-    `sesion` es None solo cuando `exigir_rol` dejó pasar sin sesión (la
-    autenticación está desactivada, o el sistema aún no tiene cuentas): ahí
+    `sesion` es None solo cuando se dejó pasar sin sesión (la autenticación
+    está desactivada, o el sistema aún no tiene cuentas): ahí
     `POST /escritura` también deja escribir, y aquí se hace lo mismo.
     """
-    if sesion is None:
-        return True
-    return tiene_permiso(sesion.categoria, ROL_ESCRITURA)
+    return puede_en_runtime(request, sesion, PERMISO_OPERAR)
 
 
 # ====================================================================== #
@@ -344,7 +348,7 @@ async def estado(request: Request) -> Dict[str, Any]:
 )
 async def reconocer_todas(
     request: Request,
-    sesion: Optional[Sesion] = Depends(exigir_rol("Usuarios")),
+    sesion: Optional[Sesion] = Depends(exigir_permiso("alarma.reconocer")),
 ) -> Dict[str, Any]:
     # NOTA: esta ruta va ANTES que `/{evento_id}/reconocer`. FastAPI resuelve
     # por orden de declaración, y al revés "reconocer-todas" entraría por la
@@ -355,7 +359,7 @@ async def reconocer_todas(
         r = await motor.reconocer_todas(
             usuario_id=getattr(sesion, "usuario_id", None),
             usuario=usuario_de(sesion),
-            puede_escribir=_puede_escribir(sesion))
+            puede_escribir=_puede_escribir(request, sesion))
     except ErrorCrud as exc:
         raise _error(exc)
     _auditar(request, "alarma.reconocidas_todas", sesion,
@@ -391,14 +395,14 @@ async def reconocer_todas(
 async def reconocer(
     evento_id: int,
     request: Request,
-    sesion: Optional[Sesion] = Depends(exigir_rol("Usuarios")),
+    sesion: Optional[Sesion] = Depends(exigir_permiso("alarma.reconocer")),
 ) -> Dict[str, Any]:
     motor = _motor(request)
     try:
         r = await motor.reconocer(
             evento_id, usuario_id=getattr(sesion, "usuario_id", None),
             usuario=usuario_de(sesion),
-            puede_escribir=_puede_escribir(sesion))
+            puede_escribir=_puede_escribir(request, sesion))
     except ErrorReconocimiento as exc:
         # Había que mandar un reset y no se pudo: la alarma sigue pendiente.
         # Se audita: un reset que no sale es justo lo que luego se pregunta.
@@ -465,11 +469,19 @@ async def _papelera(request: Request, sesion: Optional[Sesion], def_id: int,
         # puede enseñar la sentencia con su botón de copiar y ofrecer, de
         # mientras, el borrado definitivo — en vez de dejar a quien pulsó el
         # tachito delante de un error que no sabe cómo resolver.
+        # `db_id` es la base REAL (la de por defecto, si no se dijo cuál):
+        # el editor la necesita para ofrecer «Añadirla ahora» con una cuenta
+        # de administrador (`POST /db/{db_id}/esquema/admin`).
+        try:
+            base_real = crud._db_id(db_id)
+        except Exception:  # noqa: BLE001
+            base_real = db_id or ""
         raise HTTPException(409, detail={
             "codigo": "papelera_no_disponible",
             "mensaje": exc.mensaje,
             "sql": exc.sql,
             "detalle": exc.detalle,
+            "db_id": base_real,
         })
     except ErrorCrud as exc:
         raise _error(exc)

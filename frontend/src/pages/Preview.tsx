@@ -55,6 +55,12 @@
 // =========================================================================
 import { idRealDeEnlace, useRevisionEnlacesReceta } from '../services/recetaEnlace';
 import {
+  ContextoRuntime,
+  estadoDeWidget,
+  useRevisionPermisos,
+} from '../services/permisosRuntime';
+import { Bloqueado } from '../components/hmi/Bloqueado';
+import {
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -817,10 +823,17 @@ export function Preview() {
   // para pintarlo, y para decirle al servidor qué variables hay delante
   // (abajo). Las reglas son las de siempre.
   const panelAbierto = panel.abierta;
+  // Los permisos de la cuenta cambian en caliente: hay que volver a filtrar.
+  const revPermisos = useRevisionPermisos();
   const dibujados = useMemo(
     () =>
       (design?.widgets ?? [])
         .filter((w) => w.visible !== false)
+        // Lo que ESTA cuenta no debe ver: los widgets que un Supervisor
+        // marcó como ocultos para su categoría o para ella (Cuentas →
+        // Permisos en el runtime). No está en el widget, así que el mismo
+        // diseño sirve para todos.
+        .filter((w) => estadoDeWidget(pantallaId, w.id) !== 'oculto')
         // Navegación: aquí SÍ se ocultan los de otras vistas. Es lo que ve
         // el operador, y ver a la vez el contenido de las tres secciones
         // amontonado no tendría ningún sentido.
@@ -841,7 +854,8 @@ export function Preview() {
           // con lo que se vuelve.
           return !panelAbierto || sigueConPanelAbierto(w.kind);
         }),
-    [design, vistaActiva, conNavegacion, panelAbierto]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [design, vistaActiva, conNavegacion, panelAbierto, pantallaId, revPermisos]
   );
   // Un widget que es SOLO DIBUJO y pisa al de Alarmas no se queda con el
   // clic. La caja de un adorno llega más lejos de lo que pinta, y «Ver
@@ -859,6 +873,8 @@ export function Preview() {
   useTagsALaVista(dibujados, !sinSesion);
 
   return (
+    /* Todo lo de dentro sabe que es el runtime: ver `ContextoRuntime`. */
+    <ContextoRuntime.Provider value>
     <div className="relative flex h-full w-full flex-col bg-tema-fondo">
       {/* Las ventanas de faceplate. Van aqui, en la raiz del runtime, y no
           dentro del lienzo: flotan sobre TODO —cabecera incluida— y no las
@@ -1056,6 +1072,22 @@ export function Preview() {
                 // El adorno que pisa al widget de Alarmas deja pasar el
                 // clic: ver `sinPuntero`, arriba.
                 const dejaPasar = sinPuntero.has(w.id);
+                // Se ve, pero esta cuenta no puede operarlo.
+                const bloqueado = estadoDeWidget(pantallaId, w.id) === 'bloqueado';
+                const dibujo = (
+                  <WidgetRenderer
+                    widget={w}
+                    variable={
+                      w.variableId ? variablePorId.get(idRealDeEnlace(w.variableId)) : undefined
+                    }
+                    // Aquí el widget se OPERA: el trend escucha el arrastre
+                    // para moverse en el tiempo. En el Diseñador no, porque
+                    // allí el arrastre sirve para colocarlo.
+                    interactivo
+                    resolver={resolverVariable}
+                    dejaPasar={dejaPasar}
+                  />
+                );
                 return (
                   <div
                     key={w.id}
@@ -1068,18 +1100,7 @@ export function Preview() {
                       pointerEvents: dejaPasar ? 'none' : undefined,
                     }}
                   >
-                    <WidgetRenderer
-                      widget={w}
-                      variable={
-                        w.variableId ? variablePorId.get(idRealDeEnlace(w.variableId)) : undefined
-                      }
-                      // Aquí el widget se OPERA: el trend escucha el arrastre
-                      // para moverse en el tiempo. En el Diseñador no, porque
-                      // allí el arrastre sirve para colocarlo.
-                      interactivo
-                      resolver={resolverVariable}
-                      dejaPasar={dejaPasar}
-                    />
+                    {bloqueado ? <Bloqueado>{dibujo}</Bloqueado> : dibujo}
                   </div>
                 );
               })}
@@ -1088,5 +1109,6 @@ export function Preview() {
         )}
       </div>
     </div>
+    </ContextoRuntime.Provider>
   );
 }

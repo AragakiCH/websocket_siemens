@@ -93,6 +93,12 @@ cual en `usuarios.categoria`:
 Los permisos se aplican **en el backend**, en cada endpoint. Esconder un botón
 en la vista no es seguridad: cualquiera puede llamar al endpoint con `curl`.
 
+Eso es lo que cada categoría puede **configurar**. Lo que cada cuenta puede
+hacer **al operar las pantallas** —crear o cargar recetas, escribir en el PLC,
+abrir un faceplate, ver un widget concreto— no sale de esta escala fija: lo
+decide un Supervisor en Cuentas → «Permisos en el runtime», por categoría y
+por cuenta. Ver [`PERMISOS_RUNTIME.md`](PERMISOS_RUNTIME.md).
+
 ### Lo que sigue pendiente
 
 - **Preferencias personales en el servidor.** Tema e idioma siguen perdiéndose

@@ -189,6 +189,77 @@ def usuario_de(sesion: Optional[Sesion]) -> str:
 
 
 # ====================================================================== #
+# Permisos del runtime (los de «Cuentas → Permisos en el runtime»)
+# ====================================================================== #
+#
+# `exigir_rol` responde a «¿qué categoría tienes?». Esto responde a otra
+# pregunta: «¿tu cuenta puede hacer ESTO en el runtime?» — crear una receta,
+# escribir en el PLC, reconocer una alarma. La respuesta no sale de una
+# escala fija sino de lo que un Supervisor haya configurado, por categoría y
+# por cuenta. Ver `app/core/permisos_store.py`.
+
+def puede_en_runtime(request: Request, sesion: Optional[Sesion],
+                     clave: str) -> bool:
+    """
+    ¿La sesión puede hacer esta acción del runtime?
+
+    `sesion` es None solo cuando ya se dejó pasar sin ella (autenticación
+    desactivada o sistema sin cuentas todavía): entonces no hay a quién
+    preguntarle y vale lo mismo que en `exigir_rol`, que es sí.
+    """
+    if sesion is None:
+        return True
+    store = getattr(request.app.state, "permisos_store", None)
+    if store is None:
+        # Sin almacén (no debería pasar) se cae a lo de fábrica.
+        from app.core.permisos_store import de_fabrica
+        return de_fabrica(sesion.categoria, clave)
+    return store.puede(sesion.categoria, sesion.usuario, clave)
+
+
+def mensaje_sin_permiso(clave: str) -> str:
+    """El 403, dicho de forma que se entienda desde la pantalla."""
+    from app.core.permisos_store import ACCIONES
+    nombre = next((a["nombre"] for a in ACCIONES if a["clave"] == clave),
+                  clave)
+    return (f"Tu cuenta no tiene el permiso «{nombre}». Lo da un Supervisor "
+            f"en Cuentas → Permisos en el runtime.")
+
+
+def exigir_permiso(*claves: str):
+    """
+    Fábrica de dependencias: exige sesión y AL MENOS UNO de estos permisos
+    del runtime. Se usa igual que `exigir_rol`:
+
+        sesion: Sesion = Depends(exigir_permiso("alarma.reconocer"))
+    """
+
+    async def _dep(
+        request: Request, sesion: Optional[Sesion] = Depends(sesion_actual)
+    ) -> Optional[Sesion]:
+        if sesion is None:
+            if not request.app.state.settings.auth_requerida:
+                return None
+            if await _sistema_sin_cuentas(request):
+                return None
+            raise HTTPException(401, "Necesitas iniciar sesión.")
+        if not any(puede_en_runtime(request, sesion, c) for c in claves):
+            raise HTTPException(403, mensaje_sin_permiso(claves[0]))
+        return sesion
+
+    return _dep
+
+
+def permisos_runtime_de(request: Request,
+                        sesion: Optional[Sesion]) -> Optional[dict]:
+    """Lo que le toca a esta sesión, ya resuelto. None si no hay sesión."""
+    store = getattr(request.app.state, "permisos_store", None)
+    if sesion is None or store is None:
+        return None
+    return store.efectivo(sesion.categoria, sesion.usuario)
+
+
+# ====================================================================== #
 # Modelos
 # ====================================================================== #
 class Credenciales(BaseModel):
@@ -531,6 +602,11 @@ async def yo(
             "gestionar_bd": tiene_permiso(sesion.categoria, "Administradores"),
             "gestionar_usuarios": tiene_permiso(sesion.categoria, "Supervisor"),
         },
+        # Lo que esta cuenta puede hacer EN EL RUNTIME (acciones, y widgets
+        # ocultos o bloqueados para ella). La pantalla lo usa para no abrir
+        # la ventana, no dejar escribir o no dibujar el widget; lo que mueve
+        # algo de verdad se vuelve a comprobar en su endpoint.
+        "runtime": permisos_runtime_de(request, sesion),
     }
 
 
@@ -741,6 +817,29 @@ async def modificar_usuario(
         # puede hacer aquí: siempre queda registrado, y con quién lo hizo.
         aud.registrar("usuario.modificado", recurso=usuario,
                       detalle={"cambios": r["cambios"]}, sesion=sesion)
+
+    # Los permisos propios de la cuenta van por su nombre: si se renombra,
+    # la siguen. Sin esto «jmendoza» perdería lo que se le dio al pasar a
+    # llamarse «juan.mendoza» — o peor, lo heredaría quien se registrase
+    # después con el nombre viejo.
+    permisos = getattr(request.app.state, "permisos_store", None)
+    nuevo = r.get("usuario")
+    if permisos is not None and nuevo and nuevo != usuario:
+        try:
+            if permisos.renombrar_cuenta(usuario, nuevo):
+                await request.app.state.manager.difundir_config(
+                    "permisos", usuario_de(sesion), "actualizados")
+        except Exception:  # noqa: BLE001
+            logger.exception("No se pudieron mover los permisos de '%s'.",
+                             usuario)
+    elif r.get("cambios"):
+        # Cambió la categoría (u otra cosa): quien esté dentro tiene que
+        # volver a preguntar qué le toca.
+        try:
+            await request.app.state.manager.difundir_config(
+                "permisos", usuario_de(sesion), "actualizados")
+        except Exception:  # noqa: BLE001
+            pass
     return r
 
 
@@ -782,6 +881,16 @@ async def borrar_usuario(
     aud = getattr(request.app.state, "auditoria", None)
     if aud is not None:
         aud.registrar("usuario.borrado", recurso=usuario, sesion=sesion)
+
+    # Lo que esa cuenta tenía de propio se va con ella: una cuenta nueva con
+    # el mismo nombre no debe heredarlo.
+    permisos = getattr(request.app.state, "permisos_store", None)
+    if permisos is not None:
+        try:
+            permisos.quitar_cuenta(usuario)
+        except Exception:  # noqa: BLE001
+            logger.exception("No se pudieron quitar los permisos de '%s'.",
+                             usuario)
     return r
 
 

@@ -27,8 +27,9 @@ uno, que es justo lo que no se ve con un DB de veinte variables.
   * «Actividad de planta» (`--actividad N`): N señales repartidas por todos
     los DBs que cambian solas cada `--periodo-actividad` segundos.
   * Con las variables de TU proyecto (`--proyecto exportado.json`): además
-    de las generadas, crea las que el proyecto referencia en sus pantallas
-    y en sus alarmas, con el mismo nombre (`MOTORL34.N49.:10/0`). Así las
+    de las generadas, crea las que el proyecto referencia en sus pantallas,
+    en sus alarmas y en los elementos de sus recetas, con el mismo nombre
+    (`MOTORL34.N49.:10/0`). Así las
     pantallas de verdad enseñan valores sin tener el PLC. Las palabras se
     mueven solas; los bits no (son los que disparan alarmas): se cambian a
     mano o con `pon`.
@@ -287,7 +288,8 @@ def _nid(texto: str, idx: int) -> ua.NodeId:
 def variables_de_proyecto(ruta: str, plc: str = ""):
     """
     Las variables de un PLC que referencia un proyecto exportado
-    (Diseñador → Exportar): las de sus pantallas y las de sus alarmas.
+    (Diseñador → Exportar): las de sus pantallas, las de sus alarmas y las
+    de los elementos de sus recetas.
 
     Devuelve `(plc, [(nombre, es_bit, de_alarma)])`. `plc` vacío = el PLC
     con más referencias. Qué es un bit se deduce del nombre, que es lo
@@ -308,12 +310,24 @@ def variables_de_proyecto(ruta: str, plc: str = ""):
         elif isinstance(x, (list, tuple)):
             pila.extend(x)
     de_alarma: set = set()
-    tablas = ((doc.get("datos_bd") or {}).get("tablas") or {})
-    for fila in tablas.get("alarmas_def") or []:
-        if isinstance(fila, dict) and fila.get("tag"):
-            claves.add(fila["tag"])
-            if str(fila.get("comparador") or "bit") in ("bit", "!bit"):
-                de_alarma.add(fila["tag"])
+    # Lo que vive en la base: las reglas de alarma y los ELEMENTOS DE
+    # RECETA. Un «Campo de receta» no guarda el tag sino el elemento, y el
+    # tag está en la fila del elemento: sin leerlo de aquí, las pantallas de
+    # recetas saldrían con todos sus campos en «—». Se miran todas las bases
+    # que traiga el fichero (los anteriores solo traen `tablas`).
+    datos_bd = doc.get("datos_bd") or {}
+    juegos = [datos_bd.get("tablas") or {}]
+    juegos += [t for t in (datos_bd.get("bases") or {}).values()
+               if isinstance(t, dict)]
+    for tablas in juegos:
+        for fila in tablas.get("alarmas_def") or []:
+            if isinstance(fila, dict) and fila.get("tag"):
+                claves.add(fila["tag"])
+                if str(fila.get("comparador") or "bit") in ("bit", "!bit"):
+                    de_alarma.add(fila["tag"])
+        for fila in tablas.get("receta_elementos") or []:
+            if isinstance(fila, dict) and str(fila.get("tag") or "").strip():
+                claves.add(str(fila["tag"]).strip())
     por_plc: Counter = Counter()
     for c in claves:
         pre, _, resto = c.partition("|")

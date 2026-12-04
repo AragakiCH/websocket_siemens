@@ -228,6 +228,23 @@ const es: Dict = {
   'Esto de los flujos no se pudo crear:',
   'projects.importedDbFailed':
   'Las alarmas y recetas no se pudieron meter en la base:',
+  'projects.importedRecipeLinks':
+  'enlaces de widgets a sus recetas, apuntando a las recetas de este equipo.',
+  'projects.importedRecipeNotIn':
+  'enlaces a recetas se han quedado con el número del fichero porque su receta no entró en la base de aquí: pueden apuntar a otra. Revisa la base de datos y vuelve a importar.',
+  'projects.importedRecipeBroken':
+  'enlaces apuntaban a una receta o a un elemento que ya no existía en el proyecto de origen: esos widgets se han dejado sin receta.',
+  'projects.importedRecipeBase': 'Las recetas se tomaron de la base',
+  'projects.importedRecipeBaseSkipped':
+  'la que usan los widgets; no se trajeron las de',
+  'projects.importedRecipeLeftovers':
+  'Estas recetas ya estaban aquí y tienen elementos que el proyecto importado no trae (no se han tocado; si son antiguos, quítalos en Recetas):',
+  'projects.importedRecipeOnlyHere':
+  'En la base de aquí hay además recetas que este proyecto no trae (no se han tocado; si son de una versión anterior, se borran en Recetas):',
+  'projects.importedPerms': 'Permisos del runtime:',
+  'projects.importedPermsWidgets': 'widgets ocultos o bloqueados',
+  'projects.importedPermsKept':
+  'Los permisos que ya estaban configurados aquí se han respetado:',
   'projects.importedGroups': 'carpetas de pantallas recreadas',
   'projects.importedGrouped': 'pantallas colocadas en ellas.',
   'projects.importedPlcs': 'PLC dados de alta desde el fichero.',
@@ -624,6 +641,23 @@ const en: Dict = {
   'These flow items could not be created:',
   'projects.importedDbFailed':
   'Alarms and recipes could not be written to the database:',
+  'projects.importedRecipeLinks':
+  'widget links to their recipes, now pointing at the recipes on this machine.',
+  'projects.importedRecipeNotIn':
+  'recipe links kept the number from the file because their recipe did not make it into the database here: they may point at a different one. Check the database and import again.',
+  'projects.importedRecipeBroken':
+  'links pointed at a recipe or element that no longer existed in the source project: those widgets were left without a recipe.',
+  'projects.importedRecipeBase': 'Recipes were taken from database',
+  'projects.importedRecipeBaseSkipped':
+  'the one the widgets use; these were not brought in:',
+  'projects.importedRecipeLeftovers':
+  'These recipes already existed here and have elements the imported project does not bring (left untouched; if they are old, remove them under Recipes):',
+  'projects.importedRecipeOnlyHere':
+  'The database here also has recipes this project does not bring (left untouched; if they are from an earlier version, delete them under Recipes):',
+  'projects.importedPerms': 'Runtime permissions:',
+  'projects.importedPermsWidgets': 'hidden or locked widgets',
+  'projects.importedPermsKept':
+  'Permissions already configured here were kept:',
   'projects.importedGroups': 'screen folders recreated',
   'projects.importedGrouped': 'screens placed in them.',
   'projects.importedPlcs': 'PLCs added from the file.',

@@ -897,6 +897,26 @@ class CrudManager:
                         self.COLUMNA_PAPELERA, tabla)
             return
 
+        # El usuario del HMI no pudo (no tiene permiso de estructura, a
+        # propósito). Antes de pedirle nada a nadie se prueba con la cuenta
+        # de Windows del servidor, que es con la que el asistente suele
+        # crear la base en un equipo de planta: si ella puede, la columna
+        # aparece sola y quien pulsó el tachito no se entera de nada. Ver
+        # `DbManager.elevar_esquema`.
+        elevar = getattr(self._db, "elevar_esquema", None)
+        if elevar is not None:
+            try:
+                await elevar(db_id, prefijo, solo=[recurso.tabla])
+            except Exception as exc:  # noqa: BLE001
+                avisos.append(str(exc))
+            self._columnas_reales.pop((db_id, tabla), None)
+            if self.COLUMNA_PAPELERA in await self._columnas(
+                    driver, recurso, tabla, db_id):
+                logger.info("Papelera lista: columna %s añadida a %s con la "
+                            "cuenta de Windows del servidor.",
+                            self.COLUMNA_PAPELERA, tabla)
+                return
+
         # La MISMA sentencia que se acaba de intentar, tal cual, para que
         # quien sí tiene permiso la pegue en su consola sin traducir nada.
         sql = _sql_add(driver.motor, tabla, self.COLUMNA_PAPELERA,
@@ -905,8 +925,9 @@ class CrudManager:
             f"Esta base de datos todavía no tiene la papelera de alarmas: a "
             f"la tabla '{tabla}' le falta la columna "
             f"`{self.COLUMNA_PAPELERA}`, y el usuario con el que el HMI se "
-            f"conecta a la base no tiene permiso para añadirla. Quien "
-            f"administre la base tiene que ejecutar una sola vez: {sql}",
+            f"conecta a la base no tiene permiso para añadirla. Se puede "
+            f"añadir desde aquí con una cuenta de administrador de la base, "
+            f"o ejecutando una sola vez: {sql}",
             sql=sql, detalle="; ".join(avisos))
 
     async def cambiar_papelera(self, recurso_nombre: str, id_: int,

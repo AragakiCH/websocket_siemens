@@ -25,6 +25,7 @@
 import { fetchAuth } from '../services/authApi';
 import { descargarJson, hoy, leerJsonDeFichero } from './descargas';
 import { RealPLCService } from '../services/RealPLCService';
+import { baseDeRecetas } from '../services/recetaEnlace';
 
 /** Proyecto que el backend garantiza que existe. No se puede borrar. */
 export const PROYECTO_HMI_POR_DEFECTO = 'principal';
@@ -322,14 +323,60 @@ export interface ResultadoImportacion {
     mensaje: string;
     totales: { insertadas?: number; reutilizadas?: number; omitidas?: number };
     tablas: Array<{ tabla: string; insertadas: number; reutilizadas: number; omitidas: number; avisos?: string[] }>;
+    /**
+     * Columnas que a la base de aqui le faltan y el HMI no pudo anadir (su
+     * usuario no tiene permiso de estructura). La vista ofrece anadirlas con
+     * una cuenta de administrador (`PonerBaseAlDia`).
+     */
+    esquema_pendiente: Array<{ tabla: string; columna: string; sql: string }>;
+  };
+  /**
+   * Los widgets de receta guardan el id de su receta y de su elemento, y al
+   * importar esos ids cambian: aqui va cuantos se reenlazaron a las recetas
+   * de ESTE equipo y lo que conviene decir.
+   */
+  recetas_enlazadas: {
+    /** De que base del fichero se tomaron las recetas ('' = no traia). */
+    base: string;
+    /** Widgets con su receta reenlazada. */
+    recetas: number;
+    /** Variables `receta:<r>:<e>` reenlazadas. */
+    enlaces: number;
+    /** Apuntaban a algo que el fichero no trae: se dejaron sin receta. */
+    sin_destino: number;
+    /** Su receta venia pero no entro en la base de aqui. */
+    sin_importar: number;
+    pantallas: number;
+    /** Bases del fichero cuyas recetas no se trajeron (el proyecto no las usa). */
+    no_importadas: string[];
+    /** Recetas que ya estaban aqui con elementos que el fichero no trae. */
+    sobrantes: Array<{ receta: string; elementos: string[] }>;
+    /** Recetas de la base de aqui que el fichero no trae (no se tocan). */
+    solo_aqui: string[];
+  };
+  /** Permisos del runtime que traia el fichero: que entro y que se respeto. */
+  permisos: {
+    widgets: number;
+    categorias: string[];
+    categorias_respetadas: string[];
+    cuentas: string[];
+    cuentas_respetadas: string[];
   };
 }
 
-/** Pide el documento del proyecto. Es el contenido del fichero. */
+/**
+ * Pide el documento del proyecto. Es el contenido del fichero.
+ *
+ * `db_recetas` es la base con la que ESTE navegador trabaja las recetas: los
+ * widgets guardan ids de esa base, y apuntarlo en el fichero es lo que deja
+ * saber, al importar, de cual de las bases exportadas son.
+ */
 export async function exportarProyecto(
   proyectoId: string
 ): Promise<ProyectoExportado> {
-  return fetchAuth(`/proyectos/${encodeURIComponent(proyectoId)}/exportar`);
+  const base = baseDeRecetas();
+  const q = base ? `?db_recetas=${encodeURIComponent(base)}` : '';
+  return fetchAuth(`/proyectos/${encodeURIComponent(proyectoId)}/exportar${q}`);
 }
 
 /** Nombre del fichero: reconocible en la carpeta de Descargas dentro de un mes. */
@@ -420,6 +467,25 @@ export async function importarProyecto(
       mensaje: d.datos_bd?.mensaje ?? '',
       totales: d.datos_bd?.totales ?? {},
       tablas: d.datos_bd?.tablas ?? [],
+      esquema_pendiente: d.datos_bd?.esquema_pendiente ?? [],
+    },
+    recetas_enlazadas: {
+      base: d.recetas_enlazadas?.base ?? '',
+      recetas: d.recetas_enlazadas?.recetas ?? 0,
+      enlaces: d.recetas_enlazadas?.enlaces ?? 0,
+      sin_destino: d.recetas_enlazadas?.sin_destino ?? 0,
+      sin_importar: d.recetas_enlazadas?.sin_importar ?? 0,
+      pantallas: d.recetas_enlazadas?.pantallas ?? 0,
+      no_importadas: d.recetas_enlazadas?.no_importadas ?? [],
+      sobrantes: d.recetas_enlazadas?.sobrantes ?? [],
+      solo_aqui: d.recetas_enlazadas?.solo_aqui ?? [],
+    },
+    permisos: {
+      widgets: d.permisos?.widgets ?? 0,
+      categorias: d.permisos?.categorias ?? [],
+      categorias_respetadas: d.permisos?.categorias_respetadas ?? [],
+      cuentas: d.permisos?.cuentas ?? [],
+      cuentas_respetadas: d.permisos?.cuentas_respetadas ?? [],
     },
   };
 }

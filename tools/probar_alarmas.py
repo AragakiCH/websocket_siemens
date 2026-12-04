@@ -737,6 +737,10 @@ async def main() -> int:
        r.get("resets") == [RESET_L3], str(r.get("resets")))
 
     # Sin permiso, «reconocer todas» solo reconoce las que no escriben.
+    # Antes se deja ACABAR el pulso de arriba: su 0 llega 80 ms después del
+    # 1, y en un equipo lento caía justo después de vaciar la lista de
+    # escrituras — la comprobación veía «un reset» que no era de este paso.
+    await asyncio.sleep(0.3)
     plc.rotos.clear()
     plc.escrito.clear()
     _, ev_f = await disparar("Aviso sin reset 2", "PLC_1|DB1.f9", None)

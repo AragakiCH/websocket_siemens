@@ -142,7 +142,9 @@ Respuesta:
 | `GET /db` | Listar conexiones con su estado. **Nunca** devuelve contraseñas |
 | `DELETE /db/{db_id}` | Borrar (elimina también **todas** sus consultas) |
 | `POST /db/{db_id}/test` | `SELECT 1` + latencia. Reabre el pool si se cayó → sirve de "reconectar" |
-| `POST /db/{db_id}/esquema` | Crea las tablas del HMI **y añade a las que ya existan las columnas que falten**. Idempotente: no borra columnas, no cambia tipos, no toca las filas. Rol Administradores |
+| `POST /db/{db_id}/esquema` | Crea las tablas del HMI **y añade a las que ya existan las columnas que falten**. Idempotente: no borra columnas, no cambia tipos, no toca las filas. Si el usuario del HMI no puede (no tiene permiso de estructura), lo intenta con la cuenta de Windows del servidor (SQL Server) y devuelve en `pendiente` lo que siga faltando. Rol Administradores |
+| `GET /db/{db_id}/esquema/pendiente` | Qué columnas del HMI le faltan a esa base, cada una con la sentencia que la añade. Solo mira. Rol Administradores |
+| `POST /db/{db_id}/esquema/admin` | Lo mismo que `/esquema`, pero entrando con una **cuenta de administrador** de la base (`admin_usuario` + `admin_password`, o `admin_windows`). Se usa para esa operación y **no se guarda**. Rol Supervisor |
 | `GET /db/{db_id}/tablas` | Tablas y vistas, para el selector del diseñador |
 | `GET /db/{db_id}/columnas?tabla=X` | Columnas con su tipo |
 

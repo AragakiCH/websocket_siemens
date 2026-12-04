@@ -63,7 +63,9 @@ from app.api.intercambio import (
     importar_widgets,
     nombre_libre,
     plcs_para_exportar,
+    referencias_receta,
     remapear_pantallas,
+    remapear_recetas,
     remapear_variables,
     slug,
     internas_para_exportar,
@@ -354,6 +356,16 @@ async def borrar_proyecto(
     except Exception:  # noqa: BLE001
         logger.warning('No se pudieron borrar los grupos de %s.', pid)
 
+    # Y lo que hubiera de sus widgets en los permisos del runtime (ocultos
+    # o bloqueados para alguien): sin esto, una pantalla nueva con el mismo
+    # id heredaría las restricciones de otra.
+    try:
+        permisos = getattr(request.app.state, 'permisos_store', None)
+        if permisos is not None:
+            permisos.olvidar_pantallas(list(borradas))
+    except Exception:  # noqa: BLE001
+        logger.warning('No se pudieron borrar los permisos de %s.', pid)
+
     _auditar(request, "proyecto.borrado", sesion, pid,
              {"pantallas": borradas})
     await _difundir(request, "proyecto.removed", pid, usuario_de(sesion),
@@ -454,6 +466,13 @@ class ProyectoExportado(BaseModel):
         default_factory=list,
         description="Constantes de los faceplates de este proyecto "
                     "(`constante|<id>` en los widgets).")
+    permisos: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Permisos del runtime (Cuentas → Permisos en el "
+                    "runtime): las acciones por categoría y por cuenta, y "
+                    "los widgets de ESTE proyecto ocultos o bloqueados para "
+                    "alguien. Al importar no pisan lo que ya esté "
+                    "configurado aquí.")
     categorias: Dict[str, Any] = Field(
         default_factory=dict,
         description="Categorías de la paleta de widgets de este proyecto, en "
@@ -480,6 +499,13 @@ class ProyectoExportado(BaseModel):
 async def exportar_proyecto(
     request: Request,
     proyecto_id: str,
+    db_recetas: Optional[str] = Query(
+        default=None, max_length=80,
+        description="Base de datos con la que esta vista trabaja las "
+                    "recetas. Los widgets guardan ids de ESA base; se apunta "
+                    "en el fichero para que al importar se sepa de cuál de "
+                    "las bases exportadas son.",
+    ),
     sesion: Optional[Sesion] = Depends(sesion_actual),
 ) -> JSONResponse:
     try:
@@ -543,7 +569,19 @@ async def exportar_proyecto(
         getattr(db_manager, "_store", None) if db_manager else None,
         getattr(st, "historizador", None))
     datos_bd = await datos_bd_para_exportar(
-        getattr(st, "crud_manager", None), db_manager, st.settings)
+        getattr(st, "crud_manager", None), db_manager, st.settings,
+        db_recetas or "")
+
+    # Los permisos del runtime: sin ellos, lo que en la mesa de diseño no
+    # veía un operador lo vería en la planta al importar el proyecto.
+    permisos: Dict[str, Any] = {}
+    almacen_permisos = getattr(st, "permisos_store", None)
+    if almacen_permisos is not None:
+        try:
+            permisos = almacen_permisos.para_exportar(
+                [p["project_id"] for p in pantallas])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No se pudieron exportar los permisos: %s", exc)
 
     doc = {
         "formato": FORMATO_PROYECTO,
@@ -563,6 +601,7 @@ async def exportar_proyecto(
         "datos_bd": datos_bd,
         "constantes": constantes,
         "categorias": categorias,
+        "permisos": permisos,
     }
 
     _auditar(request, "proyecto.exportado", sesion, proyecto_id,
@@ -782,9 +821,60 @@ async def importar_proyecto(
     r_flujos = await importar_flujos(
         getattr(db_manager, "_store", None) if db_manager else None,
         getattr(st, "historizador", None), cuerpo.flujos, mapa_plc, quien)
+    usos_receta: tuple = (set(), set())
+    for _nuevo, _etiqueta, pantalla in destinos:
+        referencias_receta(pantalla.get("widgets", []), *usos_receta)
     r_datos = await importar_datos_bd(
         getattr(st, "crud_manager", None), db_manager, st.settings,
-        cuerpo.datos_bd)
+        cuerpo.datos_bd, usos_receta, mapa_plc)
+
+    # ── Las recetas de los widgets, con los ids que tienen AQUÍ ──────
+    #
+    # Las filas de receta entran renumeradas: la receta 10 del fichero
+    # puede ser aquí la 1. Los widgets guardan esos números (`receta.id` y
+    # `receta:<r>:<e>`), así que hay que reescribirlos, o cada «Campo de
+    # receta» amanece enlazado a la receta que casualmente tenga su número
+    # viejo. Va en una segunda pasada, y no al crear las pantallas, porque
+    # los ids nuevos no se conocen hasta que las filas están en la base — y
+    # eso se hace con el proyecto ya creado, a propósito (ver arriba).
+    r_recetas = {"base": "", "recetas": 0, "enlaces": 0, "sin_destino": 0,
+                 "sin_importar": 0, "pantallas": 0}
+    info_recetas = r_datos.get("recetas") or {}
+    r_recetas["base"] = str(info_recetas.get("base") or "")
+    if info_recetas.get("base") and (usos_receta[0] or usos_receta[1]):
+        for pid in creadas:
+            doc = almacen.obtener(pid)
+            if doc is None:
+                continue
+            cuenta: Dict[str, int] = {}
+            widgets = remapear_recetas(doc.get("widgets") or [],
+                                       info_recetas, cuenta)
+            if not (cuenta.get("recetas") or cuenta.get("enlaces")
+                    or cuenta.get("sin_destino")):
+                # Nada que escribir. `sin_importar` no cambia el widget.
+                r_recetas["sin_importar"] += cuenta.get("sin_importar", 0)
+                continue
+            try:
+                await almacen.guardar_todo(pid, widgets, None, None, quien)
+            except Exception as exc:  # noqa: BLE001
+                # El proyecto está importado; esta pantalla se queda con los
+                # ids del fichero y se dice, que es mejor que tirarlo todo.
+                logger.error("No se pudieron reenlazar las recetas de '%s': "
+                             "%s", pid, exc)
+                r_recetas["sin_importar"] += (
+                    cuenta.get("recetas", 0) + cuenta.get("enlaces", 0)
+                    + cuenta.get("sin_importar", 0))
+                continue
+            r_recetas["pantallas"] += 1
+            for k in ("recetas", "enlaces", "sin_destino", "sin_importar"):
+                r_recetas[k] += cuenta.get(k, 0)
+        if r_recetas["pantallas"]:
+            logger.info(
+                "Proyecto '%s': recetas reenlazadas en %d pantalla(s) "
+                "(%d widgets, %d enlaces; %d sin destino, %d sin importar).",
+                proyecto_id, r_recetas["pantallas"], r_recetas["recetas"],
+                r_recetas["enlaces"], r_recetas["sin_destino"],
+                r_recetas["sin_importar"])
     if r_datos.get("ok") and r_datos.get("totales", {}).get("insertadas"):
         # El motor de alarmas tiene las reglas en memoria, y las vistas de
         # alarmas y recetas se leen al abrirlas: que se enteren.
@@ -806,6 +896,23 @@ async def importar_proyecto(
         getattr(request.app.state, "internas_store", None),
         getattr(cuerpo, "variables_internas", None) or [], quien,
     )
+
+    # Los permisos del runtime que traiga el fichero. Nunca pisan lo que ya
+    # esté configurado aquí (ver `PermisosStore.importar`).
+    r_permisos: Dict[str, Any] = {"widgets": 0, "categorias": [],
+                                  "categorias_respetadas": [], "cuentas": [],
+                                  "cuentas_respetadas": []}
+    almacen_permisos = getattr(st, "permisos_store", None)
+    if almacen_permisos is not None and cuerpo.permisos:
+        try:
+            r_permisos = almacen_permisos.importar(
+                cuerpo.permisos, mapa, creadas)
+            if (r_permisos["widgets"] or r_permisos["categorias"]
+                    or r_permisos["cuentas"]):
+                await st.manager.difundir_config("permisos", quien,
+                                                 "importados")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No se pudieron importar los permisos: %s", exc)
 
     _auditar(request, "proyecto.importado", sesion, proyecto_id,
              {"pantallas": len(creadas), "widgets_nuevos": importados,
@@ -868,7 +975,33 @@ async def importar_proyecto(
             "mensaje": r_datos.get("mensaje", ""),
             "totales": r_datos.get("totales", {}),
             "tablas": r_datos.get("tablas", []),
+            # Columnas que a la base de aquí le faltan y no se pudieron
+            # añadir (el usuario del HMI no tiene permiso de estructura):
+            # la vista ofrece añadirlas con una cuenta de administrador.
+            "esquema_pendiente": r_datos.get("esquema_pendiente", []),
         },
+        # Widgets de receta: cuántos se reenlazaron a las recetas de aquí
+        # (`recetas` = widgets con su receta, `enlaces` = variables
+        # `receta:r:e`), y lo que conviene decir:
+        #   sin_destino    apuntaban a algo que el fichero no trae (ya
+        #                  estaba roto en origen); se han dejado sin receta.
+        #   sin_importar   su receta venía pero no entró en la base de
+        #                  aquí; siguen con el id del fichero.
+        #   no_importadas  bases del fichero cuyas recetas no se trajeron
+        #                  porque el proyecto no las usa.
+        #   sobrantes      recetas que ya estaban aquí y tienen elementos
+        #                  que el fichero no trae (no se tocan).
+        #   solo_aqui      recetas de la base de aquí que el fichero no
+        #                  trae: de otro proyecto, o de una versión
+        #                  anterior de este (tampoco se tocan).
+        "recetas_enlazadas": {
+            **r_recetas,
+            "no_importadas": list(info_recetas.get("no_importadas") or []),
+            "sobrantes": list(info_recetas.get("sobrantes") or []),
+            "solo_aqui": list(info_recetas.get("solo_aqui") or []),
+        },
+        # Permisos del runtime: qué entró y qué se respetó de lo de aquí.
+        "permisos": r_permisos,
     }
 
 

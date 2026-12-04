@@ -606,6 +606,14 @@ async def borrar_pantalla(
     except Exception:  # noqa: BLE001
         logger.warning('No se pudo sacar %s de su grupo.', project_id)
 
+    # Lo mismo con los permisos del runtime de sus widgets.
+    try:
+        permisos = getattr(request.app.state, 'permisos_store', None)
+        if permisos is not None:
+            permisos.olvidar_pantallas([project_id])
+    except Exception:  # noqa: BLE001
+        logger.warning('No se pudieron borrar los permisos de %s.', project_id)
+
     _auditar(request, "pantalla.borrada", sesion, project_id)
     await request.app.state.manager.broadcast({
         "timestamp": _ahora_iso(),

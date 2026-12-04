@@ -36,12 +36,13 @@ escritura y guardar otra cosa.
 from __future__ import annotations
 
 import logging
-from typing import Any, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from app.api.auth_routes import exigir_rol, usuario_de
+from app.api.auth_routes import exigir_permiso, exigir_rol, usuario_de
 from app.core.auth_manager import Sesion
 from app.core.escritura_store import ErrorDeRango, TagNoEscribible
 from app.drivers.escritura import ErrorDeTipo, es_escribible
@@ -51,8 +52,96 @@ logger = logging.getLogger("escritura_routes")
 router = APIRouter()
 TAG = ["Escritura en el PLC"]
 
-# Los dos roles que pueden mover algo en la planta.
+# Quién CONFIGURA la escritura: habilitar un tag, ponerle límites. Eso sigue
+# siendo cosa de una categoría fija.
 ROL_ESCRITURA = "Administradores"
+
+# Quién ESCRIBE, en cambio, ya no sale de una categoría fija sino de los
+# permisos del runtime (Cuentas → Permisos en el runtime; ver
+# `app/core/permisos_store.py`). Hay dos maneras de poder escribir:
+#
+#   plc.escribir      operar: cualquier tag habilitado para escritura;
+#   receta.escribir   \  solo los tags que son ELEMENTOS DE UNA RECETA, que
+#   receta.cargar     /  es lo que escriben un «Campo de receta», «Aplicar
+#                        todos» y «Cargar receta».
+#
+# Con los valores de fábrica las tienen Supervisor y Administradores, que
+# son justo los que podían escribir cuando esto era `exigir_rol`.
+PERMISO_OPERAR = "plc.escribir"
+PERMISOS_DE_RECETA = ("receta.escribir", "receta.cargar")
+PERMISOS_DE_ESCRITURA = (PERMISO_OPERAR,) + PERMISOS_DE_RECETA
+
+# Los tags de los elementos de receta de cada base, recordados un momento:
+# «Cargar receta» manda decenas de escrituras seguidas y no hace falta leer
+# la tabla en cada una. db_id -> (cuándo, tags).
+_VIGENCIA_TAGS_RECETA_S = 10.0
+_tags_de_receta: Dict[str, Tuple[float, Set[str]]] = {}
+
+
+async def _tags_que_son_de_receta(app, db_recetas: str) -> Set[str]:
+    """`{"<plc>|<tag>", ...}` de todos los elementos de receta de esa base."""
+    crud = getattr(app.state, "crud_manager", None)
+    if crud is None:
+        return set()
+    try:
+        db_id = crud._db_id(db_recetas or None)
+    except Exception:  # noqa: BLE001
+        return set()
+    cuando, tags = _tags_de_receta.get(db_id, (0.0, set()))
+    if time.monotonic() - cuando < _VIGENCIA_TAGS_RECETA_S:
+        return tags
+    tags = set()
+    try:
+        desde = 0
+        while True:
+            pagina = await crud.listar(
+                "receta_elementos", db_id, {}, None, None, "id", False,
+                500, desde)
+            for fila in pagina.get("filas") or []:
+                tag = str(fila.get("tag") or "").strip()
+                if tag:
+                    tags.add(tag)
+            if len(pagina.get("filas") or []) < 500:
+                break
+            desde += 500
+    except Exception as exc:  # noqa: BLE001
+        # Sin poder leerlos no se puede afirmar que ningún tag sea de
+        # receta: se deniega (y no se guarda, para reintentar a la próxima).
+        logger.warning("No se pudieron leer los elementos de receta de "
+                       "'%s': %s", db_id, exc)
+        return set()
+    _tags_de_receta[db_id] = (time.monotonic(), tags)
+    return tags
+
+
+async def motivo_para_no_escribir(app, categoria: str, usuario: str,
+                                  escrituras: List[dict],
+                                  db_recetas: str = "") -> str:
+    """
+    Por qué esta cuenta NO puede hacer estas escrituras, o `""` si puede.
+
+    Es la regla de arriba, en un solo sitio para `POST /escritura` y para el
+    `write` del WebSocket. No mira si el tag está habilitado ni sus límites:
+    eso lo hace después `PlcManager.escribir_tags`, para todo el mundo.
+    """
+    store = getattr(app.state, "permisos_store", None)
+    if store is None:
+        from app.core.auth_manager import tiene_permiso
+        return ("" if tiene_permiso(categoria, ROL_ESCRITURA) else
+                f"Tu categoría ('{categoria}') no permite escribir en el PLC.")
+    if store.puede(categoria, usuario, PERMISO_OPERAR):
+        return ""
+    if not any(store.puede(categoria, usuario, c) for c in PERMISOS_DE_RECETA):
+        return ("Tu cuenta no tiene permiso para escribir en el PLC. Lo da "
+                "un Supervisor en Cuentas → Permisos en el runtime.")
+    de_receta = await _tags_que_son_de_receta(app, db_recetas)
+    fuera = [f"{e.get('plc_id')}|{e.get('tag')}" for e in escrituras
+             if f"{e.get('plc_id')}|{e.get('tag')}" not in de_receta]
+    if fuera:
+        return ("Tu cuenta solo puede escribir en los campos de receta, y "
+                f"«{fuera[0]}» no es un elemento de ninguna receta. Para lo "
+                "demás hace falta el permiso «Operar: escribir en el PLC».")
+    return ""
 
 
 def _permitidos(request: Request):
@@ -97,6 +186,13 @@ class PeticionEscritura(BaseModel):
         ...,
         description="Uno o varios tags. Si son varios y alguno falla, los ya "
                     "escritos se restauran a su valor anterior.")
+    db_recetas: Optional[str] = Field(
+        default=None,
+        description="Solo lo usan los widgets de receta: la base de datos "
+                    "donde están sus recetas. Sirve para comprobar que el "
+                    "tag es un elemento de receta cuando la cuenta puede "
+                    "escribir en recetas pero no operar el resto. Vacío = "
+                    "la base del HMI.")
 
 
 class TagPermitido(BaseModel):
@@ -153,10 +249,22 @@ async def escribir(
             {"plc_id": "siemens_1", "tag": "DB_snap7.setpoint_temp", "valor": 65.0},
             {"plc_id": "siemens_1", "tag": "DB_snap7.marcha", "valor": True},
         ]}]),
-    sesion: Sesion = Depends(exigir_rol(ROL_ESCRITURA)),
+    sesion: Sesion = Depends(exigir_permiso(*PERMISOS_DE_ESCRITURA)),
 ) -> dict:
     usuario = usuario_de(sesion)
     peticion = [e.model_dump() for e in cuerpo.escrituras]
+
+    # `sesion` es None solo si se dejó pasar sin ella (autenticación
+    # desactivada o sistema sin cuentas): ahí no hay a quién preguntarle.
+    if sesion is not None:
+        motivo = await motivo_para_no_escribir(
+            request.app, sesion.categoria, sesion.usuario, peticion,
+            cuerpo.db_recetas or "")
+        if motivo:
+            _auditar(request, "plc.escritura.denegada", sesion, "escritura",
+                     {"peticion": peticion, "motivo": motivo},
+                     resultado="denegado")
+            raise HTTPException(403, motivo)
 
     try:
         resultado = await _manager(request).escribir_tags(

@@ -186,6 +186,50 @@ async def asegurar_columnas_hmi(
     return informe
 
 
+async def columnas_pendientes(
+    driver, prefijo: str = "", solo: Optional[Iterable[str]] = None,
+) -> List[Dict[str, str]]:
+    """
+    Qué columnas le FALTAN a las tablas del HMI de esta base. Solo mira.
+
+    Es la otra mitad de `asegurar_columnas_hmi()`: aquella intenta añadirlas
+    y esta dice lo que queda por añadir, que es lo que hace falta saber
+    cuando el intento no pudo (el usuario con el que el HMI se conecta suele
+    no tener permiso de `ALTER TABLE`, a propósito). Cada entrada lleva la
+    sentencia EXACTA que la añade en este motor:
+
+        [{"tabla": "alarmas_def", "columna": "eliminado_en",
+          "sql": "ALTER TABLE alarmas_def ADD eliminado_en DATETIME2 NULL"}]
+
+    Una tabla que no existe no cuenta: eso no es una columna pendiente, es
+    una base sin esquema, y lo arregla `ddl_esquema_hmi()`.
+    """
+    p = _prefijo_seguro(prefijo)
+    tipos = tipos_motor(driver.motor)
+    elegidas = None if solo is None else {str(t) for t in solo}
+    faltan: List[Dict[str, str]] = []
+    for tabla_base, columnas in COLUMNAS_AÑADIDAS.items():
+        if elegidas is not None and tabla_base not in elegidas:
+            continue
+        tabla = _nombre_seguro(f"{p}{tabla_base}")
+        try:
+            reales = {c["nombre"].lower()
+                      for c in await driver.listar_columnas(tabla)}
+        except Exception:  # noqa: BLE001
+            continue
+        if not reales:
+            continue
+        for columna, clave_tipo, _referencia, _fk in columnas:
+            if columna.lower() in reales:
+                continue
+            faltan.append({
+                "tabla": tabla, "columna": columna,
+                "sql": _sql_add(driver.motor, tabla, columna,
+                                tipos[clave_tipo]),
+            })
+    return faltan
+
+
 def resumir(informe: List[Dict[str, Any]]) -> str:
     """Una frase con lo que pasó, para devolver por la API y para el log."""
     añadidas = sum(len(e["añadidas"]) for e in informe)

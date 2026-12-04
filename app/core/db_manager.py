@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import time
 from typing import Any, Dict, List, Optional
 
 from app.db.db_driver import DbDriver, ResultadoConsulta
@@ -48,6 +50,9 @@ class DbManager:
         # sobre una base que ya no existe. Esto guarda la última respuesta
         # real del servidor, con su código de diagnóstico.
         self._estados: Dict[str, dict] = {}
+        # db_id -> cuándo falló el último intento de poner al día el esquema
+        # con la cuenta de Windows. Ver `elevar_esquema`.
+        self._elevacion_fallida: Dict[str, float] = {}
         self._lock = asyncio.Lock()
 
     @property
@@ -213,7 +218,15 @@ class DbManager:
         columnas. Idempotente: sobre una base completa no hace nada. Es el
         mismo trabajo que `POST /db/{db_id}/esquema`, para poder hacerlo
         desde dentro (importar un proyecto, el arranque del snap) sin pasar
-        por HTTP. Devuelve `{"tablas": [...], "fallos": [...]}`.
+        por HTTP.
+
+        Devuelve `{"tablas": [...], "fallos": [...], "pendiente": [...],
+        "elevado": bool}`. `pendiente` son las columnas que SIGUEN faltando
+        al terminar (ver `columnas_pendientes`): lo normal es que el usuario
+        del HMI no tenga permiso de estructura, y entonces lo que él no pudo
+        se intenta con la cuenta de Windows del servidor (`elevar_esquema`).
+        Lo que quede ahí hay que añadirlo con una cuenta de administrador,
+        y la vista lo ofrece.
         """
         from app.db.migraciones import asegurar_columnas_hmi
 
@@ -234,10 +247,132 @@ class DbManager:
             await asegurar_columnas_hmi(driver, prefijo or "")
         except Exception as exc:  # noqa: BLE001
             fallos.append(f"columnas: {exc}")
+
+        pendiente = await self.esquema_pendiente(db_id, prefijo)
+        elevado = False
+        if pendiente or fallos:
+            r = await self.elevar_esquema(db_id, prefijo)
+            if r.get("ok") or r.get("añadidas"):
+                elevado = True
+                pendiente = await self.esquema_pendiente(db_id, prefijo)
+                if r.get("ok"):
+                    fallos = []
         if fallos:
             logger.warning("Esquema de '%s': %d sentencia(s) fallaron: %s",
                            db_id, len(fallos), fallos[0])
-        return {"tablas": creadas, "fallos": fallos}
+        if pendiente:
+            logger.warning(
+                "Esquema de '%s': faltan %d columna(s) que el usuario del "
+                "HMI no puede añadir (%s). Hace falta una cuenta de "
+                "administrador de la base.", db_id, len(pendiente),
+                ", ".join(f"{x['tabla']}.{x['columna']}" for x in pendiente))
+        return {"tablas": creadas, "fallos": fallos, "pendiente": pendiente,
+                "elevado": elevado}
+
+    async def esquema_pendiente(self, db_id: str, prefijo: str = "",
+                                solo: Optional[List[str]] = None) -> List[dict]:
+        """Columnas del HMI que le faltan a `db_id`. Solo mira; nunca lanza."""
+        from app.db.migraciones import columnas_pendientes
+        try:
+            driver = await self._driver_de(db_id)
+            return await columnas_pendientes(driver, prefijo or "", solo)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No se pudo revisar el esquema de '%s': %s",
+                           db_id, exc)
+            return []
+
+    # Cada cuánto se vuelve a intentar con la cuenta de Windows una base en
+    # la que ya falló. Un login rechazado tarda, y sin esto se repetiría en
+    # cada alarma que alguien intentase eliminar.
+    ESPERA_TRAS_FALLO_S = 600.0
+    # Tope del intento entero: un servidor que no contesta no puede dejar
+    # colgada una importación.
+    TOPE_ELEVACION_S = 20.0
+
+    def puede_windows(self, db_id: str) -> bool:
+        """
+        ¿Tiene sentido probar con la cuenta de Windows del proceso?
+
+        Solo en SQL Server y solo si este proceso corre EN Windows: es la
+        identidad del servicio la que entra (`Trusted_Connection`), y fuera
+        de Windows no hay tal cosa.
+        """
+        conexion = self._store.conexiones.get(db_id)
+        return bool(conexion and conexion.motor == "mssql" and os.name == "nt")
+
+    def windows_no_pudo(self, db_id: str) -> bool:
+        """
+        ¿Se probó hace poco con la cuenta de Windows y no pudo? La vista lo
+        usa para no volver a ofrecer como primera opción justo lo que acaba
+        de fallar.
+        """
+        hace = time.monotonic() - self._elevacion_fallida.get(db_id, -1e9)
+        return hace < self.ESPERA_TRAS_FALLO_S
+
+    async def elevar_esquema(self, db_id: str, prefijo: str = "",
+                             solo: Optional[List[str]] = None) -> dict:
+        """
+        Pone al día el esquema con la cuenta de WINDOWS del servidor, cuando
+        el usuario del HMI no pudo. Sin contraseñas: no hay ninguna que
+        pedir ni que guardar.
+
+        Es el caso de una base creada con el asistente en un equipo de
+        planta: SQL Server en la misma máquina, y el asistente entró con la
+        autenticación de Windows para crearla. La cuenta que la creó puede
+        ponerla al día; el usuario del HMI (`db_datareader` +
+        `db_datawriter`), no, y así tiene que seguir. Solo AÑADE: tablas
+        que falten y columnas que falten.
+
+        Si no aplica (otro motor, otro sistema) o no se puede (esa cuenta
+        de Windows no es administradora de la base), devuelve
+        `{"ok": False}` y quien llama sigue por el camino de siempre: decir
+        qué falta y ofrecer añadirlo con una cuenta de administrador.
+        """
+        if not self.puede_windows(db_id):
+            return {"ok": False, "motivo": "no_aplica"}
+        hace = time.monotonic() - self._elevacion_fallida.get(db_id, -1e9)
+        if hace < self.ESPERA_TRAS_FALLO_S:
+            return {"ok": False, "motivo": "fallo_reciente"}
+        try:
+            r = await asyncio.wait_for(
+                self.actualizar_esquema_admin(db_id, prefijo,
+                                              admin_windows=True, solo=solo),
+                timeout=self.TOPE_ELEVACION_S)
+        except Exception as exc:  # noqa: BLE001
+            r = {"ok": False, "mensaje": str(exc) or type(exc).__name__}
+        if not r.get("ok") and not r.get("añadidas"):
+            self._elevacion_fallida[db_id] = time.monotonic()
+            logger.info("Esquema de '%s': la cuenta de Windows del servidor "
+                        "no pudo ponerlo al día (%s).", db_id,
+                        r.get("mensaje", "sin detalle"))
+        return r
+
+    async def actualizar_esquema_admin(
+        self, db_id: str, prefijo: str = "", *,
+        admin_usuario: str = "", admin_password: str = "",
+        admin_windows: bool = False, solo: Optional[List[str]] = None,
+    ) -> dict:
+        """
+        Pone al día el esquema de `db_id` entrando con una cuenta de
+        ADMINISTRADOR de la base, que se usa aquí y no se guarda (ver
+        `app/db/provision.py`). El servidor y la base son los de la
+        conexión guardada; de quien llama solo viene con qué cuenta entrar.
+        """
+        from app.db.provision import actualizar_esquema
+
+        conexion = self._store.conexiones.get(db_id)
+        if conexion is None:
+            raise KeyError(f"No existe la conexión '{db_id}'.")
+        r = await actualizar_esquema(
+            motor=conexion.motor, base_datos=conexion.base_datos,
+            host=conexion.host, puerto=conexion.puerto,
+            admin_usuario=admin_usuario, admin_password=admin_password,
+            admin_windows=admin_windows, opciones=dict(conexion.opciones or {}),
+            prefijo=prefijo or "", solo=solo,
+        )
+        if r.get("ok"):
+            self._elevacion_fallida.pop(db_id, None)
+        return r
 
     async def baja_conexion(self, db_id: str) -> dict:
         """Cierra el pool y borra la conexión y sus consultas."""

@@ -102,6 +102,7 @@ import {
   type EstadoGuardado,
 } from '../ui/TableBits';
 import { SelectorBaseDatos } from '../ui/SelectorBaseDatos';
+import { PonerBaseAlDia } from '../bd/PonerBaseAlDia';
 import { useAppStore } from '../../context/AppStore';
 import {
   fetchEstadoAuth,
@@ -540,8 +541,13 @@ export function AlarmsEditor() {
   const [sinPapelera, setSinPapelera] = useState<{
     id: number;
     sql: string;
+    /** La conexión a la que le falta la columna. */
+    dbId: string;
   } | null>(null);
   const [sqlCopiado, setSqlCopiado] = useState(false);
+  // La ventana que añade la columna con una cuenta de administrador de la
+  // base. Guarda la alarma que se quería eliminar, para seguir con ella.
+  const [alDia, setAlDia] = useState<{ id: number; dbId: string } | null>(null);
 
   // ── El tipo de cada tag, para saber qué condición admite ──────
   //
@@ -776,7 +782,7 @@ export function AlarmsEditor() {
             // paso: se explica en su propio aviso, con la sentencia que lo
             // arregla y la opción de borrar para siempre mientras tanto.
             setSqlCopiado(false);
-            setSinPapelera({ id, sql: e.sql });
+            setSinPapelera({ id, sql: e.sql, dbId: e.dbId });
             return;
           }
           throw e;
@@ -1127,9 +1133,28 @@ export function AlarmsEditor() {
             no se ha tocado. Para poder eliminarla y restaurarla después, a la
             tabla <span className="font-mono">alarmas_def</span> le falta una
             columna, y el usuario con el que el HMI se conecta a la base no
-            tiene permiso para añadirla. Quien administre la base solo tiene
-            que ejecutar esto una vez:
+            tiene permiso para añadirla.
           </p>
+          {/* Lo primero que se ofrece es ARREGLARLO desde aquí: se añade la
+              columna con una cuenta de administrador de la base (que no se
+              guarda) y la alarma se elimina a continuación. La sentencia
+              queda debajo para quien prefiera ejecutarla a mano. */}
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                setAlDia({ id: sinPapelera.id, dbId: sinPapelera.dbId || dbRef.current })
+              }
+              disabled={ocupado}
+              className="rounded-lg bg-siemens px-3 py-1.5 font-semibold text-white transition hover:brightness-110 disabled:opacity-60"
+            >
+              Añadir la columna ahora
+            </button>
+            <span>
+              Pide una cuenta de administrador de la base (no se guarda). O, a
+              mano, ejecutar esto una vez:
+            </span>
+          </div>
           <div className="mt-2 flex items-center gap-2">
             <code className="min-w-0 flex-1 select-all overflow-x-auto whitespace-nowrap rounded-md bg-white/80 px-2.5 py-1.5 font-mono text-[11px] text-navy dark:bg-navy/70 dark:text-slate-100">
               {sinPapelera.sql}
@@ -1905,6 +1930,22 @@ export function AlarmsEditor() {
           </div>
         </div>
       </div>
+
+      {/* Añadir a la base la columna de la papelera, con una cuenta de
+          administrador. Al terminar se sigue con lo que se quería hacer:
+          eliminar ESA alarma, que ahora sí va a la papelera. */}
+      {alDia && (
+        <PonerBaseAlDia
+          dbId={alDia.dbId}
+          motivo="La papelera de alarmas necesita una columna nueva en la tabla de alarmas."
+          onCerrar={() => setAlDia(null)}
+          onHecho={() => {
+            const id = alDia.id;
+            setSinPapelera(null);
+            eliminar(id);
+          }}
+        />
+      )}
     </div>
   );
 }

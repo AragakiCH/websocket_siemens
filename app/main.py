@@ -32,7 +32,7 @@ from app.api import (ai_routes, alarm_routes, auth_routes, categoria_routes,
                      etiquetas_trend_routes, export_routes,
                      funciones_routes, grupo_routes, historian_routes,
                      internas_routes, constantes_routes, lock_routes, migracion_routes, project_routes,
-                     proyecto_routes, rest_routes, runtime_routes,
+                     permisos_routes, proyecto_routes, rest_routes, runtime_routes,
                      sistema_routes, tema_routes, variables_routes,
                      websocket_routes, widget_routes)
 from app.config.settings import get_settings
@@ -43,6 +43,7 @@ from app.core.db_manager import DbManager
 from app.core.escritura_store import EscrituraStore
 from app.core.internas_store import InternasStore
 from app.core.constantes_store import ConstantesStore
+from app.core.permisos_store import PermisosStore
 from app.core.variables_store import VariablesStore
 from app.db.historian import Historizador
 from app.db.widget_store import WidgetStore
@@ -131,6 +132,9 @@ async def lifespan(app: FastAPI):
     # fijos con nombre, publicados como `constante|<id>` y de solo lectura.
     constantes_store = ConstantesStore()
     plc_manager.usar_constantes(constantes_store)
+    # Qué puede hacer cada cuenta en el runtime (datos/permisos.json): se
+    # configura en Cuentas y se aplica aquí, en los endpoints que mueven algo.
+    permisos_store = PermisosStore()
     # El historizador escucha el MISMO flujo de tags que el WebSocket:
     # no abre una segunda sesión OPC UA ni añade carga al PLC.
     # Y para el modo `muestreo` necesita el PlcManager: de ahí saca el valor
@@ -216,6 +220,7 @@ async def lifespan(app: FastAPI):
     app.state.variables_store = variables_store
     app.state.internas_store = internas_store
     app.state.constantes_store = constantes_store
+    app.state.permisos_store = permisos_store
     app.state.historizador = historizador
     app.state.grabador = grabador
     app.state.project_store = project_store
@@ -613,6 +618,7 @@ app.add_middleware(
 
 # Routers.
 app.include_router(auth_routes.router)
+app.include_router(permisos_routes.router)
 app.include_router(proyecto_routes.router)
 app.include_router(project_routes.router)
 app.include_router(runtime_routes.router)

@@ -720,14 +720,156 @@ async def crear_esquema_hmi(
     if crud is not None:
         crud.invalidar_columnas()
 
+    # 3 · Lo que el usuario del HMI no pudo. Lo normal es que NO tenga
+    #     permiso de estructura (así lo deja el asistente): antes de dar la
+    #     base por «a medias» se prueba con la cuenta de Windows del
+    #     servidor, y lo que siga faltando se devuelve en `pendiente` para
+    #     que la vista ofrezca añadirlo con una cuenta de administrador.
+    pendiente = await mgr.esquema_pendiente(db_id, prefijo)
+    elevado = False
+    if pendiente or fallos:
+        r = await mgr.elevar_esquema(db_id, prefijo)
+        if r.get("ok") or r.get("añadidas"):
+            elevado = True
+            pendiente = await mgr.esquema_pendiente(db_id, prefijo)
+            if r.get("ok"):
+                fallos = []
+            if crud is not None:
+                crud.invalidar_columnas()
+
     await _avisar(request, "esquema", sesion, "actualizado")
 
     mensaje = resumir(informe)
+    if elevado and not pendiente:
+        mensaje = ("Esquema puesto al día con la cuenta de Windows del "
+                   "servidor (el usuario del HMI no tiene permiso de "
+                   "estructura).")
+    elif pendiente:
+        nombres = ", ".join(f"{x['tabla']}.{x['columna']}" for x in pendiente)
+        mensaje = (f"Faltan {len(pendiente)} columna(s) que el usuario del "
+                   f"HMI no puede añadir ({nombres}). Hace falta una cuenta "
+                   f"de administrador de la base.")
     if fallos:
         mensaje = (f"{mensaje} Pero {len(fallos)} sentencia(s) fallaron: "
                    f"{fallos[0]}")
     return {"ok": not fallos, "db_id": db_id, "mensaje": mensaje,
-            "tablas": creadas, "columnas": informe, "fallos": fallos}
+            "tablas": creadas, "columnas": informe, "fallos": fallos,
+            "pendiente": pendiente}
+
+
+class EsquemaComoAdmin(BaseModel):
+    """
+    Con qué cuenta de administrador entrar para poner al día el esquema.
+
+    Igual que en `Provision`: **no se guarda en ningún sitio**. Vive en esta
+    petición y se descarta al terminar.
+    """
+
+    admin_usuario: str = Field(
+        default="",
+        description="Administrador de la base: `sa`, `root`, `postgres`... "
+                    "**No se persiste.**")
+    admin_password: str = Field(default="", description="**No se persiste.**")
+    admin_windows: bool = Field(
+        default=False,
+        description="Solo SQL Server: entrar con la identidad de Windows "
+                    "del proceso del backend en vez de usuario y contraseña.")
+
+
+@router.get(
+    "/db/{db_id}/esquema/pendiente",
+    tags=["Bases de datos"],
+    summary="Qué columnas del HMI le faltan a esta base",
+    description="Solo mira. Devuelve las columnas que el esquema del HMI "
+                "tiene hoy y esta base todavía no (por ejemplo "
+                "`alarmas_def.eliminado_en`, la papelera de alarmas), cada "
+                "una con la sentencia exacta que la añade.\n\n"
+                "Una lista vacía es lo normal. Deja de estarlo cuando el "
+                "programa se actualiza y la base se creó con una versión "
+                "anterior: el usuario con el que el HMI se conecta no puede "
+                "cambiar la estructura, así que las columnas nuevas hay que "
+                "añadirlas con una cuenta de administrador — con "
+                "`POST /db/{db_id}/esquema/admin`.",
+)
+async def esquema_pendiente(
+    request: Request,
+    db_id: str,
+    sesion: Sesion = Depends(exigir_rol("Administradores")),
+) -> dict:
+    mgr = _mgr(request)
+    conexion = mgr.store.conexiones.get(db_id)
+    if conexion is None:
+        raise HTTPException(404, f"No existe la conexión '{db_id}'.")
+    prefijo = getattr(request.app.state.settings, "esquema_prefijo", "") or ""
+    pendiente = await mgr.esquema_pendiente(db_id, prefijo)
+    return {"ok": True, "db_id": db_id, "motor": conexion.motor,
+            "base_datos": conexion.base_datos, "pendiente": pendiente,
+            # Para que la vista sepa qué ofrecer: en SQLite no hay cuenta de
+            # administrador, y la de Windows solo existe en SQL Server con
+            # el servidor corriendo en Windows.
+            "admite_admin": conexion.motor != "sqlite",
+            "admite_windows": mgr.puede_windows(db_id),
+            # Ya se intentó sola con la cuenta de Windows y no pudo: lo que
+            # hace falta es otra cuenta, no volver a probar con esa.
+            "windows_no_pudo": mgr.windows_no_pudo(db_id)}
+
+
+@router.post(
+    "/db/{db_id}/esquema/admin",
+    tags=["Bases de datos"],
+    summary="Poner al día las tablas del HMI con una cuenta de administrador",
+    description="Lo mismo que `POST /db/{db_id}/esquema` —crear las tablas "
+                "que falten y **añadir las columnas que falten**—, pero "
+                "entrando en la base con una cuenta de administrador en vez "
+                "de con el usuario del HMI.\n\n"
+                "Hace falta porque ese usuario, a propósito, solo puede leer "
+                "y escribir filas: cuando una versión nueva necesita una "
+                "columna más, él no puede añadirla. Aquí se le **presta** "
+                "una cuenta que sí puede, para esta operación: se usa y se "
+                "descarta. No se guarda en `conexiones.json`, ni en el log, "
+                "ni en la auditoría.\n\n"
+                "Solo **añade**. No borra ni cambia nada de lo que hay, y "
+                "es idempotente.\n\n"
+                "Requiere rol **Supervisor**, como crear la base.",
+    responses={404: {"description": "No existe esa conexión."}},
+)
+async def actualizar_esquema_admin(
+    request: Request,
+    db_id: str,
+    cuerpo: EsquemaComoAdmin,
+    sesion: Sesion = Depends(exigir_rol("Supervisor")),
+) -> dict:
+    mgr = _mgr(request)
+    prefijo = getattr(request.app.state.settings, "esquema_prefijo", "") or ""
+    try:
+        r = await mgr.actualizar_esquema_admin(
+            db_id, prefijo,
+            admin_usuario=cuerpo.admin_usuario.strip(),
+            admin_password=cuerpo.admin_password,
+            admin_windows=cuerpo.admin_windows,
+        )
+    except KeyError as exc:
+        raise HTTPException(404, str(exc))
+
+    # Lo que el CRUD recordaba de las columnas ya no vale (ver
+    # `crear_esquema_hmi`, arriba).
+    crud = getattr(request.app.state, "crud_manager", None)
+    if crud is not None:
+        crud.invalidar_columnas()
+
+    r["db_id"] = db_id
+    r["pendiente"] = await mgr.esquema_pendiente(db_id, prefijo)
+    if r.get("añadidas"):
+        await _avisar(request, "esquema", sesion, "actualizado")
+        # Queda QUÉ se añadió y quién lo pidió. Nunca con qué cuenta.
+        aud = getattr(request.app.state, "auditoria", None)
+        if aud is not None:
+            aud.registrar(
+                "bd.esquema_actualizado", usuario_de(sesion), db_id,
+                {"columnas": r["añadidas"],
+                 "con_windows": bool(cuerpo.admin_windows)},
+            )
+    return r
 
 
 @router.get(

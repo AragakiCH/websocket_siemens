@@ -85,10 +85,15 @@ Sin lo último, abrir el proyecto en otro equipo dejaría cajas vacías donde
 había un widget, sin ningún error que lo explicara: el diseño sabe que ahí va
 un `custom:manometro`, pero ese equipo no tiene ni idea de qué es eso.
 
-**No viajan** alarmas, recetas, flujos ni conexiones a base de datos. No
-cuelgan del diseño sino de los tags del PLC y de la instalación; llevárselos
-escondidos dentro de un proyecto sobrescribiría configuración de planta que
-nadie ha pedido tocar. Para mover una instalación entera está la copia de
+Viajan también, porque sin ellos el proyecto llega a medias: las variables
+internas, los PLC con su catálogo (sin contraseñas), las carpetas de la barra,
+las constantes de faceplate, los flujos y —en `datos_bd`— las **cuentas, las
+reglas de alarma y las recetas** de la base, y en `permisos` los
+[permisos del runtime](PERMISOS_RUNTIME.md). Todo ello entra **fusionando**:
+lo que ya exista aquí con el mismo nombre se deja como está.
+
+**No viajan** los valores del PLC, el histórico ni los eventos de alarma: son
+de la instalación. Para mover una instalación entera está la copia de
 seguridad de Configuración (`GET /sistema/datos/backup`).
 
 Es un `.json` y no un `.zip` a propósito: se puede abrir con cualquier editor
@@ -128,6 +133,49 @@ Es la regla de la que cuelga todo lo demás. Importar siempre crea un proyecto
 Se conservan los ids originales siempre que se pueda porque eso hace que el
 caso normal —llevar el proyecto a un equipo que no lo tiene— no toque
 absolutamente nada: mismos ficheros, mismos enlaces.
+
+### Las recetas de los widgets siguen siendo las suyas
+
+Un widget enlazado a una receta —un «Campo de receta», «Nueva receta»,
+«Guardar», «Cargar», «Aplicar todos», «Eliminar», el contador— guarda el
+**número** de su receta y de su elemento (`receta: {id: 10}`,
+`receta:10:50`). Las recetas viven en la base de datos, y al importar entran
+renumeradas: la receta 10 de la mesa de diseño puede ser aquí la 1, y la 10 de
+aquí, otra distinta.
+
+Por eso, después de meter las recetas en la base, la importación **reescribe
+los widgets** con los números que esas recetas y esos elementos tienen aquí.
+Sin ese paso cada campo amanecía enlazado a la receta que casualmente tuviera
+su número viejo: el proyecto se importaba «bien» y enseñaba otra receta.
+
+* Se va **por id**, nunca por el nombre que guarda el widget: ese nombre es el
+  del día que se eligió la receta, y si se renombró después es el viejo. De
+  paso se pone al día.
+* Reimportar no duplica nada: las recetas que ya están (mismo nombre) se
+  reutilizan, y los widgets se enlazan a ellas.
+* **Lo que no está en el proyecto no se cuela.** Si el fichero trae varias
+  bases de datos (se exportan todas las dadas de alta), las recetas salen solo
+  de la que usan los widgets; las de una base antigua que siga conectada en el
+  equipo de origen no entran. Un widget que apuntaba a una receta borrada en
+  origen queda **sin receta**, en vez de enlazado a otra.
+* Si una receta ya estaba aquí con elementos que el proyecto no trae, **no se
+  tocan** (pueden tener valores guardados), pero el resumen de la importación
+  los nombra para poder quitarlos en Recetas si son antiguos.
+
+El resumen dice cuántos enlaces se reescribieron
+(`recetas_enlazadas` en la respuesta). Con `python tools/probar_importar_recetas.py`
+se comprueba todo esto contra una base de verdad.
+
+### La base de datos se pone al día al importar
+
+Si a la base de aquí le falta alguna tabla o columna del HMI —una base creada
+con una versión anterior no tiene, por ejemplo, la columna de la papelera de
+alarmas—, la importación la añade. Cuando el usuario con el que el HMI se
+conecta no puede (solo lee y escribe filas, a propósito), se prueba con la
+cuenta de Windows del servidor si es SQL Server en el mismo equipo; y si
+tampoco, al terminar se abre **«Poner al día la base de datos»**, que la
+añade con una cuenta de administrador que no se guarda. Ver
+[`ALARMAS.md`](ALARMAS.md) → «Eliminar y restaurar».
 
 ### El catálogo de widgets se refresca en el acto
 

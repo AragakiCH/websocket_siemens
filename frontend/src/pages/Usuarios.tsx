@@ -56,6 +56,7 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../context/AppStore';
 import { Rol } from '../services/authApi';
+import { PanelPermisos, PermisosDeCuenta } from '../components/cuentas/PermisosRuntime';
 import {
   CambiosUsuario,
   EstadoCuenta,
@@ -85,9 +86,9 @@ const POR_PAGINA = 25;
  * igual de importantes y nadie sabe cuál da más permisos.
  */
 const QUE_PUEDE: Record<Rol, string> = {
-  Supervisor: 'Todo, incluida la gestión de cuentas.',
-  Administradores: 'Configura PLCs y bases; ve la actividad. No toca cuentas.',
-  Usuarios: 'Opera y edita pantallas.',
+  Supervisor: 'Todo, incluida la gestión de cuentas y de permisos.',
+  Administradores: 'Diseña y configura PLCs y bases; ve la actividad. No toca cuentas.',
+  Usuarios: 'Opera el runtime. Qué puede hacer se decide en «Permisos en el runtime».',
   Invitado: 'Solo mira. No puede escribir nada.',
 };
 
@@ -716,6 +717,15 @@ export function Usuarios() {
   const [borrar, setBorrar] = useState<Usuario | null>(null);
   const [aviso, setAviso] = useState<{ tipo: 'ok' | 'error'; texto: string } | null>(null);
 
+  // ── Permisos en el runtime ──
+  // La otra mitad de esta página: no QUIÉN entra, sino qué puede hacer
+  // cada uno al operar las pantallas. Ver components/cuentas/PermisosRuntime.
+  const [pestana, setPestana] = useState<'cuentas' | 'permisos'>('cuentas');
+  // La cuenta cuyos permisos propios se están viendo (el escudo de su fila).
+  const [permisosDe, setPermisosDe] = useState<{ usuario: string; categoria?: Rol } | null>(null);
+  // Sube cuando la ventana de una cuenta guarda algo: la tabla se relee.
+  const [revPermisos, setRevPermisos] = useState(0);
+
   // El buscador espera 300 ms. Sin esto sale una petición por tecla y las
   // respuestas pueden llegar desordenadas, mostrando resultados de una
   // búsqueda anterior.
@@ -812,7 +822,34 @@ export function Usuarios() {
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        {/* Las dos mitades de la página: quién entra, y qué puede hacer
+            cada uno cuando opera. */}
+        <div
+          role="tablist"
+          aria-label="Secciones de Cuentas"
+          className="flex shrink-0 items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-navy"
+        >
+          {([
+            ['cuentas', 'Cuentas'],
+            ['permisos', 'Permisos en el runtime'],
+          ] as const).map(([id, texto]) => (
+            <button
+              key={id}
+              role="tab"
+              aria-selected={pestana === id}
+              onClick={() => setPestana(id)}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold outline-none transition focus-visible:ring-2 focus-visible:ring-siemens/40 ${
+                pestana === id
+                  ? 'bg-white text-navy shadow-sm dark:bg-navy-soft dark:text-slate-100'
+                  : 'text-slate-500 hover:text-navy dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              {texto}
+            </button>
+          ))}
+        </div>
+
+        <div className={`flex shrink-0 items-center gap-2 ${pestana === 'cuentas' ? '' : 'invisible'}`}>
           <button
             onClick={() => void cargar()}
             disabled={cargando}
@@ -833,7 +870,27 @@ export function Usuarios() {
         </div>
       </header>
 
-      <div className="mp-scroll mp-scroll-dark flex-1 overflow-y-auto p-5">
+      {pestana === 'permisos' && (
+        <div className="mp-scroll mp-scroll-dark flex-1 overflow-y-auto p-5">
+          <PanelPermisos
+            soySupervisor={soySupervisor}
+            revision={revPermisos}
+            onAviso={(tipo, texto) => setAviso({ tipo, texto })}
+            onEditarCuenta={(usuario) =>
+              setPermisosDe({
+                usuario,
+                categoria: lista.find((u) => u.usuario.toLowerCase() === usuario)?.categoria,
+              })
+            }
+          />
+        </div>
+      )}
+
+      <div
+        className={`mp-scroll mp-scroll-dark flex-1 overflow-y-auto p-5 ${
+          pestana === 'cuentas' ? '' : 'hidden'
+        }`}
+      >
         {/* Un Administrador ve todo pero no escribe: mejor decírselo una vez
             arriba que dejar ocho botones grises sin explicación. */}
         {vetoEscritura && (
@@ -990,6 +1047,17 @@ export function Usuarios() {
                           >
                             <KeyRoundIcon className="h-3.5 w-3.5" />
                           </AccionFila>
+                          {/* Lo que ESTA persona puede hacer en el runtime,
+                              por encima de su categoría. Sin veto: quien no
+                              es Supervisor lo abre en modo consulta. */}
+                          <AccionFila
+                            titulo="Permisos en el runtime"
+                            onClick={() =>
+                              setPermisosDe({ usuario: u.usuario, categoria: u.categoria })
+                            }
+                          >
+                            <ShieldCheckIcon className="h-3.5 w-3.5" />
+                          </AccionFila>
                           <AccionFila
                             titulo={activo ? 'Desactivar' : 'Activar'}
                             motivo={vEstado}
@@ -1057,6 +1125,17 @@ export function Usuarios() {
             onCerrar={() => setPanel({ abierto: false, cuenta: null })}
             onGuardado={(m) => { setAviso({ tipo: 'ok', texto: m }); void cargar(); }}
             onError={(m) => setAviso({ tipo: 'error', texto: m })}
+          />
+        )}
+        {permisosDe && (
+          <PermisosDeCuenta
+            key={`permisos-${permisosDe.usuario}`}
+            usuario={permisosDe.usuario}
+            categoria={permisosDe.categoria}
+            soySupervisor={soySupervisor}
+            onCerrar={() => setPermisosDe(null)}
+            onCambio={() => setRevPermisos((n) => n + 1)}
+            onAviso={(tipo, texto) => setAviso({ tipo, texto })}
           />
         )}
         {borrar && (

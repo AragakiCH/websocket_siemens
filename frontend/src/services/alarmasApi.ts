@@ -453,11 +453,18 @@ function conBase(ruta: string, dbId?: string): string {
  */
 export class PapeleraNoDisponible extends Error {
   readonly sql: string;
+  /**
+   * La conexión a la que le falta la columna (la real, aunque se pidiera
+   * «la de por defecto»): es la que hay que poner al día, y el editor la
+   * necesita para ofrecerlo (`PonerBaseAlDia`).
+   */
+  readonly dbId: string;
 
-  constructor(mensaje: string, sql: string) {
+  constructor(mensaje: string, sql: string, dbId = '') {
     super(mensaje);
     this.name = 'PapeleraNoDisponible';
     this.sql = sql;
+    this.dbId = dbId;
     // Sin esto, `instanceof` falla si el código se compila a ES5.
     Object.setPrototypeOf(this, PapeleraNoDisponible.prototype);
   }
@@ -481,7 +488,11 @@ export async function eliminarAlarma(id: number, dbId?: string): Promise<string>
       typeof detalle === 'object' &&
       detalle.codigo === 'papelera_no_disponible'
     ) {
-      throw new PapeleraNoDisponible(txt(detalle.mensaje), txt(detalle.sql));
+      throw new PapeleraNoDisponible(
+        txt(detalle.mensaje),
+        txt(detalle.sql),
+        txt(detalle.db_id) || (dbId ?? '').trim() || getBasePreferida()
+      );
     }
     throw e;
   }

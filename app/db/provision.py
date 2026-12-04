@@ -27,9 +27,23 @@ es la conexión del HMI, con su usuario limitado, por la vía normal de
 LO QUE NUNCA HACE
 -----------------
 * `DROP` de nada. Ni bases, ni tablas, ni usuarios.
-* Tocar una tabla que ya existe. Todo el DDL es `IF NOT EXISTS`.
+* Cambiar o quitar algo de una tabla que ya existe. El DDL es `IF NOT
+  EXISTS`, y lo único que se le hace a una tabla que ya está es AÑADIRLE las
+  columnas que el esquema ganó después de crearla (`actualizar_esquema`).
 * Dar permisos de estructura al usuario del HMI. Solo lectura y escritura de
   filas, que es lo que necesita para funcionar.
+
+PONER AL DÍA UNA BASE QUE YA EXISTE
+-----------------------------------
+El mismo principio tiene una consecuencia: cuando una versión nueva del
+programa necesita una columna más (la papelera de alarmas es
+`alarmas_def.eliminado_en`), el usuario del HMI NO puede añadírsela a una
+base creada antes. `actualizar_esquema()` es la misma idea de siempre —pedir
+prestada una cuenta de administrador para una operación concreta— aplicada a
+ese caso: entra con ella, crea las tablas que falten, añade las columnas que
+falten y se va. En SQL Server sobre Windows esa cuenta puede ser la del
+propio proceso (`Trusted_Connection`), que es como se suele crear la base en
+un equipo de planta, y entonces no hay que escribir ninguna contraseña.
 
 DE DÓNDE SALE EL ESQUEMA
 ------------------------
@@ -470,10 +484,21 @@ async def provisionar(
                                f"para crear las tablas. {diag['titulo']}."}
 
         objeto = ""
+        columnas_nuevas: List[str] = []
         try:
             for nombre, sentencia in driver.ddl_esquema_hmi():
                 objeto = nombre
                 await driver._ejecutar_interno(sentencia)
+            # Sobre una base que YA existía el DDL de arriba no hace nada
+            # (`IF NOT EXISTS`), así que las columnas que el esquema ganó
+            # después no llegarían nunca. Aquí se entra como administrador:
+            # es el momento de añadirlas, que el usuario del HMI no podrá.
+            if existe:
+                from app.db.migraciones import asegurar_columnas_hmi
+                objeto = "las columnas nuevas"
+                for entrada in await asegurar_columnas_hmi(driver):
+                    columnas_nuevas += [f"{entrada['tabla']}.{c}"
+                                        for c in entrada["añadidas"]]
         except Exception as exc:  # noqa: BLE001
             diag = diagnosticar(exc, motor=motor, host=host, puerto=puerto,
                                 base_datos=base, opciones=opciones)
@@ -506,7 +531,9 @@ async def provisionar(
         pasos.ok("esquema", "Tablas del HMI creadas (o ya existían): "
                             "usuarios, plc_prg, alarmas_def, alarmas, "
                             "recetas, receta_elementos, receta_registros, "
-                            "receta_valores.")
+                            "receta_valores."
+                 + (f" Columnas añadidas: {', '.join(columnas_nuevas)}."
+                    if columnas_nuevas else ""))
     else:
         pasos.info("esquema", "No se pidió crear las tablas.")
 
@@ -601,6 +628,119 @@ async def provisionar(
 
     return {"ok": True, "pasos": pasos.items, "base_datos": base,
             "mensaje": f"'{base}' lista para usar."}
+
+
+async def actualizar_esquema(
+    *,
+    motor: str,
+    base_datos: str,
+    host: str = "",
+    puerto: Optional[int] = None,
+    admin_usuario: str = "",
+    admin_password: str = "",
+    admin_windows: bool = False,
+    opciones: Optional[Dict[str, str]] = None,
+    prefijo: str = "",
+    solo: Optional[List[str]] = None,
+    crear_tablas: bool = True,
+) -> Dict[str, Any]:
+    """
+    Pone al día el esquema del HMI de una base que YA existe, entrando con
+    una cuenta de administrador prestada (ver la cabecera del módulo).
+
+        1. Las tablas que falten   (`CREATE ... IF NOT EXISTS`; opcional)
+        2. Las columnas que falten (`ALTER TABLE ... ADD`, solo añadir)
+
+    `solo` limita el paso 2 a esas tablas. Nada se guarda: las credenciales
+    viven lo que dura la llamada. Devuelve
+    `{ok, mensaje, columnas: <informe>, añadidas: [tabla.columna], ...}`.
+    Nunca lanza: un fallo vuelve como `ok: False` con su diagnóstico.
+    """
+    # Import perezoso: `migraciones` importa de `sql_driver`, igual que este
+    # módulo; así no hay ciclo y no se carga si nadie actualiza nada.
+    from app.db.migraciones import asegurar_columnas_hmi, resumir
+
+    motor = (motor or "").strip().lower()
+    if motor not in MOTORES:
+        return {"ok": False, "mensaje": f"Motor '{motor}' no soportado."}
+    if motor == "sqlite":
+        return {"ok": False,
+                "mensaje": "En SQLite no hay cuenta de administrador: quien "
+                           "abre el fichero ya puede cambiar su estructura."}
+    if admin_windows and motor != "mssql":
+        return {"ok": False,
+                "mensaje": "La autenticación de Windows solo existe en SQL "
+                           "Server."}
+    if not admin_usuario and not admin_windows:
+        return {"ok": False,
+                "mensaje": "Hace falta una cuenta de administrador de la "
+                           "base (sa, root, postgres...) para cambiar su "
+                           "estructura."}
+
+    opciones = dict(opciones or {})
+    if admin_windows:
+        opciones["Trusted_Connection"] = "yes"
+        admin_usuario, admin_password = "", ""
+    else:
+        # Con usuario y contraseña, `Trusted_Connection` haría que ODBC los
+        # IGNORASE y entrara con la cuenta de Windows (ver el paso 4 de
+        # `provisionar`): se entraría con una cuenta distinta de la escrita.
+        opciones = {k: v for k, v in opciones.items()
+                    if k.lower() not in ("trusted_connection",
+                                         "trustedconnection")}
+
+    driver = SqlDriver(motor=motor, host=host, puerto=puerto,
+                       base_datos=base_datos, usuario=admin_usuario,
+                       password=admin_password, opciones=opciones)
+    try:
+        await driver.connect()
+    except Exception as exc:  # noqa: BLE001
+        diag = diagnosticar(exc, motor=motor, host=host, puerto=puerto,
+                            base_datos=base_datos, opciones=opciones)
+        return {"ok": False, "diagnostico": diag,
+                "mensaje": f"No se pudo entrar en '{base_datos}' con esa "
+                           f"cuenta: {diag['titulo']}. {diag['sugerencia']}"}
+
+    fallos: List[str] = []
+    try:
+        if crear_tablas:
+            for nombre, sentencia in driver.ddl_esquema_hmi(prefijo or ""):
+                try:
+                    await driver._ejecutar_interno(sentencia)
+                except Exception as exc:  # noqa: BLE001
+                    texto = str(exc).lower()
+                    if ("duplicate key name" in texto
+                            or "already exists" in texto):
+                        continue
+                    fallos.append(f"{nombre}: {exc}")
+        informe = await asegurar_columnas_hmi(driver, prefijo or "", solo=solo)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False,
+                "mensaje": f"Se entró en '{base_datos}', pero la revisión "
+                           f"de columnas falló: {exc}"}
+    finally:
+        await driver.disconnect()
+
+    añadidas = [f"{e['tabla']}.{c}" for e in informe for c in e["añadidas"]]
+    # Un aviso de «no se pudo añadir» es un fallo; el de una clave foránea
+    # que no entró, no: la columna está y el programa funciona.
+    no_pudo = [a for e in informe for a in e["avisos"]
+               if a.startswith("No se pudo añadir")]
+    ok = not fallos and not no_pudo
+    mensaje = resumir(informe)
+    if fallos:
+        mensaje += f" {len(fallos)} tabla(s) no se pudieron crear: {fallos[0]}"
+    if no_pudo:
+        mensaje += (" Esa cuenta tampoco tiene permiso para cambiar la "
+                    "estructura: " + no_pudo[0])
+    if añadidas:
+        logger.info("Esquema de '%s' puesto al día con una cuenta de "
+                    "administrador%s: %s.", base_datos,
+                    " (la de Windows del servidor)" if admin_windows else "",
+                    ", ".join(añadidas))
+    return {"ok": ok, "mensaje": mensaje, "columnas": informe,
+            "añadidas": añadidas, "fallos": fallos + no_pudo,
+            "con_windows": bool(admin_windows)}
 
 
 async def _contar_tablas(driver: SqlDriver, motor: str) -> int:
@@ -852,6 +992,18 @@ async def _crear_usuario(
             await conn.execute(text(
                 f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES "
                 f'IN SCHEMA public TO "{usuario}"'))
+            # Las claves son BIGSERIAL: cada INSERT pide el siguiente número
+            # a una SECUENCIA, y en PostgreSQL eso es un permiso aparte del
+            # de la tabla. Sin él el usuario del HMI puede leer pero no
+            # insertar ni una fila («permission denied for sequence
+            # usuarios_id_seq» al crear la primera cuenta). Es permiso de
+            # usar la numeración, no de estructura.
+            await conn.execute(text(
+                f"GRANT USAGE, SELECT ON ALL SEQUENCES "
+                f'IN SCHEMA public TO "{usuario}"'))
+            await conn.execute(text(
+                f"ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+                f'GRANT USAGE, SELECT ON SEQUENCES TO "{usuario}"'))
             # Para las tablas que se creen DESPUÉS: sin esto, añadir una tabla
             # mañana dejaría al HMI sin acceso a ella y el fallo aparecería
             # semanas más tarde.

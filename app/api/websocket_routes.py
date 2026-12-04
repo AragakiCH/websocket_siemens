@@ -64,7 +64,6 @@ from typing import Optional
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from app.core.auth_manager import tiene_permiso
 from app.core.escritura_store import ErrorDeRango, TagNoEscribible
 from app.drivers.escritura import ErrorDeTipo
 
@@ -72,9 +71,10 @@ logger = logging.getLogger("websocket_routes")
 
 router = APIRouter()
 
-# Mismo rol que exige POST /escritura. Si algún día cambia, tiene que cambiar
-# en los dos sitios: por eso se importa de allí y no se escribe otra vez.
-from app.api.escritura_routes import ROL_ESCRITURA  # noqa: E402
+# La MISMA regla que aplica POST /escritura. Si algún día cambia, tiene que
+# cambiar en los dos sitios: por eso se importa de allí y no se escribe otra
+# vez.
+from app.api.escritura_routes import motivo_para_no_escribir  # noqa: E402
 
 
 async def _atender_escritura(websocket: WebSocket, msg: dict,
@@ -97,13 +97,6 @@ async def _atender_escritura(websocket: WebSocket, msg: dict,
         await responder(ok=False, error="Necesitas iniciar sesión para "
                                         "escribir en el PLC.")
         return
-    if not tiene_permiso(datos_usuario.get("categoria", ""), ROL_ESCRITURA):
-        await responder(
-            ok=False,
-            error=f"Tu categoría ('{datos_usuario.get('categoria')}') no "
-                  f"permite escribir en el PLC. Hace falta al menos "
-                  f"'{ROL_ESCRITURA}'.")
-        return
 
     # Se admite un tag suelto o una lista, para no obligar al frontend a
     # envolver cada pulsación de botón en un array de uno.
@@ -116,6 +109,17 @@ async def _atender_escritura(websocket: WebSocket, msg: dict,
                        "valor": msg.get("valor")}]
 
     app = websocket.app
+    # ---- Permiso: los del runtime (Cuentas → Permisos en el runtime) ----
+    motivo = await motivo_para_no_escribir(
+        app, datos_usuario.get("categoria", ""),
+        datos_usuario.get("usuario", ""),
+        [e for e in escrituras if isinstance(e, dict)]
+        if isinstance(escrituras, list) else [],
+        str(msg.get("db_recetas") or ""))
+    if motivo:
+        await responder(ok=False, error=motivo, codigo="denegado")
+        return
+
     usuario = datos_usuario.get("usuario", "")
     try:
         resultado = await app.state.plc_manager.escribir_tags(

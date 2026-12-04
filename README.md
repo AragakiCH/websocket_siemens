@@ -248,6 +248,15 @@ en pantalla—, cómo verlo y cómo probarlo sin PLC: [`docs/PLC_GRANDE.md`](doc
 *reset al reconocer* (reconocer una alarma manda un pulso a un tag del PLC
 para desenclavar la falla): [`docs/ALARMAS.md`](docs/ALARMAS.md).
 
+**Permisos en el runtime:** qué puede hacer cada cuenta al operar las
+pantallas —crear o cargar recetas, escribir en un campo, abrir un faceplate,
+ver un widget concreto—. Se decide en Cuentas, por categoría y por cuenta,
+no widget a widget: [`docs/PERMISOS_RUNTIME.md`](docs/PERMISOS_RUNTIME.md).
+
+**Llevar un proyecto a otro equipo:** qué viaja en el fichero, por qué las
+recetas de los widgets siguen siendo las suyas al importar y cómo se pone al
+día la base de datos: [`docs/PROYECTOS.md`](docs/PROYECTOS.md).
+
 ### Descubrimiento de PLCs y modo multi-PLC
 
 Al arrancar, el servicio construye la lista de PLCs combinando:

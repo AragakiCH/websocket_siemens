@@ -113,7 +113,15 @@ El tachito **no borra** la alarma: la manda a la tabla **«Alarmas eliminadas»*
 - Los eventos que ya provocó conservan su número de alarma.
 - **Borrar para siempre** se hace desde esa tabla y pide confirmación. Ahí sí se va la fila: sus eventos siguen en el histórico, pero sin número de alarma.
 
-En la base es una fecha, `alarmas_def.eliminado_en` (`NULL` = en uso). Una base creada antes de que existiera la columna la recibe sola la primera vez que se elimina una alarma. «Exportar proyecto» no se lleva las eliminadas; «Migrar datos de la base» sí, y llegan eliminadas.
+En la base es una fecha, `alarmas_def.eliminado_en` (`NULL` = en uso). «Exportar proyecto» no se lleva las eliminadas; «Migrar datos de la base» sí, y llegan eliminadas.
+
+**Una base creada antes de que existiera esa columna** la recibe sola: al importar un proyecto, o la primera vez que se elimina una alarma. Solo hay un caso en que no puede ser «sola», y es el más habitual en planta: el usuario con el que el HMI se conecta a la base —el que crea el asistente— puede leer y escribir filas pero **no cambiar la estructura**, a propósito. Entonces:
+
+1. Si es SQL Server y el servidor corre en el mismo equipo con Windows, se añade con la **cuenta de Windows del servidor**, sin pedir nada. Es la misma con la que el asistente suele crear la base.
+2. Si eso no basta, el aviso ofrece **«Añadir la columna ahora»**: pide una cuenta de administrador de la base (`sa`, `postgres`, `root`…), la usa para añadir lo que falta y **no la guarda**. La alarma que se quería eliminar va a la papelera a continuación.
+3. La sentencia SQL sigue a la vista, para quien prefiera ejecutarla a mano.
+
+Lo mismo está en Configuración → Bases de datos → «Poner al día». Solo se añade: no se borra ni se cambia nada, y el usuario del HMI sigue sin permisos de estructura.
 
 Hace falta categoría `Administradores`, igual que para borrar.
 

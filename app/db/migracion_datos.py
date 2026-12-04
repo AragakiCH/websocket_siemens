@@ -688,12 +688,21 @@ async def importar(
     simular: bool = False,
     incluir_historico: bool = True,
     usuarios: str = "inactivos",
+    devolver_mapas: bool = False,
 ) -> Dict[str, Any]:
     """
     Mete en `driver` lo que trae el zip. Devuelve el informe por tabla.
 
     Con `simular=True` hace todo el recorrido y termina en ROLLBACK: el
     informe es exactamente el que daría la importación real.
+
+    Con `devolver_mapas=True` el resultado trae además `mapas`:
+    `{tabla: {id_del_fichero: id_de_aquí}}`. Las claves se renumeran al
+    entrar, y quien guarde ids de estas tablas FUERA de la base (los widgets
+    de un proyecto guardan el id de su receta y de su elemento) necesita
+    saber a qué número fue a parar cada fila para seguir apuntando a la
+    misma. Va aparte y solo si se pide: son números enteros como clave, que
+    no viajan por JSON, y a quien solo quiere el informe no le hacen falta.
     """
     if driver._engine is None:
         raise RuntimeError("La conexión no está abierta.")
@@ -731,7 +740,7 @@ async def importar(
     verbo = "Se crearían" if simular else "Se crearon"
     mensaje = (f"{verbo} {total_ins} fila(s); {total_reu} ya existían y se "
                f"reutilizaron; {total_omi} omitidas.")
-    return {
+    resultado: Dict[str, Any] = {
         "ok": True,
         "simulado": simular,
         "modo": modo,
@@ -743,6 +752,9 @@ async def importar(
         "totales": {"insertadas": total_ins, "reutilizadas": total_reu,
                     "omitidas": total_omi},
     }
+    if devolver_mapas:
+        resultado["mapas"] = {t: dict(m) for t, m in imp.mapas.items()}
+    return resultado
 
 
 # ====================================================================== #
@@ -810,14 +822,21 @@ async def importar_filas(driver, datos: Dict[str, List[Dict[str, Any]]],
                          prefijo: str = "", modo: str = "fusionar",
                          origen: Optional[Dict[str, Any]] = None,
                          usuarios: str = "omitir",
+                         devolver_mapas: bool = False,
                          ) -> Dict[str, Any]:
     """
     Mete `{tabla: [fila...]}` en `driver` con las mismas garantías que
     `importar()`: es ese mismo camino, con un zip temporal por medio.
+
+    `devolver_mapas`: ver `importar()`.
     """
     if not datos:
-        return {"ok": True, "tablas": [], "mensaje": "Nada que importar.",
-                "totales": {"insertadas": 0, "reutilizadas": 0, "omitidas": 0}}
+        vacio: Dict[str, Any] = {
+            "ok": True, "tablas": [], "mensaje": "Nada que importar.",
+            "totales": {"insertadas": 0, "reutilizadas": 0, "omitidas": 0}}
+        if devolver_mapas:
+            vacio["mapas"] = {}
+        return vacio
     tmp = tempfile.NamedTemporaryFile(prefix="psicore-proyecto-",
                                       suffix=".zip", delete=False)
     ruta = tmp.name
@@ -839,7 +858,8 @@ async def importar_filas(driver, datos: Dict[str, List[Dict[str, Any]]],
                     json.dumps(f, ensure_ascii=False) + "\n"
                     for f in filas if isinstance(f, dict)))
         return await importar(driver, ruta, prefijo, modo, False,
-                              incluir_historico=False, usuarios=usuarios)
+                              incluir_historico=False, usuarios=usuarios,
+                              devolver_mapas=devolver_mapas)
     finally:
         try:
             os.unlink(ruta)

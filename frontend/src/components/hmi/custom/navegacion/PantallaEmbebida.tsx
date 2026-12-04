@@ -66,6 +66,12 @@ import { indiceDe, useEsMiniatura, useEsVisible } from '../../rendimiento';
 import { useTagsALaVista } from '../../../../services/tagsALaVista';
 import { ahora, traza, trazaTrasPintar } from '../../../../utils/traza';
 import { ContextoMapaTags } from '../faceplate/contexto';
+import {
+  estadoDeWidget,
+  useEnRuntime,
+  useRevisionPermisos,
+} from '../../../../services/permisosRuntime';
+import { Bloqueado } from '../../Bloqueado';
 
 /** Cómo encaja el lienzo de la pantalla dentro del marco del panel. */
 export type ModoAjuste = 'ajustar' | 'estirar' | 'real';
@@ -446,17 +452,27 @@ export default function PantallaEmbebida({
    * Ver la nota larga de la cabecera — esta línea es la que corta el menú
    * anidado y la recursión de una pantalla dentro de sí misma.
    */
+  // Los widgets que esta cuenta no debe ver o no puede operar (Cuentas →
+  // Permisos en el runtime). Solo en el RUNTIME: en el Diseñador se dibuja
+  // el diseño entero, que es lo que se está editando. Lo oculto se oculta
+  // también en las miniaturas del runtime (una Tarjeta de Acceso enseña la
+  // pantalla a la que lleva, y no debe enseñar lo que dentro no se ve).
+  const revPermisos = useRevisionPermisos();
+  const enRuntime = useEnRuntime();
+  const conPermisos = interactivo || enRuntime;
   const aDibujar = useMemo<HmiWidget[]>(
     () =>
       (design?.widgets ?? []).filter((w) => {
         if (w.visible === false || esWidgetDeNavegacion(w.kind)) return false;
+        if (conPermisos && estadoDeWidget(projectId, w.id) === 'oculto') return false;
         if (!soloVista) return true;
         // Los de vista vacía se ven en TODAS las secciones (un logo, una
         // barra fija), así que también pertenecen a ésta.
         const v = (w.vista ?? '').trim();
         return !v || v === soloVista;
       }),
-    [design, soloVista]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [design, soloVista, conPermisos, projectId, revPermisos]
   );
 
   // LO QUE SE ESTÁ VIENDO AQUÍ SE LEE PRIMERO. Con un programa de miles de
@@ -611,6 +627,20 @@ export default function PantallaEmbebida({
             // tiene que poder pulsarse (el de Alarmas): ver puntero.ts. La
             // misma regla que aplica la vista previa a su propio lienzo.
             const dejaPasar = interactivo && dejanPasarElPuntero(aDibujar).has(w.id);
+            const bloqueado =
+              interactivo && estadoDeWidget(projectId, w.id) === 'bloqueado';
+            const dibujo = (
+              <WidgetRenderer
+                widget={w}
+                variable={resolver(w.variableId)}
+                interactivo={interactivo}
+                // El MISMO resolutor que traduce la variable principal, así
+                // que las variables con nombre de un faceplate leen los tags
+                // de ESTA instancia sin ningún camino aparte.
+                resolver={resolver}
+                dejaPasar={dejaPasar}
+              />
+            );
             return (
               <div
                 key={w.id}
@@ -623,16 +653,7 @@ export default function PantallaEmbebida({
                   pointerEvents: dejaPasar ? 'none' : undefined,
                 }}
               >
-                <WidgetRenderer
-                  widget={w}
-                  variable={resolver(w.variableId)}
-                  interactivo={interactivo}
-                  // El MISMO resolutor que traduce la variable principal, así
-                  // que las variables con nombre de un faceplate leen los tags
-                  // de ESTA instancia sin ningún camino aparte.
-                  resolver={resolver}
-                  dejaPasar={dejaPasar}
-                />
+                {bloqueado ? <Bloqueado>{dibujo}</Bloqueado> : dibujo}
               </div>
             );
           })}

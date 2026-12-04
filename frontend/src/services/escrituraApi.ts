@@ -54,10 +54,23 @@ export interface UnaEscritura {
  * misma orden —una consigna y su bit de validación— en vez de encadenar dos
  * llamadas y arriesgarse a dejar el PLC a medias.
  */
-export async function escribir(escrituras: UnaEscritura[]): Promise<any> {
+export async function escribir(
+  escrituras: UnaEscritura[],
+  opciones: {
+    /**
+     * Solo los widgets de receta: la base donde están sus recetas. Con ella
+     * el servidor comprueba que el tag es un elemento de receta, que es lo
+     * que deja escribir a quien tiene permiso de recetas pero no el de
+     * operar el resto (Cuentas → Permisos en el runtime).
+     */
+    dbRecetas?: string;
+  } = {}
+): Promise<any> {
   return fetchAuth('/escritura', {
     method: 'POST',
-    body: JSON.stringify({ escrituras }),
+    body: JSON.stringify(
+      opciones.dbRecetas ? { escrituras, db_recetas: opciones.dbRecetas } : { escrituras }
+    ),
   });
 }
 

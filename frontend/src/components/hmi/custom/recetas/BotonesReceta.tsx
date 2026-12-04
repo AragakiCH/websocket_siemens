@@ -71,6 +71,12 @@ import {
 import type { CustomWidgetDef, RenderCtx } from '../types';
 import { leerCfgReceta } from '../../../../services/recetaEnlace';
 import {
+  ClavePermiso,
+  motivoSinPermiso,
+  puede,
+  usePuede,
+} from '../../../../services/permisosRuntime';
+import {
   cargarDataRecord,
   enviarPendientes,
   eliminarDataRecord,
@@ -296,8 +302,11 @@ function VentanaReceta({
 }) {
   // La receta actual, tal como está al abrir: es la que se ofrece modificar.
   const [actual] = useState(() => recetaActual(recetaId));
+  // Cada opción pide su permiso: modificar la actual, o crear otra.
+  const puedeModificar = usePuede('receta.guardar');
+  const puedeCrear = usePuede('receta.crear');
   const [modo, setModo] = useState<'actual' | 'crear'>(
-    conOpciones && actual ? 'actual' : 'crear'
+    conOpciones && actual && (puedeModificar || !puedeCrear) ? 'actual' : 'crear'
   );
   const [nombre, setNombre] = useState('');
   const [registros, setRegistros] = useState<RegistroExistente[]>([]);
@@ -496,9 +505,15 @@ function VentanaReceta({
           <div role="radiogroup" style={{ marginTop: 8 }}>
             <Opcion
               elegida={modo === 'actual'}
-              apagada={!actual || ocupado}
+              apagada={!actual || ocupado || !puedeModificar}
               titulo="Modificar receta actual"
-              detalle={actual ? actual.nombre : 'Todavía no hay una receta actual'}
+              detalle={
+                !puedeModificar
+                  ? 'Tu cuenta no tiene permiso para modificar recetas'
+                  : actual
+                    ? actual.nombre
+                    : 'Todavía no hay una receta actual'
+              }
               onElegir={() => {
                 setModo('actual');
                 setFallo('');
@@ -507,9 +522,13 @@ function VentanaReceta({
             />
             <Opcion
               elegida={modo === 'crear'}
-              apagada={ocupado}
+              apagada={ocupado || !puedeCrear}
               titulo="Guardar como nueva"
-              detalle="Conservar la original y crear otra receta"
+              detalle={
+                puedeCrear
+                  ? 'Conservar la original y crear otra receta'
+                  : 'Tu cuenta no tiene permiso para crear recetas'
+              }
               onElegir={() => {
                 setModo('crear');
                 setFallo('');
@@ -646,6 +665,23 @@ function VentanaReceta({
 const SIN_RECETA =
   'Este botón no tiene receta: en el Diseñador, marca «Habilitar receta» y elige una.';
 
+// ─── Quién puede abrir cada ventana ──────────────────────────────
+//
+// Los botones de receta se ven SIEMPRE, para todo el mundo: que el operador
+// no los vea no le dice nada, y un hueco en la barra parece un fallo. Lo
+// que depende de la cuenta es lo que pasa al pulsarlos: quien no tiene el
+// permiso recibe un aviso que dice cuál le falta y quién se lo da, y la
+// ventana no se abre. Los permisos se dan en Cuentas → «Permisos en el
+// runtime» (ver `services/permisosRuntime.ts`); el servidor vuelve a
+// comprobarlos al guardar, cargar o eliminar.
+
+/** `true` si puede. Si no, avisa y devuelve `false`. */
+function conPermiso(clave: ClavePermiso): boolean {
+  if (puede(clave)) return true;
+  notificar(motivoSinPermiso(clave), 'aviso', 7000);
+  return false;
+}
+
 // ─── «Nueva receta» ──────────────────────────────────────────────
 
 function NuevaReceta(ctx: RenderCtx) {
@@ -658,6 +694,7 @@ function NuevaReceta(ctx: RenderCtx) {
       notificar(SIN_RECETA, 'aviso');
       return;
     }
+    if (!conPermiso('receta.crear')) return;
     // Primero se guarda lo que se cambió. Solo si hay una receta actual:
     // sin ella no hay «dónde guardar primero», y crear ES guardar.
     const cargada = recetaActual(recetaId);
@@ -701,7 +738,16 @@ function GuardarReceta(ctx: RenderCtx) {
         texto="Guardar receta"
         Icono={CheckIcon}
         primario
-        onPulsar={() => (recetaId ? setAbierta(true) : notificar(SIN_RECETA, 'aviso'))}
+        onPulsar={() => {
+          if (!recetaId) {
+            notificar(SIN_RECETA, 'aviso');
+            return;
+          }
+          // Con cualquiera de los dos se abre: dentro, cada opción pide el
+          // suyo («Modificar receta actual» / «Guardar como nueva»).
+          if (!puede('receta.guardar') && !conPermiso('receta.crear')) return;
+          setAbierta(true);
+        }}
       />
 
       {abierta && recetaId && (
@@ -1276,6 +1322,7 @@ function CargarReceta(ctx: RenderCtx) {
       notificar(SIN_RECETA, 'aviso');
       return;
     }
+    if (!conPermiso('receta.cargar')) return;
     const cargada = recetaActual(recetaId);
     if (cargada && hayCambiosSinGuardar(recetaId)) {
       setConCambiosEn(cargada.nombre);
@@ -1608,7 +1655,14 @@ function EliminarReceta(ctx: RenderCtx) {
         texto="Eliminar receta"
         Icono={XIcon}
         peligro
-        onPulsar={() => (recetaId ? setAbierta(true) : notificar(SIN_RECETA, 'aviso'))}
+        onPulsar={() => {
+          if (!recetaId) {
+            notificar(SIN_RECETA, 'aviso');
+            return;
+          }
+          if (!conPermiso('receta.eliminar')) return;
+          setAbierta(true);
+        }}
       />
       {abierta && recetaId && (
         <VentanaEliminar recetaId={recetaId} onCerrar={() => setAbierta(false)} />
@@ -1680,6 +1734,7 @@ function AplicarTodos(ctx: RenderCtx) {
       notificar(SIN_RECETA, 'aviso');
       return;
     }
+    if (!conPermiso('receta.escribir')) return;
     if (enviando) return;
     const total = pendientesDeEnviar(recetaId);
     if (total === 0) {

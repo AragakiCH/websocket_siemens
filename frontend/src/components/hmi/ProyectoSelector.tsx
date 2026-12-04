@@ -46,6 +46,7 @@ import {
   Loader2Icon,
 } from 'lucide-react';
 import { useAppStore } from '../../context/AppStore';
+import { PonerBaseAlDia } from '../bd/PonerBaseAlDia';
 import {
   crearProyectoHmi,
   renombrarProyectoHmi,
@@ -82,6 +83,9 @@ export function ProyectoSelector() {
   // alguna se renombró y qué widgets ya estaban. Sin esto, el proyecto
   // aparecería con nombres distintos a los del fichero sin explicación.
   const [aviso, setAviso] = useState('');
+  // Tras importar: la conexión a la que le faltan columnas que el HMI no
+  // pudo añadir. Con valor, se abre la ventana que las añade.
+  const [baseSinAlDia, setBaseSinAlDia] = useState('');
   const ficheroRef = useRef<HTMLInputElement>(null);
   const [renombrando, setRenombrando] = useState<string | null>(null);
   const [borrar, setBorrar] = useState<{
@@ -337,6 +341,70 @@ export function ProyectoSelector() {
         problemas.push(`${t('projects.importedDbFailed')} ${r.datos_bd.mensaje}.`);
       }
 
+      // Los widgets de receta guardan el id de su receta, y al importar ese
+      // id cambia: se dice cuántos se reenlazaron a las recetas de aquí. Y
+      // lo que NO salió redondo, por su nombre: una receta que cambia de
+      // sitio sin avisar es justo lo que no se puede dejar pasar callado.
+      const rec = r.recetas_enlazadas;
+      const reenlazados = rec.recetas + rec.enlaces;
+      if (reenlazados > 0) {
+        partes.push(`${rec.enlaces} ${t('projects.importedRecipeLinks')}`);
+      }
+      if (rec.sin_importar > 0) {
+        problemas.push(`${rec.sin_importar} ${t('projects.importedRecipeNotIn')}`);
+      }
+      if (rec.sin_destino > 0) {
+        problemas.push(`${rec.sin_destino} ${t('projects.importedRecipeBroken')}`);
+      }
+      if (rec.no_importadas.length > 0) {
+        partes.push(
+          `${t('projects.importedRecipeBase')} «${rec.base}» (${t('projects.importedRecipeBaseSkipped')} ${rec.no_importadas.map((b) => `«${b}»`).join(', ')}).`
+        );
+      }
+      if (rec.sobrantes.length > 0) {
+        const detalle = rec.sobrantes
+          .map((s) => {
+            const n = s.elementos.length;
+            const muestra = s.elementos.slice(0, 3).join(', ');
+            return `«${s.receta}»: ${muestra}${n > 3 ? ` y ${n - 3} más` : ''}`;
+          })
+          .join('; ');
+        problemas.push(`${t('projects.importedRecipeLeftovers')} ${detalle}.`);
+      }
+      // Recetas que hay en la base de aquí y este proyecto no trae. Puede
+      // ser lo normal (otro proyecto) o lo que queda de una versión
+      // anterior: se dice, sin alarma, para que se pueda mirar.
+      if (reenlazados > 0 && rec.solo_aqui.length > 0) {
+        const n = rec.solo_aqui.length;
+        const muestra = rec.solo_aqui.slice(0, 4).map((x) => `«${x}»`).join(', ');
+        partes.push(
+          `${t('projects.importedRecipeOnlyHere')} ${muestra}${n > 4 ? ` y ${n - 4} más` : ''}.`
+        );
+      }
+
+      // Permisos del runtime que traía el fichero.
+      const per = r.permisos;
+      if (per.widgets > 0 || per.categorias.length > 0 || per.cuentas.length > 0) {
+        partes.push(
+          `${t('projects.importedPerms')} ${per.widgets} ${t('projects.importedPermsWidgets')}${
+            per.categorias.length > 0 ? `, ${per.categorias.join(', ')}` : ''
+          }.`
+        );
+      }
+      if (per.categorias_respetadas.length > 0 || per.cuentas_respetadas.length > 0) {
+        partes.push(
+          `${t('projects.importedPermsKept')} ${[...per.categorias_respetadas, ...per.cuentas_respetadas].join(', ')}.`
+        );
+      }
+
+      // A la base de aquí le faltan columnas que el HMI no pudo añadir (la
+      // papelera de alarmas): se ofrece añadirlas ahora, con una cuenta de
+      // administrador, en vez de dejarlo para cuando alguien pulse el
+      // tachito de una alarma y se encuentre el aviso.
+      if (r.datos_bd.ok && r.datos_bd.db_id && r.datos_bd.esquema_pendiente.length > 0) {
+        setBaseSinAlDia(r.datos_bd.db_id);
+      }
+
       if (problemas.length > 0) setError(problemas.join(' '));
       setAviso(partes.join(' '));
     });
@@ -578,6 +646,14 @@ export function ProyectoSelector() {
         onCerrarError={() => setError('')}
         onCerrarAviso={() => setAviso('')}
       />
+
+      {baseSinAlDia && (
+        <PonerBaseAlDia
+          dbId={baseSinAlDia}
+          motivo="El proyecto se importó bien."
+          onCerrar={() => setBaseSinAlDia('')}
+        />
+      )}
 
       {borrar && (
         <ConfirmarBorrarProyecto

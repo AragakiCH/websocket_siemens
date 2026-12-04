@@ -74,6 +74,8 @@ import {
   useBorrador,
 } from '../../../../services/recetaRuntime';
 import { notificar } from './avisos';
+import { baseDeRecetas } from '../../../../services/recetaEnlace';
+import { motivoSinPermiso, usePuede } from '../../../../services/permisosRuntime';
 
 const MONO = "Consolas, 'Courier New', monospace";
 /** El color de «escrito y todavía no enviado al PLC». */
@@ -161,7 +163,14 @@ function CampoReceta({ widget, variable, interactivo, style }: RenderCtx) {
   // ── Edición ──
   // Se puede escribir aunque el elemento no tenga tag: el valor igual sirve
   // para guardarlo en la receta. Lo que no se podrá es ENVIARLO.
-  const editable = escritura && !!interactivo;
+  //
+  // Y solo si la cuenta puede: un operador sin el permiso «Escribir en los
+  // campos de receta» ve el campo blanco, con su valor, pero no puede
+  // teclear en él (Cuentas → Permisos en el runtime). «Cargar receta» sigue
+  // pudiendo ponerle un valor: eso lo decide SU permiso, no este.
+  const puedeEscribir = usePuede('receta.escribir');
+  const sinPermiso = escritura && !!interactivo && !puedeEscribir;
+  const editable = escritura && !!interactivo && puedeEscribir;
   const [editando, setEditando] = useState(false);
   const [texto, setTexto] = useState('');
   const [mandando, setMandando] = useState(false);
@@ -208,6 +217,10 @@ function CampoReceta({ widget, variable, interactivo, style }: RenderCtx) {
     valorVivo === null || valorVivo === undefined ? '' : formatear(valorVivo, decimales);
 
   const abrir = () => {
+    if (sinPermiso) {
+      decir(motivoSinPermiso('receta.escribir'), 'aviso');
+      return;
+    }
     if (!editable || mandando || editando) return;
     ignorarBlur.current = false;
     alAbrir.current = {
@@ -283,7 +296,11 @@ function CampoReceta({ widget, variable, interactivo, style }: RenderCtx) {
       }
 
       const valor = esTexto ? t : variable?.type === 'bool' ? num !== 0 : num;
-      const r = await escribir([{ plc_id, tag, valor }]);
+      // `deReceta`: el servidor deja escribir en un elemento de receta a
+      // quien tiene permiso de recetas aunque no pueda operar lo demás.
+      const r = await escribir([{ plc_id, tag, valor }], {
+        dbRecetas: enlace ? baseDeRecetas() : undefined,
+      });
       // Ya está en el PLC: fuera la marca. Para la receta sigue siendo un
       // cambio sin guardar (ver `enviadoAlPlc`).
       setEnviado(t);
@@ -378,6 +395,8 @@ function CampoReceta({ widget, variable, interactivo, style }: RenderCtx) {
       title={
         malTipo
           ? `Este campo ${malTipo}: no se puede guardar ni enviar al PLC.`
+          : sinPermiso
+          ? 'Tu cuenta no tiene permiso para escribir en los campos de receta.'
           : marcado
           ? 'Valor escrito y todavía no enviado al PLC. Pulsa y confirma con Enter para enviarlo.'
           : editable
@@ -398,7 +417,7 @@ function CampoReceta({ widget, variable, interactivo, style }: RenderCtx) {
         background: fondo,
         ...borde,
         borderRadius: 'inherit',
-        cursor: editable ? 'text' : 'default',
+        cursor: editable ? 'text' : sinPermiso ? 'not-allowed' : 'default',
         overflow: 'hidden',
         opacity: mandando ? 0.6 : 1,
         ...letra,

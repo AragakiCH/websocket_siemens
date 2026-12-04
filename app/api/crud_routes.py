@@ -34,7 +34,12 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from app.api.auth_routes import exigir_rol, usuario_de
+from app.api.auth_routes import (
+    exigir_sesion,
+    mensaje_sin_permiso,
+    puede_en_runtime,
+    usuario_de,
+)
 from app.core.auth_manager import Sesion, tiene_permiso
 from app.core.crud_manager import ErrorCrud
 
@@ -86,6 +91,57 @@ def _exigir_rol_para_reset(recurso: str, valores: Dict[str, Any],
             "El tag de reset de una alarma decide en qué variable del PLC se "
             "escribe al reconocerla. Para cambiarlo hace falta al menos "
             f"'{ROL_TAG_DE_RESET}' (tu categoría es '{sesion.categoria}').")
+
+
+# ====================================================================== #
+# Quién puede crear, cambiar y borrar
+# ====================================================================== #
+#
+# De fábrica, por categoría: crear y cambiar piden `Usuarios`; borrar,
+# `Administradores`. Así ha sido siempre y así sigue para casi todo.
+#
+# Los DATA RECORDS de las recetas son la excepción: son lo que el runtime
+# crea, modifica y borra con «Nueva receta», «Guardar receta» y «Eliminar
+# receta», y quién puede hacer cada cosa ya no lo decide una categoría fija
+# sino los permisos del runtime (Cuentas → Permisos en el runtime; ver
+# `app/core/permisos_store.py`). Se comprueban AQUÍ y no solo en el botón:
+# que la ventana no se abra es comodidad; esto es lo que de verdad impide
+# que un operador sin permiso guarde una receta.
+ROL_DEL_CRUD = {"crear": "Usuarios", "actualizar": "Usuarios",
+                "borrar": "Administradores"}
+
+#: (recurso, operación) -> permisos del runtime; basta con tener UNO.
+PERMISOS_DEL_CRUD = {
+    ("receta_registros", "crear"): ("receta.crear",),
+    ("receta_registros", "actualizar"): ("receta.guardar",),
+    ("receta_registros", "borrar"): ("receta.eliminar",),
+    # Las celdas de un data record: al crear una receta se insertan; al
+    # guardar encima de una que ya existe se cambian las que hay y se
+    # insertan las que falten.
+    ("receta_valores", "crear"): ("receta.crear", "receta.guardar"),
+    ("receta_valores", "actualizar"): ("receta.guardar",),
+    ("receta_valores", "borrar"): ("receta.guardar", "receta.eliminar"),
+}
+
+
+def _autorizar(request: Request, sesion: Optional[Sesion], recurso: str,
+               operacion: str) -> None:
+    """403 si esta sesión no puede hacer `operacion` sobre `recurso`."""
+    if sesion is None:
+        # `exigir_sesion` dejó pasar sin sesión (autenticación desactivada o
+        # sistema sin cuentas todavía): no hay a quién preguntarle.
+        return
+    claves = PERMISOS_DEL_CRUD.get((recurso, operacion))
+    if claves:
+        if not any(puede_en_runtime(request, sesion, c) for c in claves):
+            raise HTTPException(403, mensaje_sin_permiso(claves[0]))
+        return
+    rol = ROL_DEL_CRUD[operacion]
+    if not tiene_permiso(sesion.categoria, rol):
+        raise HTTPException(
+            403,
+            f"Tu categoría ('{sesion.categoria}') no permite esta acción. "
+            f"Hace falta al menos '{rol}'.")
 
 
 class CuerpoLibre(BaseModel):
@@ -216,7 +272,7 @@ async def obtener(
 async def crear(
     request: Request,
     recurso: str,
-    sesion: Sesion = Depends(exigir_rol("Usuarios")),
+    sesion: Sesion = Depends(exigir_sesion),
     db_id: Optional[str] = Query(default=None),
     cuerpo: CuerpoLibre = Body(..., openapi_examples={
         "alarma_def_discreta": {
@@ -355,6 +411,7 @@ async def crear(
         },
     }),
 ) -> dict:
+    _autorizar(request, sesion, recurso, "crear")
     _exigir_rol_para_reset(recurso, cuerpo.model_dump(), sesion, al_crear=True)
     try:
         # El `usuario_id` sale de la SESIÓN, no del cuerpo: es la firma de
@@ -390,7 +447,7 @@ async def actualizar(
     request: Request,
     recurso: str,
     id_: int,
-    sesion: Sesion = Depends(exigir_rol("Usuarios")),
+    sesion: Sesion = Depends(exigir_sesion),
     db_id: Optional[str] = Query(default=None),
     cuerpo: CuerpoLibre = Body(..., openapi_examples={
         "reconocer": {
@@ -421,6 +478,7 @@ async def actualizar(
         },
     }),
 ) -> dict:
+    _autorizar(request, sesion, recurso, "actualizar")
     _exigir_rol_para_reset(recurso, cuerpo.model_dump(), sesion, al_crear=False)
     try:
         resultado = await _crud(request).actualizar(
@@ -438,7 +496,9 @@ async def actualizar(
     summary="Borrar un registro",
     description="Elimina la fila. Requiere rol **Administradores**: borrar "
                 "una receta o el histórico de una alarma no debería estar al "
-                "alcance de cualquier operario.",
+                "alcance de cualquier operario. Los Data records de receta "
+                "(`receta_registros`, `receta_valores`) van aparte: los "
+                "decide el permiso del runtime «Eliminar recetas».",
     responses={
         404: {"description": "No existe ese id."},
         405: {"description": "El recurso es de solo lectura (plc_prg)."},
@@ -448,9 +508,10 @@ async def borrar(
     request: Request,
     recurso: str,
     id_: int,
-    sesion: Sesion = Depends(exigir_rol("Administradores")),
+    sesion: Sesion = Depends(exigir_sesion),
     db_id: Optional[str] = Query(default=None),
 ) -> dict:
+    _autorizar(request, sesion, recurso, "borrar")
     try:
         resultado = await _crud(request).borrar(recurso, id_, db_id)
     except ErrorCrud as exc:

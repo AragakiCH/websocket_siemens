@@ -30,6 +30,7 @@ import {
   UsuarioSesion,
   Permisos } from
 '../services/authApi';
+import { fijarPermisosRuntime } from '../services/permisosRuntime';
 import {
   cargarProyecto,
   listarPantallas,
@@ -332,6 +333,9 @@ export function AppStoreProvider({ children }: {children: React.ReactNode;}) {
       const d = await fetchMe();
       setSesion(d.autenticado ? d.sesion ?? null : null);
       setPermisos(d.permisos ?? null);
+      // Lo que esta cuenta puede hacer en el runtime. Sin sesión, nada que
+      // aplicar (ver `services/permisosRuntime.ts`).
+      fijarPermisosRuntime(d.autenticado ? d.runtime ?? null : null);
       if (typeof d.auth_requerida === 'boolean') {
         setAuthRequerida(d.auth_requerida);
         // El servicio del WebSocket necesita saberlo para decidir si abre el
@@ -344,6 +348,7 @@ export function AppStoreProvider({ children }: {children: React.ReactNode;}) {
     } catch {
       setSesion(null);
       setPermisos(null);
+      fijarPermisosRuntime(null);
     }
   }, []);
 
@@ -351,6 +356,7 @@ export function AppStoreProvider({ children }: {children: React.ReactNode;}) {
     await apiLogout();
     setSesion(null);
     setPermisos(null);
+    fijarPermisosRuntime(null);
   }, []);
 
   // Al arrancar: ¿hay una sesión guardada de antes que siga siendo válida?
@@ -386,6 +392,7 @@ export function AppStoreProvider({ children }: {children: React.ReactNode;}) {
     const alCaducar = () => {
       setSesion(null);
       setPermisos(null);
+      fijarPermisosRuntime(null);
     };
     window.addEventListener('hmi:sesion-caducada', alCaducar);
     return () => window.removeEventListener('hmi:sesion-caducada', alCaducar);

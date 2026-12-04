@@ -35,6 +35,8 @@ import {
   GRUPO_POR_DEFECTO,
 } from './custom/navegacion/store';
 import { abrirPopup, cerrarPopup, cerrarTodos } from './custom/faceplate/popups';
+import { ClavePermiso, motivoSinPermiso, puede } from '../../services/permisosRuntime';
+import { notificar } from './custom/recetas/avisos';
 import { PREFIJO_PARAM } from '../../utils/designStorage';
 import { idFinalDeSalida } from '../../utils/enlaces';
 import { PREFIJO_SALIDA } from '../../utils/funciones';
@@ -357,6 +359,24 @@ export async function ejecutarAccion(
   entorno: EntornoAccion = {}
 ): Promise<ResultadoAccion> {
   if (!tieneAccion(accion)) return { ok: false, error: 'Sin acción configurada.' };
+
+  // Lo que ESTA cuenta no puede hacer (Cuentas → Permisos en el runtime) se
+  // dice antes que nada: no tiene sentido preguntar «¿Escribir 1 en…?» a
+  // quien no puede escribir. El aviso va abajo de la pantalla, como los de
+  // las recetas, y no dentro del widget: en un botón de 80 px el texto no
+  // cabía y solo se leía el final. Se devuelve sin `error` para que el
+  // widget no pinte además el suyo. El servidor lo vuelve a comprobar.
+  const haceFalta: ClavePermiso | null = ACCIONES_DE_PLC.includes(accion.tipo)
+    ? 'plc.escribir'
+    : accion.tipo === 'abrir-faceplate'
+      ? 'faceplate.abrir'
+      : accion.tipo === 'reconocer-alarmas'
+        ? 'alarma.reconocer'
+        : null;
+  if (haceFalta && !puede(haceFalta)) {
+    notificar(motivoSinPermiso(haceFalta), 'aviso', 7000);
+    return { ok: false, error: '' };
+  }
 
   // La confirmación se pregunta ANTES de nada, y es común a todas. Antes sólo
   // la tenían las escrituras; reconocer todas las alarmas de golpe o cerrar

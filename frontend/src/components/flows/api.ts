@@ -339,8 +339,70 @@ export function actualizarEsquema(dbId: string): Promise<{
   tablas?: string[];
   columnas?: { tabla: string; añadidas: string[]; ya_estaban: string[]; avisos: string[] }[];
   fallos?: string[];
+  /** Lo que sigue faltando: el usuario del HMI no pudo añadirlo. */
+  pendiente?: { tabla: string; columna: string; sql: string }[];
 }> {
   return apiPost(`/db/${encodeURIComponent(dbId)}/esquema`);
+}
+
+/** Una columna del esquema del HMI que a una base le falta. */
+export interface ColumnaPendiente {
+  tabla: string;
+  columna: string;
+  /** La sentencia exacta que la añade, en el motor de esa base. */
+  sql: string;
+}
+
+export interface EsquemaPendiente {
+  db_id: string;
+  motor: string;
+  base_datos: string;
+  pendiente: ColumnaPendiente[];
+  /** `false` en SQLite: ahí no hay cuenta de administrador que pedir. */
+  admite_admin: boolean;
+  /** SQL Server con el servidor en Windows: puede entrar sin contraseña. */
+  admite_windows: boolean;
+  /** El servidor ya probó solo con la cuenta de Windows y no pudo. */
+  windows_no_pudo?: boolean;
+}
+
+/**
+ * Qué columnas del HMI le faltan a esta base. Solo mira.
+ *
+ * Deja de venir vacío cuando el programa se actualiza y la base se creó con
+ * una versión anterior: el usuario con el que el HMI se conecta no puede
+ * cambiar la estructura (a propósito), así que las columnas nuevas hay que
+ * añadirlas con una cuenta de administrador — `actualizarEsquemaComoAdmin`.
+ */
+export function esquemaPendiente(dbId: string): Promise<EsquemaPendiente> {
+  return apiGet(`/db/${encodeURIComponent(dbId)}/esquema/pendiente`);
+}
+
+/**
+ * Pone al día las tablas del HMI entrando con una cuenta de ADMINISTRADOR
+ * de la base. Igual que al crear la base, esa cuenta **no se guarda**: se
+ * usa para esta operación y se descarta. Solo añade lo que falta.
+ *
+ * No lanza por un `ok: false` (contraseña mal, cuenta sin permiso): devuelve
+ * la respuesta, que trae el porqué en `mensaje`. Exige rol Supervisor.
+ */
+export async function actualizarEsquemaComoAdmin(
+  dbId: string,
+  cuenta: { admin_usuario?: string; admin_password?: string; admin_windows?: boolean }
+): Promise<{
+  ok: boolean;
+  mensaje: string;
+  añadidas?: string[];
+  pendiente?: ColumnaPendiente[];
+}> {
+  try {
+    return await apiPost(`/db/${encodeURIComponent(dbId)}/esquema/admin`, cuenta);
+  } catch (e: any) {
+    // `pedir` convierte un `ok: false` en excepción; aquí es una respuesta
+    // más (la cuenta no valía) y la ventana tiene que poder enseñarla.
+    if (e?.data && typeof e.data === 'object') return e.data;
+    throw e;
+  }
 }
 
 export function borrarConexion(dbId: string): Promise<any> {

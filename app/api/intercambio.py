@@ -915,9 +915,16 @@ async def importar_flujos(db_store, historizador, datos: dict,
 # histórico del PLC, que son de la instalación.
 
 
-async def datos_bd_para_exportar(crud, db_manager, settings) -> dict:
+async def datos_bd_para_exportar(crud, db_manager, settings,
+                                 db_recetas: str = "") -> dict:
     """
     `{"db_id": <base principal>, "tablas": {...}, "bases": {db_id: {...}}}`.
+
+    `db_recetas` es la base en la que trabajaba con las recetas quien
+    exportó. Solo lo sabe su navegador (es una preferencia de esa vista), así
+    que lo manda la vista y aquí se apunta en `db_recetas` si esa base viaja
+    en el fichero. Al importar dice de cuál de las bases son los ids de
+    receta que guardan los widgets; ver `elegir_base_recetas()`.
 
     Se exporta de TODAS las bases dadas de alta que respondan y tengan las
     tablas del HMI, no solo de la principal: las recetas de una planta
@@ -951,18 +958,354 @@ async def datos_bd_para_exportar(crud, db_manager, settings) -> dict:
             bases[db_id] = tablas
     if not bases:
         return {}
-    return {"db_id": principal, "tablas": bases.get(principal, {}),
-            "bases": bases}
+    doc = {"db_id": principal, "tablas": bases.get(principal, {}),
+           "bases": bases}
+    pista = str(db_recetas or "").strip()
+    if pista and pista in bases:
+        doc["db_recetas"] = pista
+    return doc
 
 
-async def importar_datos_bd(crud, db_manager, settings, datos: dict) -> dict:
+# ---------------------------------------------------------------------- #
+# Las recetas que usan los widgets
+# ---------------------------------------------------------------------- #
+#
+# Un widget enlazado a una receta guarda NÚMEROS: `receta: {id: 10}` y, en su
+# variable, `receta:10:50` (receta 10, elemento 50). Esos números son los de
+# la base de quien diseñó. Al importar, las filas entran SIN su id —la base
+# de aquí les da el siguiente libre— así que la receta 10 de allí puede ser
+# aquí la 1, y la 10 de aquí, otra distinta. Si los widgets no se reescriben
+# con el número nuevo, cada «Campo de receta» amanece enlazado a la receta
+# que casualmente tenga su número viejo: la importación no falla, enseña otra
+# receta. Lo de abajo es lo que lo evita.
+
+#: Tablas de recetas, en el orden en que dependen unas de otras.
+TABLAS_RECETA = ("recetas", "receta_elementos", "receta_registros",
+                 "receta_valores")
+
+_RE_ENLACE_RECETA = re.compile(r"^receta:(\d+):(\d+)$")
+
+
+def _entero(valor: Any) -> Optional[int]:
+    """`valor` como entero positivo, o `None`. Un `True` no es un 1."""
+    if isinstance(valor, bool):
+        return None
+    try:
+        n = int(valor)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def referencias_receta(valor: Any,
+                       ids: Optional[set] = None,
+                       pares: Optional[set] = None) -> Tuple[set, set]:
+    """
+    Qué recetas y qué elementos usan estos widgets.
+
+    Devuelve `(ids, pares)`: los ids de receta de los `receta: {id}` y los
+    pares `(receta, elemento)` de los enlaces `receta:<r>:<e>`. Se busca en
+    profundidad y por la FORMA del valor, no por una lista de sitios: el
+    enlace vive donde viviría un tag (`variableId`, una variable con nombre,
+    una serie...), y cada widget nuevo añade el suyo.
+    """
+    ids = set() if ids is None else ids
+    pares = set() if pares is None else pares
+    if isinstance(valor, dict):
+        for clave, dentro in valor.items():
+            if clave == "receta" and isinstance(dentro, dict):
+                rid = _entero(dentro.get("id"))
+                if rid is not None:
+                    ids.add(rid)
+            referencias_receta(dentro, ids, pares)
+    elif isinstance(valor, list):
+        for x in valor:
+            referencias_receta(x, ids, pares)
+    elif isinstance(valor, str):
+        m = _RE_ENLACE_RECETA.match(valor)
+        if m:
+            pares.add((int(m.group(1)), int(m.group(2))))
+    return ids, pares
+
+
+def elegir_base_recetas(origenes: Dict[str, dict], principal: str = "",
+                        pista: str = "",
+                        usos: Optional[Tuple[set, set]] = None) -> str:
+    """
+    De cuál de las bases del fichero son las recetas del proyecto.
+
+    Un fichero puede traer varias bases (se exportan todas las dadas de
+    alta), pero los widgets solo pueden apuntar a UNA: sus ids son los de la
+    base con la que trabajaba quien diseñó. Se elige la que EXPLICA esos
+    ids —la que tiene más de las recetas y de los pares receta/elemento que
+    usan los widgets—; a igualdad, la que dijo la vista al exportar
+    (`db_recetas`), y si no, la principal.
+
+    Devuelve `""` cuando no hay nada que elegir: ninguna base trae recetas,
+    o traen varias y ningún widget las usa (entonces no hay ids que
+    reescribir y se importa todo, como siempre).
+    """
+    con = [b for b, t in origenes.items()
+           if isinstance(t, dict) and t.get("recetas")]
+    if not con:
+        return ""
+    if len(con) == 1:
+        return con[0]
+    ids, pares = usos or (set(), set())
+    if not ids and not pares:
+        return ""
+
+    def puntos(base: str) -> int:
+        t = origenes[base]
+        recetas = {_entero(r.get("id")) for r in t.get("recetas") or []
+                   if isinstance(r, dict)}
+        de_quien = {_entero(e.get("id")): _entero(e.get("receta_id"))
+                    for e in t.get("receta_elementos") or []
+                    if isinstance(e, dict)}
+        return (sum(1 for i in ids if i in recetas)
+                + sum(1 for r, e in pares if de_quien.get(e) == r))
+
+    marcas = {b: puntos(b) for b in con}
+    mejor = max(marcas.values())
+    empatadas = [b for b in con if marcas[b] == mejor]
+    for preferida in (pista, principal):
+        if preferida in empatadas:
+            return preferida
+    return empatadas[0]
+
+
+def remapear_recetas(valor: Any, info: Dict[str, Any],
+                     cuenta: Optional[Dict[str, int]] = None) -> Any:
+    """
+    Reescribe los ids de receta de los widgets con los que tienen AQUÍ.
+
+      * `receta: {id}`        -> el id nuevo, y el nombre que la receta tiene
+        hoy (el que guardaba el widget es el del día que se eligió: si la
+        receta se renombró después, seguía enseñando el antiguo);
+      * `receta:<r>:<e>`      -> `receta:<r nuevo>:<e nuevo>`.
+
+    `info` es el `recetas` que devuelve `importar_datos_bd()`. Va SIEMPRE
+    por id y nunca por el nombre que guarda el widget, justo porque ese
+    nombre puede ser viejo.
+
+    Lo que no tiene id nuevo se trata según POR QUÉ no lo tiene:
+
+      * la receta o el elemento NO VENÍAN en el fichero -> ya estaba roto en
+        origen (se borró la receta y el widget se quedó con su número). Se
+        VACÍA: dejarle el número sería enlazarlo aquí a la receta que
+        casualmente lo tenga, que es el fallo que esto arregla. Queda como
+        un widget sin receta, que es lo que era. Cuenta en `sin_destino`.
+      * venían, pero NO ENTRARON en la base de aquí (le falta la tabla, se
+        omitió la fila) -> se deja como está y se cuenta en `sin_importar`.
+        Vaciarlo sería perder un enlace bueno por un problema de la base
+        que tiene arreglo; quien llama lo dice bien alto.
+
+    `cuenta` acumula `recetas`, `enlaces`, `sin_destino` y `sin_importar`.
+    """
+    if cuenta is None:
+        cuenta = {}
+    mapa_r: Dict[int, int] = info.get("mapa_recetas") or {}
+    mapa_e: Dict[int, int] = info.get("mapa_elementos") or {}
+    nombres: Dict[int, str] = info.get("nombres") or {}
+    venian_r: set = info.get("recetas_del_fichero") or set()
+    venian_e: set = info.get("elementos_del_fichero") or set()
+
+    def sumar(clave: str) -> None:
+        cuenta[clave] = cuenta.get(clave, 0) + 1
+
+    def paso(v: Any) -> Any:
+        if isinstance(v, dict):
+            salida = {}
+            for clave, dentro in v.items():
+                if clave == "receta" and isinstance(dentro, dict):
+                    rid = _entero(dentro.get("id"))
+                    if rid is None:
+                        salida[clave] = dentro
+                        continue
+                    nuevo = mapa_r.get(rid)
+                    copia = dict(dentro)
+                    if nuevo is not None:
+                        copia["id"] = nuevo
+                        if nombres.get(rid):
+                            copia["nombre"] = nombres[rid]
+                        sumar("recetas")
+                    elif rid in venian_r:
+                        sumar("sin_importar")
+                    else:
+                        copia["id"] = None
+                        sumar("sin_destino")
+                    salida[clave] = copia
+                else:
+                    salida[clave] = paso(dentro)
+            return salida
+        if isinstance(v, list):
+            return [paso(x) for x in v]
+        if isinstance(v, str):
+            m = _RE_ENLACE_RECETA.match(v)
+            if not m:
+                return v
+            rid, eid = int(m.group(1)), int(m.group(2))
+            r, e = mapa_r.get(rid), mapa_e.get(eid)
+            if r is not None and e is not None:
+                sumar("enlaces")
+                return f"receta:{r}:{e}"
+            if rid in venian_r and eid in venian_e:
+                sumar("sin_importar")
+                return v
+            sumar("sin_destino")
+            return ""
+        return v
+
+    return paso(valor)
+
+
+#: Columnas de las tablas de la base que guardan un tag (`<plc>|<tag>`).
+_COLUMNAS_DE_TAG = {
+    "alarmas_def": ("tag", "tag_reconocimiento"),
+    "receta_elementos": ("tag",),
+}
+
+
+def remapear_tags_de_filas(tablas: Dict[str, list],
+                           mapa_plc: Optional[Dict[str, str]]) -> Dict[str, list]:
+    """
+    Lo mismo que `remapear_variables()`, para las filas de la base.
+
+    Si el PLC del fichero nace aquí con otro id (ya había uno con el suyo y
+    otra dirección), los widgets se reescriben... y las reglas de alarma y
+    los elementos de receta, que guardan el mismo `<plc>|<tag>` en una
+    columna, se quedarían mirando al PLC viejo. Devuelve una copia; el
+    fichero no se toca.
+    """
+    if not mapa_plc:
+        return tablas
+    salida = dict(tablas)
+    for tabla, columnas in _COLUMNAS_DE_TAG.items():
+        filas = tablas.get(tabla)
+        if not isinstance(filas, list):
+            continue
+        nuevas = []
+        for fila in filas:
+            if not isinstance(fila, dict):
+                nuevas.append(fila)
+                continue
+            copia = fila
+            for col in columnas:
+                v = fila.get(col)
+                if isinstance(v, str) and "|" in v:
+                    plc, _, tag = v.partition("|")
+                    if plc in mapa_plc:
+                        if copia is fila:
+                            copia = dict(fila)
+                        copia[col] = f"{mapa_plc[plc]}|{tag}"
+            nuevas.append(copia)
+        salida[tabla] = nuevas
+    return salida
+
+
+async def _elementos_de_aqui_que_no_vienen(
+        driver, prefijo: str, tablas: Dict[str, list],
+        mapa_recetas: Dict[int, int], mapa_elementos: Dict[int, int],
+) -> List[dict]:
+    """
+    Recetas que YA estaban aquí y tienen elementos que el fichero no trae.
+
+    Importar fusiona: una receta con el mismo nombre se reutiliza tal como
+    está aquí, y sus elementos de más no se tocan (pueden tener valores
+    guardados en Data records). Lo que sí se puede hacer es DECIRLO: si en
+    el proyecto de origen se quitó o se renombró un elemento, aquí seguiría
+    el viejo sin que nadie lo supiera. Devuelve
+    `[{receta, elementos: [nombres]}]`; nunca lanza.
+    """
+    from app.db.sql_driver import _nombre_seguro, _prefijo_seguro
+    salida: List[dict] = []
+    if not mapa_recetas:
+        return salida
+    try:
+        tabla = _nombre_seguro(f"{_prefijo_seguro(prefijo)}receta_elementos")
+        nombres = {_entero(r.get("id")): str(r.get("nombre") or "")
+                   for r in tablas.get("recetas") or []
+                   if isinstance(r, dict)}
+        del_fichero = set(mapa_elementos.values())
+        for viejo, nuevo in mapa_recetas.items():
+            r = await driver.query(
+                f"SELECT id, nombre FROM {tabla} WHERE receta_id = :r",
+                {"r": int(nuevo)}, limite=5000)
+            sobran = [str(f.get("nombre") or f.get("id"))
+                      for f in r.filas
+                      if _entero(f.get("id")) not in del_fichero]
+            if sobran:
+                salida.append({"receta": nombres.get(viejo) or f"#{nuevo}",
+                               "elementos": sobran})
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("No se pudo comparar los elementos de receta de aquí "
+                       "con los del fichero: %s", exc)
+    return salida
+
+
+async def _recetas_de_aqui_que_no_vienen(driver, prefijo: str,
+                                         mapa_recetas: Dict[int, int]) -> List[str]:
+    """
+    Nombres de las recetas que hay en la base de aquí y el fichero no trae.
+
+    Puede ser lo más normal del mundo (son de otro proyecto) o puede ser lo
+    que queda de una versión anterior de ESTE: una receta que en origen se
+    renombró o se borró sigue aquí con su nombre viejo, porque importar
+    nunca borra. No se toca; se dice, para que quien importa pueda mirarlo.
+    Nunca lanza.
+    """
+    from app.db.sql_driver import _nombre_seguro, _prefijo_seguro
+    if not mapa_recetas:
+        return []
+    try:
+        tabla = _nombre_seguro(f"{_prefijo_seguro(prefijo)}recetas")
+        r = await driver.query(f"SELECT id, nombre FROM {tabla}", {},
+                               limite=5000)
+        del_fichero = set(mapa_recetas.values())
+        return sorted(str(f.get("nombre") or f"#{f.get('id')}")
+                      for f in r.filas
+                      if _entero(f.get("id")) not in del_fichero)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("No se pudo comparar las recetas de aquí con las del "
+                       "fichero: %s", exc)
+        return []
+
+
+async def importar_datos_bd(crud, db_manager, settings, datos: dict,
+                            usos: Optional[Tuple[set, set]] = None,
+                            mapa_plc: Optional[Dict[str, str]] = None) -> dict:
     """
     Mete las alarmas y recetas del fichero en la base del HMI de AQUÍ (la
     de `PLC_AUTH_DB_ID`, o la primera). Devuelve el informe de la
     migración, o `{"ok": False, "mensaje": ...}` sin tumbar la importación.
+
+    `usos` es lo que devuelve `referencias_receta()` sobre las pantallas del
+    fichero: dice qué recetas usa el proyecto, y con eso se decide de cuál
+    de las bases del fichero salen (ver `elegir_base_recetas`). `mapa_plc`,
+    los ids de PLC que cambiaron al importar.
+
+    El resultado trae además `recetas`, para reescribir los widgets:
+
+        base            de qué base del fichero se tomaron (`""` = ninguna)
+        mapa_recetas    {id del fichero: id de aquí}
+        mapa_elementos  ídem, de los elementos
+        nombres         {id del fichero: nombre actual de la receta}
+        recetas_del_fichero / elementos_del_fichero
+                        los ids que venían, entraran o no
+        no_importadas   bases del fichero cuyas recetas NO se trajeron
+        sobrantes       recetas de aquí con elementos que el fichero no trae
+        solo_aqui       recetas de la base de aquí que el fichero no trae
+
+    y `esquema_pendiente`: las columnas que a la base de aquí le siguen
+    faltando porque no se pudieron añadir (ver `columnas_pendientes`).
     """
+    sin_recetas = {"base": "", "mapa_recetas": {}, "mapa_elementos": {},
+                   "nombres": {}, "recetas_del_fichero": set(),
+                   "elementos_del_fichero": set(),
+                   "no_importadas": [], "sobrantes": [], "solo_aqui": []}
     vacio = {"ok": True, "totales": {"insertadas": 0, "reutilizadas": 0,
-                                     "omitidas": 0}, "tablas": []}
+                                     "omitidas": 0}, "tablas": [],
+             "recetas": dict(sin_recetas), "esquema_pendiente": []}
     if crud is None or db_manager is None or not isinstance(datos, dict):
         return vacio
     # Ficheros nuevos traen `bases` (una entrada por base de origen); los
@@ -976,6 +1319,30 @@ async def importar_datos_bd(crud, db_manager, settings, datos: dict) -> dict:
         origenes = {str(datos.get("db_id") or "origen"): datos["tablas"]}
     if not origenes:
         return vacio
+
+    # LAS RECETAS SALEN DE UNA SOLA BASE: la que usan los widgets. Mezclar
+    # las de todas metería aquí recetas que el proyecto no usa —una base
+    # antigua que sigue dada de alta en el equipo de origen—, y en las que
+    # se llamen igual, los elementos de la copia vieja.
+    principal = str(datos.get("db_id") or "")
+    elegida = elegir_base_recetas(origenes, principal,
+                                  str(datos.get("db_recetas") or ""), usos)
+    orden = ([elegida] if elegida else []) + [b for b in origenes if b != elegida]
+    info_recetas = dict(sin_recetas)
+    info_recetas["base"] = elegida
+    info_recetas["no_importadas"] = []
+    if elegida:
+        # Lo que VENÍA, se sepa ya: si la importación de abajo falla, los
+        # widgets que apuntan a estas recetas no se vacían (ver
+        # `remapear_recetas`).
+        t0 = origenes[elegida]
+        info_recetas["recetas_del_fichero"] = {
+            _entero(r.get("id")) for r in t0.get("recetas") or []
+            if isinstance(r, dict)} - {None}
+        info_recetas["elementos_del_fichero"] = {
+            _entero(e.get("id")) for e in t0.get("receta_elementos") or []
+            if isinstance(e, dict)} - {None}
+
     from app.db import migracion_datos
     try:
         db_id = crud._db_id(None)
@@ -984,9 +1351,12 @@ async def importar_datos_bd(crud, db_manager, settings, datos: dict) -> dict:
                    getattr(settings, "auth_tabla_prefijo", "") or "")
         # Si a la base de aquí le falta alguna tabla del HMI (una SQLite
         # recién creada, una base a medio provisionar), se crea: es lo que
-        # evita el «La tabla receta_registros no existe» al importar.
+        # evita el «La tabla receta_registros no existe» al importar. Y las
+        # columnas que le falten a las que ya tiene (la papelera de alarmas).
+        pendiente: List[dict] = []
         try:
-            await db_manager.asegurar_esquema(db_id, prefijo)
+            r_esquema = await db_manager.asegurar_esquema(db_id, prefijo)
+            pendiente = list(r_esquema.get("pendiente") or [])
             if hasattr(crud, "invalidar_columnas"):
                 crud.invalidar_columnas()
         except Exception as exc:  # noqa: BLE001
@@ -994,11 +1364,37 @@ async def importar_datos_bd(crud, db_manager, settings, datos: dict) -> dict:
                            db_id, exc)
         total = {"insertadas": 0, "reutilizadas": 0, "omitidas": 0}
         por_tabla: Dict[str, dict] = {}
-        for origen_id, tablas in origenes.items():
+        for origen_id in orden:
+            tablas = origenes[origen_id]
+            if elegida and origen_id != elegida:
+                if any(tablas.get(t) for t in TABLAS_RECETA):
+                    info_recetas["no_importadas"].append(origen_id)
+                tablas = {k: v for k, v in tablas.items()
+                          if k not in TABLAS_RECETA}
+                if not any(tablas.values()):
+                    continue
+            tablas = remapear_tags_de_filas(tablas, mapa_plc)
             informe = await migracion_datos.importar_filas(
                 driver, tablas, prefijo, "fusionar",
                 origen={"db_id": origen_id, "desde": "proyecto"},
-                usuarios="tal_cual")
+                usuarios="tal_cual", devolver_mapas=True)
+            if origen_id == elegida:
+                mapas = informe.get("mapas") or {}
+                info_recetas["mapa_recetas"] = dict(mapas.get("recetas") or {})
+                info_recetas["mapa_elementos"] = dict(
+                    mapas.get("receta_elementos") or {})
+                info_recetas["nombres"] = {
+                    _entero(r.get("id")): str(r.get("nombre") or "")
+                    for r in tablas.get("recetas") or []
+                    if isinstance(r, dict) and _entero(r.get("id"))}
+                info_recetas["sobrantes"] = \
+                    await _elementos_de_aqui_que_no_vienen(
+                        driver, prefijo, tablas,
+                        info_recetas["mapa_recetas"],
+                        info_recetas["mapa_elementos"])
+                info_recetas["solo_aqui"] = \
+                    await _recetas_de_aqui_que_no_vienen(
+                        driver, prefijo, info_recetas["mapa_recetas"])
             for k in total:
                 total[k] += int(informe.get("totales", {}).get(k, 0))
             for t in informe.get("tablas", []):
@@ -1012,13 +1408,16 @@ async def importar_datos_bd(crud, db_manager, settings, datos: dict) -> dict:
                         acc["avisos"].append(a)
         return {"ok": True, "db_id": db_id, "totales": total,
                 "tablas": list(por_tabla.values()),
+                "recetas": info_recetas,
+                "esquema_pendiente": pendiente,
                 "mensaje": f"{total['insertadas']} fila(s) nuevas, "
                            f"{total['reutilizadas']} ya existían."}
     except Exception as exc:  # noqa: BLE001
         logger.exception("No se pudieron importar alarmas/recetas")
         return {"ok": False, "mensaje": str(exc),
                 "totales": {"insertadas": 0, "reutilizadas": 0, "omitidas": 0},
-                "tablas": []}
+                "tablas": [], "recetas": info_recetas,
+                "esquema_pendiente": []}
 
 
 # ====================================================================== #

@@ -320,6 +320,15 @@ export async function me(): Promise<{
   auth_requerida?: boolean;
   /** `true` si esta pantalla es un visor (otra IP). Lo decide el servidor. */
   es_visor?: boolean;
+  /**
+   * Lo que esta cuenta puede hacer EN EL RUNTIME (Cuentas → Permisos en el
+   * runtime). Lo guarda y lo pregunta `services/permisosRuntime.ts`.
+   */
+  runtime?: {
+    acciones: Record<string, boolean>;
+    widgets: Record<string, Record<string, 'oculto' | 'bloqueado'>>;
+    revision?: number;
+  } | null;
 }> {
   return fetchAuth('/auth/me');
 }

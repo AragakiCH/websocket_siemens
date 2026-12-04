@@ -51,6 +51,7 @@ import {
 } from '../flows/api';
 import { PanelDiagnostico } from './PanelDiagnostico';
 import { CrearBaseDatos } from './CrearBaseDatos';
+import { PonerBaseAlDia } from './PonerBaseAlDia';
 
 const NUEVA: Record<string, any> = {
   db_id: '',
@@ -93,6 +94,8 @@ export function PanelBasesDatos({
   // Estado por fila: qué se está probando y qué se está confirmando borrar.
   const [probando, setProbando] = useState('');
   const [migrando, setMigrando] = useState('');
+  // La conexión a la que le faltan columnas que el HMI no pudo añadir.
+  const [sinAlDia, setSinAlDia] = useState('');
   const [resultado, setResultado] = useState<Record<string, string>>({});
   const [diagFila, setDiagFila] = useState<Record<string, Diagnostico | undefined>>({});
   const [confirmar, setConfirmar] = useState('');
@@ -174,6 +177,9 @@ export function PanelBasesDatos({
       const r = await actualizarEsquema(dbId);
       setResultado((x) => ({ ...x, [dbId]: r?.mensaje ?? 'Esquema al día.' }));
       setDiagFila((x) => ({ ...x, [dbId]: undefined }));
+      // Quedan columnas que el usuario del HMI no puede añadir: se ofrece
+      // hacerlo ahora con una cuenta de administrador de la base.
+      if ((r?.pendiente ?? []).length > 0) setSinAlDia(dbId);
     } catch (e: any) {
       setResultado((x) => ({ ...x, [dbId]: e?.message ?? 'Falló.' }));
       setDiagFila((x) => ({ ...x, [dbId]: e?.diagnostico }));
@@ -605,6 +611,17 @@ export function PanelBasesDatos({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {sinAlDia && (
+        <PonerBaseAlDia
+          dbId={sinAlDia}
+          onCerrar={() => setSinAlDia('')}
+          onHecho={() => {
+            setResultado((x) => ({ ...x, [sinAlDia]: 'Esquema al día.' }));
+            void recargar();
+          }}
+        />
+      )}
     </div>
   );
 }
