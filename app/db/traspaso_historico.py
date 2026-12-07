@@ -510,6 +510,25 @@ class TraspasoHistorico:
             if getattr(copia, "ids_distintos", False):
                 ids_cambiados.add(copia.nombre)
 
+    async def _ultimas_filas(self, plan: List["_Copia"],
+                             d_origen=None, d_destino=None) -> None:
+        """
+        Lo que se guardó en las tablas de histórico en el último instante,
+        justo al cambiar de base o de conexión los grupos.
+
+        Una tabla que estaba VACÍA no llegó a prepararse (no había por dónde
+        empezar): se prepara aquí, por si en ese rato entró algo.
+        """
+        for copia in plan:
+            if not isinstance(copia, _CopiaGrande) or copia.info["estado"] == "omitida":
+                continue
+            if d_origen is not None:
+                copia.o, copia.d = d_origen, d_destino
+            self._estado["fase"] = f"Últimas filas de {copia.nombre}…"
+            if not copia.preparada and not await copia.preparar():
+                continue
+            await copia.copiar()
+
     async def _correr(self, origen: str, destino: str, mover_grupos: bool,
                       cambiar: bool, admin_usuario: str, admin_password: str,
                       firma_destino: str, firma_origen: str) -> None:
@@ -557,11 +576,7 @@ class TraspasoHistorico:
                     try:
                         d_viejo = await self._db._driver_de(cambio["anterior_id"])
                         d_nuevo = await self._db._driver_de(cambio["activa_id"])
-                        for copia in plan:
-                            if isinstance(copia, _CopiaGrande) and copia.info["estado"] != "omitida":
-                                copia.o, copia.d = d_viejo, d_nuevo
-                                e["fase"] = f"Últimas filas de {copia.nombre}…"
-                                await copia.copiar()
+                        await self._ultimas_filas(plan, d_viejo, d_nuevo)
                     except Exception as exc:  # noqa: BLE001
                         # El cambio YA está hecho y lo copiado está bien: que
                         # este repaso final falle no lo convierte en un error.
@@ -573,10 +588,7 @@ class TraspasoHistorico:
                            if isinstance(c, _CopiaGrande) and c.info["estado"] != "omitida"]
                 e["grupos_movidos"] = self._hist.mover_grupos(origen, destino, grandes)
                 await asyncio.sleep(1.5)
-                for copia in plan:
-                    if isinstance(copia, _CopiaGrande) and copia.info["estado"] != "omitida":
-                        e["fase"] = f"Últimas filas de {copia.nombre}…"
-                        await copia.copiar()
+                await self._ultimas_filas(plan)
 
             if self._parar:
                 e["estado"] = "cancelado"
@@ -1007,11 +1019,14 @@ class _CopiaGrande(_Copia):
         id_min = await self._extremo(self.o, False)
         id_max = await self._extremo(self.o, True)
         if id_min is None:
+            # NO queda preparada: no hay nada que copiar AHORA, pero el
+            # historizador puede empezar a guardar en ella mientras se copia
+            # lo demás. La siguiente pasada vuelve a mirar.
             self.info.update(estado="hecha", aviso="vacía en el origen",
                              id_min=0, id_max=0, ultimo_id=0)
-            self.preparada = True
+            self.preparada = False
             return False
-        self.info.update(id_min=id_min, id_max=id_max)
+        self.info.update(id_min=id_min, id_max=id_max, aviso="")
         lista = ", ".join(self.cols_o)
         self.sql_leer = self.o.sql_primeras(
             lista, f"FROM {self.tabla} WHERE id > :desde ORDER BY id", LOTE)

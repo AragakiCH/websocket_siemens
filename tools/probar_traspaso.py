@@ -187,6 +187,9 @@ def sembrar_resto(db: str) -> None:
       valor_num DOUBLE PRECISION, valor_texto TEXT, tipo VARCHAR(40));
     INSERT INTO hist_linea2 (ts, plc_id, programa, tag, valor_num, tipo) VALUES
       ('{t}', 'PLC_2', 'DB9', 'DB9.caudal', 3.5, 'Float'), ('{t}', 'PLC_2', 'DB9', 'DB9.rpm', 1450, 'Int');
+    CREATE TABLE hist_vacia (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, ts_local TEXT,
+      plc_id VARCHAR(120) NOT NULL, programa VARCHAR(200), tag VARCHAR(400) NOT NULL,
+      valor_num DOUBLE PRECISION, valor_texto TEXT, tipo VARCHAR(40));
     CREATE TABLE turnos (codigo INTEGER PRIMARY KEY, nombre VARCHAR(60) NOT NULL, jefe TEXT, horas REAL);
     INSERT INTO turnos VALUES (10, 'Mañana', 'Rosa', 8), (20, 'Tarde', 'Iñaki', 7.5), (35, 'Noche', NULL, 9);
     CREATE TABLE "Notas Sueltas" (texto TEXT, valor REAL);
@@ -232,7 +235,8 @@ def pruebas() -> int:
     api("POST", "/db", {"db_id": "propia", "motor": "sqlite", "base_datos": propia})
 
     for gid, tabla, tags in (("proceso", "plc_prg", ["PLC_1|" + t for t in TAGS]),
-                             ("linea2", "hist_linea2", ["PLC_2|DB9.caudal"])):
+                             ("linea2", "hist_linea2", ["PLC_2|DB9.caudal"]),
+                             ("sin_datos", "hist_vacia", ["PLC_2|DB9.rpm"])):
         s, r = api("POST", "/historian", {"grupo_id": gid, "db_id": "local", "tabla": tabla,
                                           "activo": False, "tags": tags})
         assert s == 200 and r.get("ok"), (s, r)
@@ -241,7 +245,7 @@ def pruebas() -> int:
     sembrar(origen, 0, mitad)
     sembrar_resto(origen)
     AJENAS = ["turnos", "Notas Sueltas"]
-    TODAS = TABLAS_HMI + ["hist_linea2"] + AJENAS
+    TODAS = TABLAS_HMI + ["hist_linea2", "hist_vacia"] + AJENAS
 
     def foto(db):
         return {t: contenido(db, t) for t in TODAS}
@@ -298,7 +302,7 @@ def pruebas() -> int:
     ck("se para al pedirlo, con parte del histórico copiada",
        r.get("estado") == "cancelado" and 5000 <= copiadas_1 < n_hist, f"{r.get('estado')} {copiadas_1}")
     ck("las tablas las ha creado la copia, todas",
-       set(TABLAS_HMI + ["hist_linea2"]) <= set(tablas_de(destino)), str(tablas_de(destino)))
+       set(TABLAS_HMI + ["hist_linea2", "hist_vacia"]) <= set(tablas_de(destino)), str(tablas_de(destino)))
     a_medias = contenido(destino)
     ck("lo copiado es exactamente el principio del origen, con sus mismos id",
        len(a_medias) == copiadas_1
@@ -323,6 +327,9 @@ def pruebas() -> int:
        and sorted(f["id"] for f in ahora["receta_valores"]) == [100, 101, 205])
     ck("la tabla del otro grupo del historizador también",
        ahora["hist_linea2"] == antes["hist_linea2"] and len(ahora["hist_linea2"]) == 2)
+    ck("una tabla de histórico VACÍA: se crea, y se da por hecha sin fallar",
+       ahora["hist_vacia"] == [] and tabla(r, "hist_vacia").get("estado") == "hecha"
+       and "vacía" in tabla(r, "hist_vacia").get("aviso", ""), str(tabla(r, "hist_vacia")))
     ck("una tabla que no es del programa (con clave): creada y copiada",
        ahora["turnos"] == antes["turnos"] and tabla(r, "turnos").get("clase") == "otra",
        str(ahora["turnos"])[:200])
@@ -358,6 +365,9 @@ def pruebas() -> int:
        and tabla(r, "plc_prg").get("copiadas") == len(todo["plc_prg"]) - n_hist
        and tabla(r, "recetas").get("copiadas") == 1,
        f"{r.get('estado')} {r.get('error')} plc_prg {tabla(r, 'plc_prg').get('copiadas')} recetas {tabla(r, 'recetas').get('copiadas')}")
+    ck("la tabla de histórico vacía no estorba al cambiar de base",
+       tabla(r, "hist_vacia").get("estado") == "hecha" and not r.get("error"),
+       f"{tabla(r, 'hist_vacia')} {r.get('error')}")
     ck("la base nueva tiene ahora todo: lo añadido y lo que se cambió",
        foto(destino) == todo,
        str([t for t in TODAS if contenido(destino, t) != todo[t]]))
@@ -372,7 +382,8 @@ def pruebas() -> int:
     ck("«local» sigue siendo la primera (la de por defecto)", lista and lista[0]["db_id"] == "local")
     s, g = api("GET", "/historian")
     ck("los grupos del historizador no han cambiado de conexión",
-       {x["grupo_id"]: x["db_id"] for x in g["grupos"]} == {"proceso": "local", "linea2": "local"},
+       {x["grupo_id"]: x["db_id"] for x in g["grupos"]}
+       == {"proceso": "local", "linea2": "local", "sin_datos": "local"},
        str([(x["grupo_id"], x["db_id"]) for x in g["grupos"]]))
     ck("el gráfico de tendencia lee de la nueva lo mismo que leía de la anterior",
        bool(del_origen) and tendencia() == del_origen)
@@ -402,7 +413,8 @@ def pruebas() -> int:
        r.get("ok") is False and r.get("codigo") == "destino_activo", str(r)[:200])
     r = traspasar("local", "tercera", mover_grupos=True)
     ck("de la nueva a una tercera, moviendo solo el histórico: termina",
-       r.get("estado") == "terminado" and sorted(r.get("grupos_movidos") or []) == ["linea2", "proceso"],
+       r.get("estado") == "terminado"
+       and sorted(r.get("grupos_movidos") or []) == ["linea2", "proceso", "sin_datos"],
        f"{r.get('estado')} {r.get('error')} {r.get('grupos_movidos')}")
     ck("…con las tablas creadas y el histórico entero",
        len(contenido(tercera) or []) == len(todo["plc_prg"])
