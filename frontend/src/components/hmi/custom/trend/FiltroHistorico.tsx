@@ -21,8 +21,22 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { TemaGrafico } from './paleta';
-import { RANGOS, aInstanteUtc, aValorLocal } from './historico';
-import { listarGrupos, type GrupoHistorico } from '../../../../services/historicoApi';
+import {
+  AYUDA_PUNTOS,
+  RANGOS,
+  aInstanteUtc,
+  aValorLocal,
+  mensajeRangoExcesivo,
+  nombreZonaTabla,
+  textoDias,
+  ventanaEnTabla,
+} from './historico';
+import {
+  ajustesHistorico,
+  listarGrupos,
+  type AjustesHistorico,
+  type GrupoHistorico,
+} from '../../../../services/historicoApi';
 
 /** El filtro aplicado, tal como se guarda en la sesión. */
 export interface FiltroTrend {
@@ -105,12 +119,19 @@ export function ModalFiltroHistorico({
   const [desdeLocal, setDesdeLocal] = useState(inicial?.desdeLocal || aValorLocal(ahora - 3600_000));
   const [hastaLocal, setHastaLocal] = useState(inicial?.hastaLocal || aValorLocal(ahora));
   const [limite, setLimite] = useState(inicial?.limite || limitePorDefecto || 1000);
+  // En qué hora guarda la tabla y cuánto rango admite: lo dice el servidor
+  // con la lista de grupos. Hasta entonces valen los de la última vez.
+  const [ajustes, setAjustes] = useState<AjustesHistorico>(ajustesHistorico());
 
   useEffect(() => {
     let vivo = true;
     listarGrupos()
       // Solo para ENSEÑAR el grupo (nombre, si está pausado, qué cubre).
-      .then((l) => vivo && setGrupos(l))
+      .then((l) => {
+        if (!vivo) return;
+        setGrupos(l);
+        setAjustes(ajustesHistorico());
+      })
       .catch((e: any) => vivo && setErrorGrupos(e?.message ?? 'No se pudieron leer los grupos.'));
     return () => {
       vivo = false;
@@ -152,6 +173,8 @@ export function ModalFiltroHistorico({
     ? 'Pon la fecha y hora de inicio y de fin.'
     : Date.parse(ventana.desde) >= Date.parse(ventana.hasta)
     ? '«Desde» tiene que ser antes que «Hasta».'
+    : Date.parse(ventana.hasta) - Date.parse(ventana.desde) > ajustes.maxDias * 86_400_000 + 60_000
+    ? mensajeRangoExcesivo(ajustes.maxDias)
     : grupo && cubre.length === 0
     ? 'El historizador no graba ninguna de las variables de este trend.'
     : '';
@@ -195,7 +218,6 @@ export function ModalFiltroHistorico({
     cursor: apagado ? 'not-allowed' : 'pointer',
     opacity: apagado ? 0.5 : 1,
   });
-  const utc = (iso: string) => (iso ? iso.slice(0, 19).replace('T', ' ') : '—');
 
   return createPortal(
     <div
@@ -271,7 +293,18 @@ export function ModalFiltroHistorico({
           </div>
         )}
 
+        {rango === 'personalizado' && (
+          <p style={{ margin: '5px 0 0', fontSize: 11, lineHeight: 1.45, color: tema.tintaSuave }}>
+            Como mucho {textoDias(ajustes.maxDias)} entre una fecha y la otra.
+          </p>
+        )}
+
+        {/* EL RANGO, TAL COMO ESTÁ EN LA TABLA. Con la tabla en la hora de la
+            planta (lo normal) es lo mismo que se ha tecleado arriba y que
+            luego sale en la barra del gráfico. Solo se aparta si la base se
+            guarda en UTC, y entonces lo dice. */}
         <div
+          data-rango-en-tabla
           style={{
             marginTop: 10,
             padding: '7px 10px',
@@ -282,7 +315,8 @@ export function ModalFiltroHistorico({
             color: tema.tintaSuave,
           }}
         >
-          En la tabla (UTC): {utc(ventana.desde)} → {utc(ventana.hasta)}
+          Se buscará en la tabla ({nombreZonaTabla(ajustes.zonaTabla)}):{' '}
+          {ventanaEnTabla(ventana.desde, ventana.hasta, ajustes.zonaTabla) || '—'}
         </div>
 
         <label style={rotulo}>
@@ -295,6 +329,12 @@ export function ModalFiltroHistorico({
               </option>
             ))}
           </select>
+          <span
+            data-ayuda-puntos
+            style={{ display: 'block', marginTop: 5, fontSize: 11, fontWeight: 400, lineHeight: 1.45, color: tema.tintaSuave }}
+          >
+            {AYUDA_PUNTOS}
+          </span>
         </label>
 
         {problema && (grupos !== null || !grupoId) && (

@@ -91,6 +91,7 @@ export function Regla({ pos, instante, filas, tema, fuerte, tam }: Props) {
       />
 
       <div
+        data-trend-regla
         style={{
           position: 'absolute',
           left: Math.max(2, izquierda),

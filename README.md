@@ -253,6 +253,16 @@ pantallas —crear o cargar recetas, escribir en un campo, abrir un faceplate,
 ver un widget concreto—. Se decide en Cuentas, por categoría y por cuenta,
 no widget a widget: [`docs/PERMISOS_RUNTIME.md`](docs/PERMISOS_RUNTIME.md).
 
+**Tendencias con el histórico grande:** cómo carga el gráfico un rango de
+meses con cientos de millones de filas guardadas, qué es «Puntos por
+serie», el tope de seis meses y cuánto ocupa el histórico en la base:
+[`docs/TENDENCIAS_HISTORICO.md`](docs/TENDENCIAS_HISTORICO.md).
+
+**Pasar el histórico a PostgreSQL:** cuando SQL Server Express se queda sin
+sitio, cómo copiar el histórico a otra base desde Configuración, sin borrar
+nada y sin parar la planta:
+[`docs/PASAR_HISTORICO_A_POSTGRESQL.md`](docs/PASAR_HISTORICO_A_POSTGRESQL.md).
+
 **Llevar un proyecto a otro equipo:** qué viaja en el fichero, por qué las
 recetas de los widgets siguen siendo las suyas al importar y cómo se pone al
 día la base de datos: [`docs/PROYECTOS.md`](docs/PROYECTOS.md).

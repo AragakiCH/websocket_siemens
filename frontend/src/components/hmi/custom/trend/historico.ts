@@ -46,7 +46,12 @@
 //   * Antes del primer valor conocido, la serie queda vacía.
 // =========================================================================
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { leerHistorico, type FilaHistorico } from '../../../../services/historicoApi';
+import {
+  ajustesHistorico,
+  leerTendencia,
+  type ModoSerie,
+  type SerieTendencia,
+} from '../../../../services/historicoApi';
 import { partirId } from '../../../../services/escrituraApi';
 
 /**
@@ -94,7 +99,29 @@ export interface DatosHistoricos {
   vacias: string[];
   /** Solo cuando NO llegó ni un punto: dónde sí hay datos de cada tag. */
   pistas: Pista[];
+  /**
+   * Cómo salieron los puntos: el modo MÁS resumido de todas las series
+   * (`muestreado` > `resumido` > `completo`). El gráfico lo dice en la barra,
+   * para que nadie tome un resumen de seis meses por el dato segundo a segundo.
+   */
+  modo: ModoSerie;
+  /** Lo que tardó el servidor en reunir las series, en ms. */
+  msServidor: number;
   recargar: () => void;
+}
+
+const PESO_MODO: Record<ModoSerie, number> = { completo: 0, resumido: 1, muestreado: 2 };
+
+/** «6 meses» mejor que «186 días», cuando sale redondo. */
+export function textoDias(dias: number): string {
+  const meses = Math.round(dias / 30.5);
+  if (dias >= 28 && Math.abs(dias - meses * 30.5) <= 4) return meses === 1 ? '1 mes' : `${meses} meses`;
+  return dias === 1 ? '1 día' : `${dias} días`;
+}
+
+/** El aviso de rango demasiado largo, igual en el modal, el Inspector y el gráfico. */
+export function mensajeRangoExcesivo(maxDias: number): string {
+  return `El rango máximo es de ${textoDias(maxDias)}. Acorta el rango y vuelve a filtrar.`;
 }
 
 const VACIO: any = [[]];
@@ -188,6 +215,8 @@ export function useHistorico(
     truncado: false,
     vacias: [],
     pistas: [],
+    modo: 'completo',
+    msServidor: 0,
   });
 
   // Sube al pulsar «recargar». Es lo único que vuelve a pedir los datos sin
@@ -215,141 +244,138 @@ export function useHistorico(
         truncado: false,
         vacias: [],
         pistas: [],
+        modo: 'completo',
+        msServidor: 0,
       });
       return;
     }
 
     const mio = ++turno.current;
-    setEstado((p) => ({ ...p, cargando: true, error: '' }));
     const desdeSeg = desde ? aSegundos(desde) : null;
-
-    // El valor que tenía cada tag JUSTO ANTES del rango (su última fila hasta
-    // «desde»). Si falla, no pasa nada: la serie empieza en su primer cambio.
-    const previos = desde
-      ? Promise.all(
-          ids.map((id) =>
-            leerHistorico(grupoId, { tag: partirId(id).tag, hasta: desde, limite: 1 })
-              .then((r) => {
-                const f = (r?.filas ?? [])[0];
-                const t = f ? aSegundos(f.ts) : null;
-                return f && t !== null && typeof f.valor_num === 'number' ? f.valor_num : null;
-              })
-              .catch(() => null)
-          )
-        )
-      : Promise.resolve(ids.map(() => null as number | null));
-
-    // UNA LLAMADA POR SERIE. El porqué está en `historicoApi.ts`: el límite del
-    // endpoint es por CONSULTA, no por tag, así que pedirlas juntas repartiría
-    // los puntos entre todas y recortaría el principio del rango en silencio.
-    Promise.all(
-      ids.map((id) =>
-        leerHistorico(grupoId, {
-          tag: partirId(id).tag,
-          desde: desde || undefined,
-          hasta: hasta || undefined,
-          limite: limitePorSerie,
-        }).catch((e: any) => ({
-          ok: false,
-          mensaje: e?.message ?? 'Error leyendo el histórico.',
-        }))
-      )
-    ).then(async (respuestas) => {
-      if (turno.current !== mio) return;
-      const valoresPrevios = await previos;
-      if (turno.current !== mio) return;
-
-      const falló = respuestas.find((r) => r && r.ok === false);
-      if (falló) {
-        setCrudo(null);
-        setEstado({
-          datos: VACIO,
-          rango: null,
-          puntos: 0,
-          cargando: false,
-          error: falló.mensaje ?? 'No se pudo leer el histórico.',
-          truncado: false,
-          vacias: [],
-          pistas: [],
-        });
-        return;
-      }
-
-      // ── Union de instantes ──────────────────────────────────────
-      //
-      // Un Map por serie (ts -> valor) y un Set con todos los ts. El Set evita
-      // el O(n²) de buscar cada instante en un array, que con 4 series de 1000
-      // puntos serían cuatro millones de comparaciones por recarga.
-      const series: [number, number][][] = [];
-      const reales = new Set<number>();
-      const vacias: string[] = [];
-      let truncado = false;
-
-      respuestas.forEach((r, i) => {
-        const puntosSerie: [number, number][] = [];
-        const filas: FilaHistorico[] = (r as any).filas ?? [];
-        if ((r as any).truncado) truncado = true;
-        // El valor de antes del rango, en el borde izquierdo. NO si la serie
-        // llegó recortada por el límite de puntos: faltaría el tramo del
-        // principio y el valor previo se estiraría sobre él como si no hubiera
-        // cambiado.
-        const previo = (r as any).truncado ? null : valoresPrevios[i];
-        if (previo != null && desdeSeg != null) puntosSerie.push([desdeSeg, previo]);
-        for (const f of filas) {
-          const t = aSegundos(f.ts);
-          if (t === null) continue;
-          // `valor_num` es null en tags de texto: se descarta el punto en vez
-          // de meter un 0 que dibujaría una línea plana que nunca existió.
-          const v = typeof f.valor_num === 'number' ? f.valor_num : null;
-          if (v === null) continue;
-          puntosSerie.push([t, v]);
-          reales.add(t);
-        }
-        // El backend devuelve `ts DESC`: se ordena ASCENDENTE para uPlot.
-        puntosSerie.sort((a, b) => a[0] - b[0]);
-        if (puntosSerie.length === 0) vacias.push(partirId(ids[i]).tag || ids[i]);
-        series.push(puntosSerie);
-      });
-
-      const nuevo: Crudo = { series, desdeSeg };
-      setCrudo(nuevo);
-      const tiempos = Array.from(reales).sort((a, b) => a - b);
-      const hayAlgo = series.some((s) => s.length > 0);
-
+    const hastaSeg = hasta ? aSegundos(hasta) : null;
+    const sinDatos = (error: string) => {
+      setCrudo(null);
       setEstado({
-        // Los datos de verdad los arma `armar()` abajo (depende de `finSeg`).
         datos: VACIO,
-        rango: tiempos.length ? [tiempos[0], tiempos[tiempos.length - 1]] : null,
-        puntos: hayAlgo ? 1 : 0,
+        rango: null,
+        puntos: 0,
         cargando: false,
-        error: '',
-        truncado,
-        vacias,
+        error,
+        truncado: false,
+        vacias: [],
         pistas: [],
+        modo: 'completo',
+        msServidor: 0,
+      });
+    };
+
+    // Sin las dos fechas no hay rango que pedir (pasa en el Inspector, con
+    // «Entre dos fechas» a medio rellenar): no es un error, es que falta.
+    if (desdeSeg == null || hastaSeg == null) {
+      sinDatos('');
+      return;
+    }
+    // EL TOPE DE RANGO SE COMPRUEBA ANTES DE PEDIR. El servidor lo rechaza
+    // igual, pero así el aviso sale al instante y sin gastar una consulta.
+    const maxDias = ajustesHistorico().maxDias;
+    if (hastaSeg - desdeSeg > maxDias * 86400 + 60) {
+      sinDatos(mensajeRangoExcesivo(maxDias));
+      return;
+    }
+
+    setEstado((p) => ({ ...p, cargando: true, error: '' }));
+
+    // UNA PETICIÓN PARA TODO EL GRÁFICO. El servidor reparte los puntos por
+    // el rango entero y trae también el valor anterior al rango de cada
+    // variable (ver `leerTendencia`). Antes eran dos peticiones por serie.
+    //
+    // Si el rango cambia antes de que llegue, se CANCELA: una consulta que
+    // ya no va a pintarse no tiene por qué seguir ocupando la base.
+    const corte = new AbortController();
+    const tags = ids.map((id) => partirId(id).tag);
+
+    leerTendencia(
+      grupoId,
+      { tags: tags.filter(Boolean), desde, hasta, puntos: limitePorSerie },
+      corte.signal
+    )
+      .then((r) => {
+        if (turno.current !== mio) return;
+        if (!r || r.ok === false) {
+          sinDatos(
+            r?.codigo === 'rango_excesivo'
+              ? mensajeRangoExcesivo(r.max_dias ?? maxDias)
+              : r?.mensaje ?? 'No se pudo leer el histórico.'
+          );
+          return;
+        }
+
+        // Las series llegan POR TAG, no por posición: el servidor quita los
+        // repetidos y las series a medio configurar (sin tag), así que la
+        // posición de la respuesta no es la del gráfico.
+        const porTag = new Map<string, SerieTendencia>();
+        for (const serie of r.series ?? []) porTag.set(serie.tag, serie);
+
+        const series: [number, number][][] = [];
+        const vacias: string[] = [];
+        let primero = Infinity;
+        let ultimo = -Infinity;
+        let modo: ModoSerie = 'completo';
+
+        tags.forEach((tag, i) => {
+          const serie = tag ? porTag.get(tag) : undefined;
+          const puntosSerie: [number, number][] = [];
+          if (serie) {
+            // El valor de antes del rango, en el borde izquierdo: así una
+            // consigna que no cambió en todo el rango sale como línea.
+            if (serie.previo != null) puntosSerie.push([desdeSeg, serie.previo]);
+            const n = Math.min(serie.t.length, serie.v.length);
+            for (let k = 0; k < n; k++) {
+              const t = serie.t[k];
+              const v = serie.v[k];
+              if (!Number.isFinite(t) || !Number.isFinite(v)) continue;
+              puntosSerie.push([t, v]);
+              if (t < primero) primero = t;
+              if (t > ultimo) ultimo = t;
+            }
+            if (PESO_MODO[serie.modo] > PESO_MODO[modo]) modo = serie.modo;
+          }
+          if (puntosSerie.length === 0) vacias.push(tag || ids[i]);
+          series.push(puntosSerie);
+        });
+
+        const hayAlgo = series.some((x) => x.length > 0);
+        setCrudo({ series, desdeSeg });
+        setEstado({
+          // Los datos de verdad los arma `armar()` abajo (depende de `finSeg`).
+          datos: VACIO,
+          rango: Number.isFinite(primero) ? [primero, ultimo] : null,
+          puntos: hayAlgo ? 1 : 0,
+          cargando: false,
+          error: '',
+          truncado: false,
+          vacias,
+          // NADA EN TODO EL RANGO -> el servidor ya dice dónde sí hay (el
+          // último registro de cada variable): distingue «el historizador no
+          // la guarda» de «está guardada en otra fecha».
+          pistas: hayAlgo
+            ? []
+            : tags
+                .map((tag, i) => ({
+                  tag: tag || ids[i],
+                  ultimo: (tag ? porTag.get(tag)?.ultimo : null) ?? null,
+                }))
+                .filter((x, i, todos) => todos.findIndex((y) => y.tag === x.tag) === i),
+          modo,
+          msServidor: r.ms ?? 0,
+        });
+      })
+      .catch((e: any) => {
+        if (corte.signal.aborted || turno.current !== mio) return;
+        sinDatos(e?.message ?? 'Error leyendo el histórico.');
       });
 
-      // NADA EN TODO EL RANGO -> se pregunta dónde sí hay. Va DESPUÉS de pintar
-      // el vacío, no antes: así el mensaje sale ya y la pista aparece medio
-      // segundo más tarde, en vez de retrasar los dos.
-      if (!hayAlgo) {
-        Promise.all(
-          ids.map((id) =>
-            leerHistorico(grupoId, { tag: partirId(id).tag, limite: 1 })
-              .then((r) => {
-                const f = (r?.filas ?? [])[0];
-                return {
-                  tag: partirId(id).tag || id,
-                  ultimo: f ? aSegundos(f.ts) : null,
-                };
-              })
-              .catch(() => ({ tag: partirId(id).tag || id, ultimo: null }))
-          )
-        ).then((pistas) => {
-          if (turno.current !== mio) return;
-          setEstado((prev) => ({ ...prev, pistas }));
-        });
-      }
-    });
+    return () => corte.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activo, clave, revision]);
 
@@ -446,20 +472,69 @@ export function aValorLocal(ms: number): string {
 }
 
 /**
- * La ventana tal como va a viajar a la base, en UTC y legible.
+ * Un instante escrito como está EN LA TABLA: `dd/mm/aaaa hh:mm:ss`, en la
+ * zona horaria en la que el historizador guarda las fechas.
  *
- * Se enseña en el Inspector a propósito: la tabla guarda UTC, así que esto es
- * lo que hay que comparar contra lo que se ve en SQL Server. Sin ello, mirar
- * una hora en el HMI y otra distinta en SSMS parece un fallo cuando es solo la
- * diferencia horaria haciendo su trabajo.
+ * `zona` es un nombre IANA (`America/Lima`, `UTC`). Vacío = la del
+ * navegador, que es lo razonable mientras el servidor no ha dicho la suya.
  */
-export function ventanaUtc(desde: string, hasta: string): string {
-  const d = aInstanteUtc(desde);
-  const h = aInstanteUtc(hasta, true);
-  if (!d || !h) return '';
-  const corto = (iso: string) => iso.slice(0, 19).replace('T', ' ');
-  return `${corto(d)} → ${corto(h)}`;
+export function comoEnLaTabla(ms: number, zona: string): string {
+  if (!Number.isFinite(ms)) return '—';
+  const opciones: Intl.DateTimeFormatOptions = {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  };
+  try {
+    const partes = new Intl.DateTimeFormat('es-PE', zona ? { ...opciones, timeZone: zona } : opciones)
+      .formatToParts(new Date(ms));
+    const p = (tipo: string) => partes.find((x) => x.type === tipo)?.value ?? '';
+    return `${p('day')}/${p('month')}/${p('year')} ${p('hour')}:${p('minute')}:${p('second')}`;
+  } catch {
+    // Una zona que el navegador no conoce: se cae a la suya.
+    return zona ? comoEnLaTabla(ms, '') : '—';
+  }
 }
+
+/**
+ * El rango que se va a consultar, escrito COMO ESTÁ EN LA TABLA.
+ *
+ * Es lo que hay que comparar con lo que se ve en SQL Server. Antes esto
+ * enseñaba siempre UTC —cinco horas más de lo que se acababa de teclear—
+ * porque la tabla guardaba UTC; desde que guarda la hora de la planta
+ * (`PLC_HISTORICO_HORA=local`, el valor por defecto), seguir enseñando UTC
+ * era decir una hora que no está en ningún sitio. Ahora sale en la zona de
+ * la tabla, la que sea: con la de la planta, coincide con lo tecleado.
+ *
+ * `desde` y `hasta` son instantes ISO (los de `resolverRango`).
+ */
+export function ventanaEnTabla(desde: string, hasta: string, zona: string): string {
+  const d = Date.parse(desde);
+  const h = Date.parse(hasta);
+  if (!Number.isFinite(d) || !Number.isFinite(h)) return '';
+  return `${comoEnLaTabla(d, zona)} → ${comoEnLaTabla(h, zona)}`;
+}
+
+/** Cómo llamar a la zona de la tabla en un rótulo: «UTC» o «hora de la planta». */
+export function nombreZonaTabla(zona: string): string {
+  return zona.toUpperCase() === 'UTC' ? 'UTC' : 'hora de la planta';
+}
+
+/**
+ * Lo que significa «Puntos por serie», dicho para quien filtra.
+ *
+ * Va aquí porque lo enseñan dos sitios (el filtro de la Vista Previa y el
+ * Inspector) y tienen que decir lo mismo.
+ */
+export const AYUDA_PUNTOS =
+  'Cuántos puntos se dibujan de CADA variable, repartidos por todo el rango. ' +
+  'Si en el rango hay más datos guardados que eso, se resumen: con más puntos ' +
+  'se ve más detalle y tarda un poco más. Para ver todos los datos de un ' +
+  'tramo, acorta el rango.';
 
 /**
  * Traduce el rango configurado a las dos fechas ISO que quiere el endpoint.

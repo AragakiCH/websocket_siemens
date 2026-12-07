@@ -46,6 +46,7 @@ from app.core.constantes_store import ConstantesStore
 from app.core.permisos_store import PermisosStore
 from app.core.variables_store import VariablesStore
 from app.db.historian import Historizador
+from app.db.traspaso_historico import TraspasoHistorico
 from app.db.widget_store import WidgetStore
 from app.db.categorias_store import CategoriasStore
 from app.db.grupos_store import GruposStore
@@ -222,6 +223,10 @@ async def lifespan(app: FastAPI):
     app.state.constantes_store = constantes_store
     app.state.permisos_store = permisos_store
     app.state.historizador = historizador
+    # Copia del histórico de una base a otra, en segundo plano (ver
+    # app/db/traspaso_historico.py). Se crea parado: lo arranca un Supervisor.
+    app.state.traspaso_historico = TraspasoHistorico(
+        db_manager, historizador, settings)
     app.state.grabador = grabador
     app.state.project_store = project_store
     app.state.tags_en_uso = tags_en_uso
@@ -342,6 +347,12 @@ async def lifespan(app: FastAPI):
         # momento del apagado.
         if motor_alarmas is not None:
             await motor_alarmas.stop()
+        # Un traspaso de histórico en marcha se para antes de cerrar los
+        # pools: lo copiado queda, y al volver a empezar sigue donde iba.
+        try:
+            await app.state.traspaso_historico.stop()
+        except Exception:  # noqa: BLE001
+            pass
         await historizador.stop()
         await db_manager.stop()
 

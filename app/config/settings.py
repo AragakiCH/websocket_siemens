@@ -333,6 +333,32 @@ class Settings(BaseSettings):
     historico_hora: str = Field(default="local")
 
     # ------------------------------------------------------------------ #
+    # Tendencias sobre el histórico
+    # ------------------------------------------------------------------ #
+    # Rango MÁXIMO que se puede pedir de una vez en un gráfico de tendencia.
+    # 186 días = seis meses de calendario, caigan como caigan (el semestre
+    # más largo, de marzo a septiembre, son 184). El filtro de la pantalla
+    # lo avisa antes de pedir; aquí se vuelve a comprobar.
+    # Env: PLC_TENDENCIA_MAX_DIAS=186
+    tendencia_max_dias: int = Field(
+        default=186, ge=1, le=3660,
+        description="Rango máximo, en días, de una consulta de tendencia "
+                    "al histórico (por defecto seis meses).",
+    )
+    # Hasta cuántas filas de UN tag se leen enteras para dibujar un rango.
+    # Por debajo, el gráfico sale de TODOS los datos guardados (resumidos a
+    # mínimo y máximo por tramo si no caben en los puntos pedidos). Por
+    # encima, se toman muestras repartidas por el rango, que es lo que deja
+    # el tiempo de carga igual con un mes que con seis.
+    # 30.000 filas son 8 h guardando cada segundo, o 3 días y medio cada 10 s.
+    # Env: PLC_TENDENCIA_FILAS_EXACTAS=30000
+    tendencia_filas_exactas: int = Field(
+        default=30000, ge=1000, le=500000,
+        description="Filas por variable que se leen completas en una "
+                    "tendencia. Con más filas en el rango, se muestrea.",
+    )
+
+    # ------------------------------------------------------------------ #
     # Descubrimiento de PLCs y modo multi-PLC
     # ------------------------------------------------------------------ #
     # Endpoints fijos que SIEMPRE se intentan (si ya conoces las IPs).

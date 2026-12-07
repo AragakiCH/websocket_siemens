@@ -425,7 +425,12 @@ escrituras — mira `ultimo_error`.
 
 ### Leer el histórico
 
-**Atajo** para un widget de tendencia, sin registrar consulta:
+Para DIBUJAR una tendencia —un rango entero resumido a los puntos que
+caben en pantalla, tenga la tabla las filas que tenga— está
+`POST /historian/{grupo_id}/tendencia`: ver
+[`TENDENCIAS_HISTORICO.md`](TENDENCIAS_HISTORICO.md).
+
+Para leer **filas** (las más recientes primero), sin registrar consulta:
 
 ```
 GET /historian/proceso/datos?tag=DB_snap7.temperatura&desde=2026-07-30T00:00:00&limite=500

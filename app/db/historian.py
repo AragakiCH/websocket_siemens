@@ -38,7 +38,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from app.db.sql_driver import a_utc, tipos_motor, ts_local_para_motor, ts_para_motor
@@ -59,6 +60,23 @@ MAX_BUFFER = 50_000
 # consulta ya son un gráfico que nadie puede leer, así que este tope corta
 # muy por debajo del problema — y cuando corta, se dice en la respuesta.
 MAX_TAGS_FILTRO = 200
+
+# Cuántas lecturas del histórico van a la vez contra la base.
+#
+# Un gráfico de quince variables son quince series que leer. Todas a la vez
+# vacían el pool de conexiones (cinco, más dos de margen) y dejan esperando
+# al historizador, que escribe por ese mismo pool: se perdería en vivo por
+# mirar el pasado. De tres en tres el gráfico tarda casi lo mismo —la base
+# es la que manda— y siempre queda conexión para escribir.
+LECTURAS_A_LA_VEZ = 3
+
+# Tramos por consulta al muestrear una tendencia (ver `_LectorTendencia`).
+#
+# Cada tramo lleva tres parámetros (el tag y sus dos bordes) y SQL Server no
+# admite más de 2.100 por sentencia; SQLite, además, no une más de 500
+# `SELECT`. Cien deja margen de sobra con los dos y mantiene corta la
+# sentencia que el motor tiene que planificar.
+TRAMOS_POR_CONSULTA = 100
 
 # Cada cuántos fallos IDÉNTICOS seguidos se vuelve a avisar.
 #
@@ -82,6 +100,253 @@ PERIODO_MS_MINIMO = 100
 
 def _ahora_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+# Para ordenar filas cuya marca no se pudo leer: van al final.
+_EPOCA = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _es_tabla_inexistente(exc: Exception) -> bool:
+    """«La tabla no existe», lo diga el motor que lo diga."""
+    texto = str(exc).lower()
+    return ("no such table" in texto or "doesn't exist" in texto
+            or "does not exist" in texto or "invalid object name" in texto)
+
+
+def _texto_error(exc: Exception) -> str:
+    """
+    El fallo de una lectura, dicho de forma que sirva.
+
+    Una consulta que caduca llega como `TimeoutError`, cuyo texto está
+    VACÍO: el mensaje quedaba en «Error leyendo el histórico: » y nada más.
+    """
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return ("La base de datos no respondió a tiempo al leer el histórico. "
+                "Prueba con un rango más corto; si pasa siempre, revisa que la "
+                "tabla tenga su índice por (tag, ts): "
+                "docs/TENDENCIAS_HISTORICO.md, «Si va lento».")
+    return f"Error leyendo el histórico: {exc}"
+
+
+def texto_dias(dias: int) -> str:
+    """«6 meses» mejor que «186 días», cuando sale redondo."""
+    if dias >= 28 and abs(dias - round(dias / 30.5) * 30.5) <= 4:
+        meses = int(round(dias / 30.5))
+        return "1 mes" if meses == 1 else f"{meses} meses"
+    return "1 día" if dias == 1 else f"{dias} días"
+
+
+def _a_epoca(valor: Any, zona) -> Optional[float]:
+    """
+    Segundos desde época de lo que devuelve la columna `ts`.
+
+    PostgreSQL da un datetime con zona; SQL Server y MySQL, uno SIN zona que
+    está en la hora del almacén; SQLite, texto. Es `a_utc()` sin volver a
+    preguntar la zona en cada fila: aquí se convierten decenas de miles.
+    """
+    if isinstance(valor, datetime):
+        if valor.tzinfo is None:
+            valor = valor.replace(tzinfo=zona)
+        return valor.timestamp()
+    dt = a_utc(valor)
+    return dt.timestamp() if dt is not None else None
+
+
+def resumir_min_max(ts: List[float], vs: List[float], desde: float,
+                    hasta: float, puntos: int) -> tuple:
+    """
+    Deja, de una serie ordenada por tiempo, el MÍNIMO y el MÁXIMO de cada
+    tramo: como mucho `puntos` puntos, y la línea que sale pasa por los
+    mismos extremos que la original.
+
+    Quedarse con «uno de cada N» es más simple y miente: el pico que cae
+    entre dos elegidos desaparece. Con mínimo y máximo por tramo, lo que se
+    ve a la anchura del gráfico es lo mismo que con todos los puntos.
+    """
+    n = len(ts)
+    if n <= puntos:
+        return ts, vs
+    tramos = max(1, puntos // 2)
+    ancho = (hasta - desde) / tramos if hasta > desde else 0.0
+
+    def tramo_de(t: float) -> int:
+        if ancho <= 0:
+            return 0
+        return max(0, min(tramos - 1, int((t - desde) / ancho)))
+
+    out_t: List[float] = []
+    out_v: List[float] = []
+    i = 0
+    while i < n:
+        k = tramo_de(ts[i])
+        i_min = i_max = j = i
+        while j < n and tramo_de(ts[j]) == k:
+            if vs[j] < vs[i_min]:
+                i_min = j
+            if vs[j] > vs[i_max]:
+                i_max = j
+            j += 1
+        a, b = (i_min, i_max) if i_min <= i_max else (i_max, i_min)
+        out_t.append(ts[a])
+        out_v.append(vs[a])
+        if b != a:
+            out_t.append(ts[b])
+            out_v.append(vs[b])
+        i = j
+    return out_t, out_v
+
+
+class _LectorTendencia:
+    """
+    Las consultas de UNA petición de tendencia (ver `Historizador.tendencia`).
+
+    Es una clase solo para no pasar ocho argumentos a cada función: el
+    driver, la tabla, sus columnas y el rango son los mismos para todas las
+    variables de la petición.
+    """
+
+    def __init__(self, driver, tabla: str, mapa: Dict[str, str], tipo_tag: str,
+                 desde: datetime, hasta: datetime, puntos: int,
+                 filas_exactas: int) -> None:
+        from app.db.sql_driver import _nombre_seguro, zona_almacen
+
+        self.driver = driver
+        self.tabla = _nombre_seguro(tabla)
+        self.c_ts = mapa["ts"]
+        self.c_tag = mapa["tag"]
+        self.c_val = mapa["valor_num"]
+        self.marca = driver.marca_texto("tag", tipo_tag)
+        self.desde = desde
+        self.hasta = hasta
+        self.puntos = puntos
+        self.filas_exactas = max(filas_exactas, puntos)
+        self.zona = zona_almacen()
+        self.consultas = 0
+
+    def _ts(self, instante: datetime) -> Any:
+        return ts_para_motor(instante, self.driver.motor)
+
+    async def _leer(self, sql: str, parametros: Dict[str, Any]) -> List[tuple]:
+        self.consultas += 1
+        return await self.driver.leer_crudo(sql, parametros)
+
+    def _puntos(self, filas) -> tuple:
+        """(tiempos, valores) de las filas que traen número, por tiempo."""
+        pares = []
+        for f in filas:
+            if f[1] is None:
+                continue      # tag de texto: no hay nada que dibujar
+            t = _a_epoca(f[0], self.zona)
+            if t is None:
+                continue
+            try:
+                pares.append((t, float(f[1])))
+            except (TypeError, ValueError):
+                continue
+        pares.sort(key=lambda p: p[0])
+        return [round(p[0], 3) for p in pares], [p[1] for p in pares]
+
+    async def _previo(self, tag: str) -> Optional[float]:
+        """El último valor guardado ANTES del rango."""
+        sql = self.driver.sql_primeras(
+            f"{self.c_ts}, {self.c_val}",
+            f"FROM {self.tabla} WHERE {self.c_tag} = {self.marca} "
+            f"AND {self.c_ts} < :d ORDER BY {self.c_ts} DESC", 1)
+        filas = await self._leer(sql, {"tag": tag, "d": self._ts(self.desde)})
+        if not filas or filas[0][1] is None:
+            return None
+        try:
+            return float(filas[0][1])
+        except (TypeError, ValueError):
+            return None
+
+    async def ultimo(self, tag: str) -> Optional[float]:
+        """Cuándo se guardó por última vez esa variable (s), o `None`."""
+        sql = self.driver.sql_primeras(
+            self.c_ts,
+            f"FROM {self.tabla} WHERE {self.c_tag} = {self.marca} "
+            f"ORDER BY {self.c_ts} DESC", 1)
+        filas = await self._leer(sql, {"tag": tag})
+        return _a_epoca(filas[0][0], self.zona) if filas else None
+
+    async def serie(self, tag: str) -> dict:
+        rango = {"tag": tag, "d": self._ts(self.desde), "h": self._ts(self.hasta)}
+        donde = (f"FROM {self.tabla} WHERE {self.c_tag} = {self.marca} "
+                 f"AND {self.c_ts} >= :d AND {self.c_ts} <= :h")
+        previo = await self._previo(tag)
+
+        # ¿Cuántas hay? Solo se cuenta hasta el tope: el motor lee esa parte
+        # del índice y para. Un COUNT(*) sin tope recorrería el rango entero.
+        tope = self.filas_exactas
+        interior = self.driver.sql_primeras(self.c_ts, donde, tope + 1)
+        cuenta = await self._leer(
+            f"SELECT COUNT(*) FROM ({interior}) q", rango)
+        n = int(cuenta[0][0]) if cuenta else 0
+
+        salida = {"tag": tag, "previo": previo, "filas": n if n <= tope else None}
+        if n == 0:
+            salida.update(modo="completo", t=[], v=[])
+            return salida
+
+        if n <= tope:
+            sql = self.driver.sql_primeras(
+                f"{self.c_ts}, {self.c_val}",
+                f"{donde} ORDER BY {self.c_ts}", tope + 1)
+            ts, vs = self._puntos(await self._leer(sql, rango))
+            if len(ts) > self.puntos:
+                ts, vs = resumir_min_max(
+                    ts, vs, self.desde.timestamp(), self.hasta.timestamp(),
+                    self.puntos)
+                salida.update(modo="resumido", t=ts, v=vs)
+            else:
+                salida.update(modo="completo", t=ts, v=vs)
+            return salida
+
+        ts, vs = await self._muestrear(tag)
+        salida.update(modo="muestreado", t=ts, v=vs)
+        return salida
+
+    async def _muestrear(self, tag: str) -> tuple:
+        """
+        La PRIMERA fila de cada tramo del rango.
+
+        Cada tramo es un `SELECT … TOP 1` acotado por los dos lados, que el
+        motor resuelve yendo al índice (tag, ts): una búsqueda, una fila. Se
+        mandan de `TRAMOS_POR_CONSULTA` en `TRAMOS_POR_CONSULTA`, unidos con
+        `UNION ALL`, para no hacer mil viajes a la base. El texto de la
+        consulta es SIEMPRE el mismo (solo cambian los parámetros), así que
+        el motor lo planifica una vez y lo reutiliza.
+        """
+        total = self.puntos
+        paso = (self.hasta - self.desde) / total
+        # Los bordes de los tramos. El último se pasa un milisegundo del
+        # final para que el `<` de arriba incluya la fila de «hasta».
+        bordes = [self.desde + paso * i for i in range(total)]
+        bordes.append(self.hasta + timedelta(milliseconds=1))
+
+        filas: List[tuple] = []
+        k = TRAMOS_POR_CONSULTA
+        sql_lleno = self._sql_tramos(k)
+        for ini in range(0, total, k):
+            cuantos = min(k, total - ini)
+            sql = sql_lleno if cuantos == k else self._sql_tramos(cuantos)
+            parametros: Dict[str, Any] = {"tag": tag}
+            for i in range(cuantos):
+                parametros[f"a{i}"] = self._ts(bordes[ini + i])
+                parametros[f"b{i}"] = self._ts(bordes[ini + i + 1])
+            filas.extend(await self._leer(sql, parametros))
+        return self._puntos(filas)
+
+    def _sql_tramos(self, cuantos: int) -> str:
+        partes = []
+        for i in range(cuantos):
+            interior = self.driver.sql_primeras(
+                f"{self.c_ts} AS t, {self.c_val} AS v",
+                f"FROM {self.tabla} WHERE {self.c_tag} = {self.marca} "
+                f"AND {self.c_ts} >= :a{i} AND {self.c_ts} < :b{i} "
+                f"ORDER BY {self.c_ts}", 1)
+            partes.append(f"SELECT t, v FROM ({interior}) q{i}")
+        return " UNION ALL ".join(partes)
 
 
 class GrupoHistorizacion:
@@ -147,6 +412,8 @@ class GrupoHistorizacion:
         self._tabla_lista = False
         # Mapa campo->columna real, resuelto al preparar la tabla.
         self._mapa: Dict[str, str] = {}
+        # Tipo de la columna `tag` en esa tabla (None = aún no se ha mirado).
+        self._tipo_tag: Optional[str] = None
 
     # ------------------------------------------------------------------ #
     def interesa(self, clave: str) -> bool:
@@ -636,6 +903,38 @@ class Historizador:
                 "mensaje": f"Grupo '{grupo_id}' eliminado. "
                            f"Los datos ya guardados NO se borran."}
 
+    def mover_grupos(self, origen: str, destino: str,
+                     tablas: Optional[List[str]] = None) -> List[str]:
+        """
+        Los grupos que guardan en `origen` pasan a guardar en `destino`.
+
+        Lo usa el traspaso del histórico (`traspaso_historico.py`) al
+        terminar de copiar. El grupo conserva todo lo demás —sus tags, su
+        tabla, si está grabando—; solo cambia la conexión. Lo que tuviera en
+        el buffer se escribe ya en la nueva, en su siguiente volcado.
+
+        `tablas` limita el cambio a los grupos cuya tabla se ha copiado: un
+        grupo que guarda en una tabla que no existe en el destino se queda
+        donde está, que es mejor que empezar a fallar.
+        """
+        movidos: List[str] = []
+        for grupo in self.grupos.values():
+            if grupo.db_id != origen:
+                continue
+            if tablas is not None and grupo.tabla not in tablas:
+                continue
+            grupo.db_id = destino
+            # Las columnas y su tipo se miraron en la base anterior.
+            grupo._tabla_lista = False
+            grupo._mapa = {}
+            grupo._tipo_tag = None
+            self._store.guardar_grupo_historico(self._serializar(grupo))
+            movidos.append(grupo.grupo_id)
+        if movidos:
+            logger.info("Grupos del historizador movidos de '%s' a '%s': %s",
+                        origen, destino, ", ".join(movidos))
+        return movidos
+
     async def activar(self, grupo_id: str, activo: bool) -> dict:
         """
         Arranca o detiene la captura de un grupo, sin borrarlo.
@@ -698,7 +997,18 @@ class Historizador:
             d = g.estado()
             d["en_buffer"] = len(self._buffer.get(g.grupo_id, []))
             grupos.append(d)
+        from app.config.settings import get_settings
+        from app.db.sql_driver import zona_almacen
+
+        st = get_settings()
         return {
+            # En qué hora están escritas las fechas de la tabla, y cuánto
+            # rango se puede pedir de una vez. Lo usa el filtro del gráfico
+            # de tendencia para enseñar el rango TAL COMO ESTÁ EN LA TABLA
+            # y para avisar antes de pedir un rango que se va a rechazar.
+            "zona_planta": str(st.zona_horaria()),
+            "zona_tabla": str(zona_almacen()),
+            "tendencia_max_dias": int(st.tendencia_max_dias),
             "num_grupos": len(grupos),
             "activos": sum(1 for g in grupos if g["activo"]),
             "filas_escritas_total": sum(g["filas_escritas"] for g in grupos),
@@ -760,10 +1070,7 @@ class Historizador:
         try:
             driver = await self._db._driver_de(grupo.db_id)
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "mensaje": f"Error leyendo el histórico: {exc}"}
-
-        condiciones = []
-        parametros: Dict[str, Any] = {}
+            return {"ok": False, "mensaje": _texto_error(exc)}
 
         # Los dos filtros se unifican ANTES de tocar el SQL, para que de aquí
         # abajo dé igual por cuál vinieron. Se tiran los vacíos —una serie a
@@ -772,6 +1079,13 @@ class Historizador:
         pedidos: List[str] = [t for t in (tags or []) if t]
         if tag:
             pedidos.append(tag)
+        if not pedidos and grupo.tags:
+            # SIN FILTRO = LOS TAGS DEL GRUPO, no la tabla entera. Varios
+            # grupos comparten tabla (`plc_prg`), y «lo último de la tabla»
+            # obliga al motor a ordenarla completa por fecha: con cientos de
+            # millones de filas no vuelve. Con los tags del grupo, cada uno
+            # se lee por su índice.
+            pedidos = [c.split("|", 1)[1] if "|" in c else c for c in grupo.tags]
         vistos = set()
         filtro: List[str] = []
         for t in pedidos:
@@ -781,28 +1095,13 @@ class Historizador:
         recortado = len(filtro) > MAX_TAGS_FILTRO
         filtro = filtro[:MAX_TAGS_FILTRO]
 
-        if len(filtro) == 1:
-            condiciones.append("tag = :tag")
-            parametros["tag"] = filtro[0]
-        elif filtro:
-            # CADA VALOR VA BINDEADO, uno por marca. Lo único que se arma con
-            # texto son las marcas `:tag0, :tag1…`, que las genera este bucle
-            # y no vienen de fuera. Meter los nombres en el SQL —aunque «solo
-            # sean tags»— sería inyección directa: el widget los saca de la
-            # configuración de la pantalla, y esa se puede importar de un
-            # fichero que escribió cualquiera.
-            marcas = []
-            for i, t in enumerate(filtro):
-                clave = f"tag{i}"
-                marcas.append(f":{clave}")
-                parametros[clave] = t
-            condiciones.append(f"tag IN ({', '.join(marcas)})")
-
         # Los filtros de fecha se normalizan con la MISMA función que se usa al
         # escribir. Sin esto, en SQLite (donde `ts` es TEXT y la comparación es
         # lexicográfica) un filtro '2026-07-30T10:00' nunca casaría con un valor
         # guardado como '2026-07-30 10:00:00.000+00:00': el separador 'T' es
         # mayor que el espacio y el WHERE descartaría TODAS las filas.
+        condiciones = []
+        parametros: Dict[str, Any] = {}
         if desde:
             convertido = ts_para_motor(desde, driver.motor)
             if convertido is None:
@@ -820,42 +1119,64 @@ class Historizador:
             condiciones.append("ts <= :hasta")
             parametros["hasta"] = convertido
 
-        where = (" WHERE " + " AND ".join(condiciones)) if condiciones else ""
-
         # Las columnas se resuelven contra la tabla REAL, por el mismo motivo
         # que en la escritura: `historico_tags` usa `plc` y `plc_prg` usa
         # `plc_id`. Se emite siempre un alias `plc` para que el consumidor
         # (widget de tendencia, exportación a Excel) reciba el mismo formato
         # venga de la tabla que venga.
-        if not grupo._mapa:
-            try:
-                columnas_reales = [
-                    c["nombre"] for c in await driver.listar_columnas(grupo.tabla)]
-                grupo._mapa = driver.mapa_insert_historico(columnas_reales)
-            except Exception:  # noqa: BLE001
-                grupo._mapa = driver.mapa_insert_historico()
+        mapa, tipo_tag = await self._esquema_de(grupo, driver)
 
         seleccion = []
         for campo in ("ts", "plc", "tag", "valor_num", "valor_texto", "tipo"):
-            columna = grupo._mapa.get(campo)
+            columna = mapa.get(campo)
             if columna is None:
                 continue
             seleccion.append(columna if columna == campo
                              else f"{columna} AS {campo}")
 
-        sql = (
-            f"SELECT {', '.join(seleccion)} "
-            f"FROM {grupo.tabla}{where} ORDER BY ts DESC"
-        )
+        # EL LÍMITE VA DENTRO DEL SQL (`TOP` / `LIMIT`), y se pide UNA
+        # CONSULTA POR TAG.
+        #
+        # Antes era un solo `SELECT … ORDER BY ts DESC` y el recorte lo hacía
+        # el driver al recoger las filas. El motor no sabía que solo se
+        # querían mil: planificaba para devolverlas todas, y con una tabla
+        # grande eso es recorrerla y ordenarla entera — los diez minutos de
+        # «Consultando el histórico…» de la prueba de planta.
+        #
+        # Y por tag porque el índice es (tag, ts): de UN tag, sus filas ya
+        # están ordenadas por fecha y «las mil últimas» es ir al final del
+        # índice y leer mil. De varios tags a la vez ese orden no existe.
+        # Las consultas se juntan aquí y se vuelve a cortar al límite, así
+        # que el resultado es el mismo que antes: lo más reciente primero.
+        tope = max(1, min(int(limite), 10000))
+        tabla = grupo.tabla
+        marca = driver.marca_texto("tag", tipo_tag)
+
+        def sql_de(con_tag: bool) -> str:
+            conds = ([f"tag = {marca}"] if con_tag else []) + condiciones
+            where = (" WHERE " + " AND ".join(conds)) if conds else ""
+            return driver.sql_primeras(
+                ", ".join(seleccion),
+                f"FROM {tabla}{where} ORDER BY ts DESC", tope + 1)
+
         try:
-            resultado = await driver.query(sql, parametros, limite)
+            if not filtro:
+                resultados = [await driver.query(sql_de(False), parametros, tope)]
+            else:
+                limite_bd = asyncio.Semaphore(LECTURAS_A_LA_VEZ)
+
+                async def de_un_tag(nombre: str):
+                    async with limite_bd:
+                        return await driver.query(
+                            sql_de(True), {**parametros, "tag": nombre}, tope)
+
+                resultados = list(await asyncio.gather(
+                    *[de_un_tag(t) for t in filtro]))
         except Exception as exc:  # noqa: BLE001
             # Caso normal al empezar: la tabla aún no existe porque todavía no
             # se ha escrito nada. Se devuelve vacío en vez de un error feo,
             # así el widget pinta "sin datos" y no un mensaje de SQL.
-            texto = str(exc).lower()
-            if "no such table" in texto or "doesn't exist" in texto \
-                    or "does not exist" in texto or "invalid object name" in texto:
+            if _es_tabla_inexistente(exc):
                 return {
                     "ok": True, "grupo_id": grupo_id, "tabla": grupo.tabla,
                     "columnas": ["ts", "plc", "tag", "valor_num",
@@ -863,7 +1184,24 @@ class Historizador:
                     "filas": [], "num_filas": 0, "truncado": False, "ms": 0.0,
                     "mensaje": "Todavía no hay datos historizados en este grupo.",
                 }
-            return {"ok": False, "mensaje": f"Error leyendo el histórico: {exc}"}
+            return {"ok": False, "mensaje": _texto_error(exc)}
+
+        if len(resultados) == 1:
+            resultado = resultados[0].to_dict()
+        else:
+            filas = [f for r in resultados for f in r.filas]
+            # `ts` ya viene como texto ISO; se ordena por el INSTANTE, no por
+            # el texto, para no depender de que todas traigan el mismo offset.
+            filas.sort(key=lambda f: (a_utc(f.get("ts")) or _EPOCA),
+                       reverse=True)
+            resultado = {
+                "columnas": resultados[0].columnas,
+                "filas": filas[:tope],
+                "num_filas": min(len(filas), tope),
+                "truncado": len(filas) > tope
+                or any(r.truncado for r in resultados),
+                "ms": round(sum(r.ms for r in resultados), 3),
+            }
 
         salida = {"ok": True, "grupo_id": grupo_id, "tabla": grupo.tabla}
         # Por qué tags se filtró: lo pinta la hoja «Información» del Excel, y
@@ -873,9 +1211,169 @@ class Historizador:
             salida["aviso"] = (
                 f"Se pidieron más de {MAX_TAGS_FILTRO} variables; se usaron "
                 f"las {MAX_TAGS_FILTRO} primeras.")
-        salida.update(resultado.to_dict())
+        salida.update(resultado)
         self._añadir_hora_local(salida)
         return salida
+
+    async def _esquema_de(self, grupo: GrupoHistorizacion, driver) -> tuple:
+        """
+        (mapa campo→columna, tipo de la columna `tag`) de la tabla del grupo.
+
+        Se mira una vez y se guarda en el grupo. El tipo de `tag` hace falta
+        para comparar contra él sin estropear el índice en SQL Server (ver
+        `SqlDriver.marca_texto`).
+        """
+        if not grupo._mapa or grupo._tipo_tag is None:
+            try:
+                columnas = await driver.listar_columnas(grupo.tabla)
+            except Exception:  # noqa: BLE001
+                columnas = []
+            if not grupo._mapa:
+                grupo._mapa = driver.mapa_insert_historico(
+                    [c["nombre"] for c in columnas])
+            col_tag = grupo._mapa.get("tag", "tag").lower()
+            grupo._tipo_tag = next(
+                (c.get("tipo", "") for c in columnas
+                 if c["nombre"].lower() == col_tag), "")
+        return grupo._mapa, grupo._tipo_tag or ""
+
+    # ================================================================== #
+    # Tendencia: lo que un gráfico necesita de un rango, tenga la tabla
+    # mil filas o mil millones
+    # ================================================================== #
+    async def tendencia(
+        self,
+        grupo_id: str,
+        tags: List[str],
+        desde: str,
+        hasta: str,
+        puntos: int = 1000,
+    ) -> dict:
+        """
+        Las series de un gráfico de tendencia entre dos instantes.
+
+        EL PROBLEMA
+        -----------
+        Un gráfico tiene mil o dos mil píxeles de ancho. La tabla, guardando
+        cada segundo, tiene 86.400 filas por variable y día: un mes son dos
+        millones y medio, y seis meses, quince. Traerlas para dibujar mil
+        puntos no tiene sentido; y pedir «las mil últimas» (lo que se hacía)
+        enseña solo el final del rango.
+
+        LO QUE SE HACE, POR CADA VARIABLE
+        ---------------------------------
+        Se mira cuántas filas hay en el rango, sin pasar de un tope (es una
+        lectura del índice, que se corta sola), y según salga:
+
+          * `completo`    caben en los puntos pedidos: van TODAS, tal cual.
+          * `resumido`    hay más, pero pocas (hasta `tendencia_filas_exactas`):
+                          se leen todas y se dejan el mínimo y el máximo de
+                          cada tramo. El gráfico pasa por los mismos picos y
+                          valles que pasaría con todos los puntos.
+          * `muestreado`  hay muchísimas: se parte el rango en tantos tramos
+                          como puntos y de cada tramo se trae su PRIMERA fila
+                          — una búsqueda por índice por tramo. Cuesta lo mismo
+                          con un mes que con seis, y con un millón de filas
+                          que con mil millones. A cambio, lo que dure menos
+                          que un tramo puede no verse: para eso se acorta el
+                          rango, y entonces sale `resumido` o `completo`.
+
+        Además, de cada variable se trae su último valor ANTERIOR al rango
+        (`previo`), para que la línea empiece en el borde izquierdo y no en
+        su primer registro.
+
+        Todo son lecturas acotadas: ninguna consulta recorre la tabla, y el
+        tiempo no depende de lo que haya guardado fuera del rango.
+        """
+        from app.config.settings import get_settings
+
+        st = get_settings()
+        inicio = time.perf_counter()
+        grupo = self.grupos.get(grupo_id)
+        if grupo is None:
+            return {"ok": False, "mensaje": f"No existe el grupo '{grupo_id}'."}
+
+        d = a_utc(desde)
+        h = a_utc(hasta)
+        if d is None or h is None:
+            return {"ok": False,
+                    "mensaje": "Hacen falta las dos fechas del rango, en "
+                               "ISO 8601 (ej. 2026-07-30T10:00:00Z)."}
+        if h <= d:
+            return {"ok": False,
+                    "mensaje": "El inicio del rango tiene que ser anterior "
+                               "al final."}
+        max_dias = int(st.tendencia_max_dias)
+        if (h - d).total_seconds() > max_dias * 86400 + 60:
+            return {"ok": False, "codigo": "rango_excesivo",
+                    "max_dias": max_dias,
+                    "mensaje": f"El rango máximo es de {texto_dias(max_dias)}. "
+                               f"Acorta el rango y vuelve a filtrar."}
+
+        puntos = max(50, min(int(puntos or 1000), 10000))
+        vistos = set()
+        pedidos: List[str] = []
+        for t in tags or []:
+            if t and t not in vistos:
+                vistos.add(t)
+                pedidos.append(t)
+        pedidos = pedidos[:MAX_TAGS_FILTRO]
+
+        base = {
+            "ok": True, "grupo_id": grupo_id, "tabla": grupo.tabla,
+            "desde": d.isoformat().replace("+00:00", "Z"),
+            "hasta": h.isoformat().replace("+00:00", "Z"),
+            "puntos": puntos, "max_dias": max_dias, "series": [],
+        }
+        if not pedidos:
+            base["ms"] = 0.0
+            return base
+
+        try:
+            driver = await self._db._driver_de(grupo.db_id)
+            mapa, tipo_tag = await self._esquema_de(grupo, driver)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "mensaje": _texto_error(exc)}
+        if "valor_num" not in mapa or "ts" not in mapa or "tag" not in mapa:
+            return {"ok": False,
+                    "mensaje": f"La tabla '{grupo.tabla}' no tiene las "
+                               f"columnas de un histórico (ts, tag, valor_num)."}
+
+        lector = _LectorTendencia(
+            driver, grupo.tabla, mapa, tipo_tag, d, h, puntos,
+            int(st.tendencia_filas_exactas))
+        turno = asyncio.Semaphore(LECTURAS_A_LA_VEZ)
+
+        async def una(nombre: str) -> dict:
+            async with turno:
+                return await lector.serie(nombre)
+
+        try:
+            series = list(await asyncio.gather(*[una(t) for t in pedidos]))
+            # NADA EN TODO EL RANGO: se dice dónde SÍ hay datos de cada
+            # variable (su último registro), que es lo que distingue «el
+            # historizador no la guarda» de «está guardada en otra fecha».
+            if not any(s["t"] for s in series):
+                ultimos = await asyncio.gather(
+                    *[lector.ultimo(t) for t in pedidos])
+                for s, u in zip(series, ultimos):
+                    s["ultimo"] = u
+        except Exception as exc:  # noqa: BLE001
+            if _es_tabla_inexistente(exc):
+                base["series"] = [
+                    {"tag": t, "modo": "completo", "t": [], "v": [],
+                     "previo": None, "filas": 0, "ultimo": None}
+                    for t in pedidos]
+                base["mensaje"] = "Todavía no hay datos historizados en este grupo."
+                base["ms"] = 0.0
+                return base
+            logger.warning("Tendencia de '%s': %s", grupo_id, exc)
+            return {"ok": False, "mensaje": _texto_error(exc)}
+
+        base["series"] = series
+        base["consultas"] = lector.consultas
+        base["ms"] = round((time.perf_counter() - inicio) * 1000.0, 1)
+        return base
 
     # ------------------------------------------------------------------ #
     # Zona horaria de visualización

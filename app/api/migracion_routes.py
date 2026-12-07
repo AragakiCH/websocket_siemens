@@ -7,6 +7,10 @@ Llevarse los datos del HMI de una base a otra.
     GET   /db/{db_id}/datos/exportar     descarga un .zip con las tablas del HMI
     POST  /db/{db_id}/datos/importar     sube ese .zip y lo mete en esta base
 
+    POST  /db/traspaso-historico         copia el histórico de una conexión a otra
+    GET   /db/traspaso-historico         cómo va
+    POST  /db/traspaso-historico/parar   lo para (se puede seguir después)
+
 Cuelgan de `/db/...` a propósito: son operaciones SOBRE una conexión dada de
 alta, y así el proxy de Vite (que ya reenvía `/db`) no necesita una línea
 nueva — que es el olvido clásico que deja un endpoint «sin existir» en
@@ -26,6 +30,7 @@ from typing import Any, Dict, Optional
 from fastapi import (APIRouter, BackgroundTasks, Depends, File, Form,
                      HTTPException, Request, UploadFile)
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 
 from app.api.auth_routes import exigir_rol, usuario_de
 from app.core.auth_manager import Sesion
@@ -219,3 +224,87 @@ async def importar_datos(
         logger.warning("Datos importados en %s por %s: %s", db_id,
                        usuario_de(sesion) or "anónimo", informe["mensaje"])
     return informe
+
+
+# ====================================================================== #
+# TRASPASO DEL HISTÓRICO, de una conexión a otra, sin fichero
+# ====================================================================== #
+# El .zip de arriba es para lo que cabe en un fichero y hay que renumerar
+# (recetas, alarmas, cuentas). El histórico son cientos de millones de filas:
+# se copia directamente de base a base, por lotes y en segundo plano. Ver
+# `app/db/traspaso_historico.py`.
+class PeticionTraspaso(BaseModel):
+    origen: str = Field(..., description="`db_id` de la base que tiene el "
+                                         "histórico hoy.", examples=["local"])
+    destino: str = Field(..., description="`db_id` de la base adonde se copia.",
+                         examples=["postgres"])
+    mover_grupos: bool = Field(
+        default=False,
+        description="Al terminar, los grupos del historizador que guardaban "
+                    "en `origen` pasan a guardar en `destino`.")
+
+
+def _traspaso(request: Request):
+    return request.app.state.traspaso_historico
+
+
+@router.get(
+    "/db/traspaso-historico",
+    tags=["Bases de datos"],
+    summary="Cómo va el traspaso del histórico",
+    description="El estado del último traspaso: tablas, filas copiadas, "
+                "velocidad y lo que falta. `estado` es `nunca`, `en_curso`, "
+                "`terminado`, `cancelado` o `error`.",
+)
+async def estado_traspaso(
+    request: Request,
+    sesion: Optional[Sesion] = Depends(exigir_rol("Administradores")),
+) -> Dict[str, Any]:
+    return _traspaso(request).resumen()
+
+
+@router.post(
+    "/db/traspaso-historico",
+    tags=["Bases de datos"],
+    summary="Copiar el histórico de una base a otra",
+    description=(
+        "Copia `plc_prg` y las tablas de los grupos del historizador de la "
+        "conexión `origen` a la conexión `destino`, sean del motor que sean "
+        "(de SQL Server a PostgreSQL, por ejemplo), **en segundo plano**: "
+        "responde enseguida y el avance se consulta con el `GET`.\n\n"
+        "**No borra nada** del origen. **No duplica**: antes de copiar busca "
+        "qué parte está ya en el destino y sigue desde ahí, así que se puede "
+        "parar, reiniciar el programa y volver a llamar.\n\n"
+        "Las tablas tienen que existir ya en el destino (las crea el "
+        "asistente «Crear base de datos»). Recetas, alarmas y cuentas no van "
+        "aquí: van con el `.zip` de `…/datos/exportar`."
+    ),
+)
+async def iniciar_traspaso(
+    request: Request,
+    cuerpo: PeticionTraspaso,
+    sesion: Optional[Sesion] = Depends(exigir_rol("Supervisor")),
+) -> Dict[str, Any]:
+    r = await _traspaso(request).iniciar(
+        cuerpo.origen, cuerpo.destino, cuerpo.mover_grupos, usuario_de(sesion))
+    if r.get("ok"):
+        _auditar(request, "bd.historico.traspaso", sesion, cuerpo.origen,
+                 {"destino": cuerpo.destino, "mover_grupos": cuerpo.mover_grupos})
+        logger.warning("Traspaso del histórico %s → %s iniciado por %s.",
+                       cuerpo.origen, cuerpo.destino,
+                       usuario_de(sesion) or "anónimo")
+    return r
+
+
+@router.post(
+    "/db/traspaso-historico/parar",
+    tags=["Bases de datos"],
+    summary="Parar el traspaso del histórico",
+    description="Lo para al acabar el lote en curso. Lo copiado se queda; "
+                "volver a empezarlo sigue desde ese punto.",
+)
+async def parar_traspaso(
+    request: Request,
+    sesion: Optional[Sesion] = Depends(exigir_rol("Supervisor")),
+) -> Dict[str, Any]:
+    return await _traspaso(request).cancelar()

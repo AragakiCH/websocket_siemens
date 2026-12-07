@@ -78,9 +78,16 @@ import {
   resolverRango,
   RANGOS,
   aValorLocal,
-  ventanaUtc,
+  ventanaEnTabla,
+  nombreZonaTabla,
+  mensajeRangoExcesivo,
+  AYUDA_PUNTOS,
 } from './historico';
-import { listarGrupos, type GrupoHistorico } from '../../../../services/historicoApi';
+import {
+  ajustesHistorico,
+  listarGrupos,
+  type GrupoHistorico,
+} from '../../../../services/historicoApi';
 import { useDescargaHistorico, useGrabacionTrend } from './grabacion';
 import { partirId } from '../../../../services/escrituraApi';
 import { ColumnaTrend } from './ColumnaTrend';
@@ -164,6 +171,8 @@ export interface ConfigTrend {
   /** Cuánto se GUARDA en memoria para poder retroceder, en segundos. */
   retencionSeg: number;
   mostrarLeyenda: boolean;
+  /** Filas de la tabla de valores que se ven sin tener que desplazarla. */
+  leyendaFilas: number;
   mostrarRejilla: boolean;
   /** Autoescala el eje Y a lo que haya en pantalla. */
   autoEscala: boolean;
@@ -254,6 +263,7 @@ export const CONFIG_TREND: ConfigTrend = {
   ventanaSeg: 60,
   retencionSeg: 1800,
   mostrarLeyenda: true,
+  leyendaFilas: 8,
   mostrarRejilla: true,
   autoEscala: true,
   min: '',
@@ -407,6 +417,7 @@ export function leerConfigTrend(config: any): ConfigTrend {
     limiteSerie: Number(c.limiteSerie) > 0 ? Number(c.limiteSerie) : 1000,
     mostrarRegla: c.mostrarRegla !== false,
     mostrarLeyenda: c.mostrarLeyenda !== false,
+    leyendaFilas: Math.min(12, Math.max(2, Math.round(Number(c.leyendaFilas)) || 8)),
     mostrarRejilla: c.mostrarRejilla !== false,
     autoEscala: c.autoEscala !== false,
     min: typeof c.min === 'string' ? c.min : '',
@@ -543,38 +554,22 @@ export function prefijoComun(nombres: string[]): string {
 const ROJO_GRABANDO = '#ef4444';
 
 /**
- * Ancho máximo de la vista INICIAL en histórico, en segundos.
+ * La vista con la que abre un rango histórico: DESDE EL PRIMER DATO REAL
+ * HASTA EL FINAL DEL RANGO.
  *
- * Al filtrar 8 horas el gráfico encuadraba las 8 horas: si lo grabado eran los
- * últimos 20 minutos, las líneas ocupaban un 4 % del ancho y se veían como un
- * bloque de color pegado al borde. Ahora se abre en 5 minutos como mucho; el
- * rango entero sigue cargado y se recorre con ±1 h, las flechas o arrastrando,
- * y «Ver todo» lo enseña completo.
+ * Por qué no el rango entero, sin más: un turno de 8 h con datos solo en los
+ * últimos 20 minutos dejaría las líneas en un 4 % del ancho, pegadas al
+ * borde. Arrancando en el primer dato, lo que hay se ve a todo lo ancho.
  *
- * Por qué 5 y no 30: se probó con 30 y, con señales que graban varias veces
- * por segundo, seguían viéndose apiñadas. 5 min deja las líneas legibles y
- * aún da contexto. Para señales MUY lentas (horas) quedará casi plano: si
- * hace falta, esto pasa a ser una opción del Inspector.
- */
-const VISTA_INICIAL_MAX_S = 300;
-
-/**
- * La vista con la que abre un rango histórico.
+ * Por qué ya no «5 minutos como mucho»: esa regla era de cuando el histórico
+ * traía las mil ÚLTIMAS filas del rango — un trozo denso al final, que había
+ * que abrir ampliado para leerlo. Ahora el servidor reparte los puntos por
+ * el rango ENTERO (ver `leerTendencia`): abrir en cinco minutos de un rango
+ * de un mes enseñaría uno o dos puntos por variable, es decir, rayas planas.
  *
- * Arranca en el PRIMER DATO REAL, no en «desde»: un turno de 8 h con datos
- * solo al final abriría en minutos vacíos. Termina 5 min después o donde
- * acabe el rango, lo que llegue antes. Un rango corto se ve entero.
- *
- * NO SE RELLENA HACIA ATRÁS. La primera versión, si desde el primer dato
- * hasta el final quedaban menos de 30 min, corría la ventana hacia atrás
- * para que siguiera midiendo el máximo: con 11 min de datos al final de un turno,
- * dos tercios del gráfico salían vacíos y los datos apretados en el tercio
- * derecho — justo lo que se quería evitar. Ahora la ventana es lo que hay
- * con datos, a todo lo ancho. Solo se garantiza un mínimo (`MIN_VISTA_S`)
- * para que un dato suelto al final no deje una ventana de dos segundos.
- *
- * SIN NINGÚN DATO se enseña el rango ENTERO, como antes: no hay nada que
- * ampliar, y las etiquetas de ese rango (que sí se dibujan sin líneas) pueden
+ * Se garantiza un mínimo (`MIN_VISTA_S`) para que un dato suelto al final no
+ * deje una ventana de dos segundos. SIN NINGÚN DATO se enseña el rango
+ * entero: las etiquetas de ese rango (que sí se dibujan sin líneas) pueden
  * estar en cualquier punto de él.
  */
 function vistaInicialHist(
@@ -582,11 +577,10 @@ function vistaInicialHist(
   primerDato: number | null
 ): { min: number; max: number } {
   const [d, h] = rango;
-  if (primerDato == null || h - d <= VISTA_INICIAL_MAX_S) return { min: d, max: h };
+  if (primerDato == null) return { min: d, max: h };
   const ini = primerDato > d && primerDato < h ? primerDato : d;
-  const fin = Math.min(h, ini + VISTA_INICIAL_MAX_S);
   const MIN_VISTA_S = 60;
-  return { min: fin - ini >= MIN_VISTA_S ? ini : Math.max(d, fin - MIN_VISTA_S), max: fin };
+  return { min: h - ini >= MIN_VISTA_S ? ini : Math.max(d, h - MIN_VISTA_S), max: h };
 }
 
 /** Lo que dice «Filtrar histórico» cuando el trend no tiene grupo. */
@@ -621,10 +615,24 @@ function asegurarEstilos(): void {
 }
 
 /** Duración legible de la ventana: «1 min», «30 s», «2 h». */
+/**
+ * Qué se está viendo cuando el histórico llega resumido (ver
+ * `Historizador.tendencia` en el backend: `resumido` y `muestreado`).
+ */
+function textoResumen(modo: string, puntos: number): string {
+  // CORTO a propósito: en la barra del gráfico cabe una línea, y en una
+  // pantalla táctil no hay `title` que enseñe el resto.
+  return modo === 'muestreado'
+    ? `Resumen: ${puntos} muestras por variable repartidas por todo el rango. Para ver todos los datos, acorta el rango.`
+    : 'Resumen: mínimo y máximo de cada tramo, sin perder picos. Para ver todos los datos, acorta el rango.';
+}
+
 function fmtDuracion(seg: number): string {
   if (seg < 90) return `${Math.round(seg)} s`;
   if (seg < 5400) return `${Math.round(seg / 60)} min`;
-  return `${(seg / 3600).toFixed(seg % 3600 === 0 ? 0 : 1)} h`;
+  if (seg < 172_800) return `${(seg / 3600).toFixed(seg % 3600 === 0 ? 0 : 1)} h`;
+  // De dos días en adelante, en días: «4392 h» no le dice nada a nadie.
+  return `${Math.round(seg / 86_400)} d`;
 }
 
 // ─── Opciones de uPlot ───────────────────────────────────────────
@@ -1162,8 +1170,8 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
   const volverAVivo = useCallback(() => {
     const u = plot.current;
     // En histórico no hay «presente» al que volver, así que hace lo
-    // equivalente: devolver la VISTA INICIAL (5 min desde el primer dato),
-    // que es donde se empezó. Las 8 h enteras están en «Ver todo».
+    // equivalente: devolver la VISTA INICIAL (desde el primer dato hasta el
+    // final del rango), que es donde se empezó.
     if (esHistoricoRef.current) {
       const r = rangoHistRef.current;
       if (u && r) u.setScale('x', vistaInicialHist(r, primerDatoHistRef.current));
@@ -1552,7 +1560,7 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
 
     // Los LÍMITES siguen siendo el rango pedido (hasta dónde se puede ir con
     // los gestos, ver `rangoHistRef`); lo que cambia es la vista de partida:
-    // 5 min como mucho, desde el primer dato. Ver `vistaInicialHist`.
+    // desde el primer dato hasta el final. Ver `vistaInicialHist`.
     const r = rangoHistRef.current;
     if (!r) return;
     u.setScale('x', vistaInicialHist(r, primerDatoHistRef.current));
@@ -1596,7 +1604,8 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
   const duracionVista = vista ? fmtDuracion(vista.max - vista.min) : '';
 
   /**
-   * Valor que enseñan la leyenda y la regla.
+   * Valor que enseña la REGLA (la caja del cursor). La tabla de abajo no lo
+   * usa: enseña siempre el valor en vivo (`valorVivo`).
    *
    * Cuando se está señalando sale de `u.data`, NO del búfer. Es el cambio que
    * hace que la regla funcione igual en los dos modos: `u.data` es lo que el
@@ -1622,6 +1631,22 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
       }
       return null;
     }
+    const v = variables.find((x) => x.id === variableId);
+    if (!v || v.value === null || v.value === undefined) return null;
+    const n = typeof v.value === 'number' ? v.value : Number(v.value);
+    return Number.isFinite(n) ? n : null;
+  };
+
+  /**
+   * El valor EN VIVO de una variable: lo que enseña la tabla de abajo.
+   *
+   * SIEMPRE el de ahora mismo, se señale lo que se señale en el gráfico y se
+   * esté viendo el presente o un rango del histórico. El valor del instante
+   * señalado sale en la caja que acompaña al cursor (`valorDe`), no aquí:
+   * antes la tabla cambiaba al pasar el ratón y dejaba de decir cómo está la
+   * máquina, que es para lo que se mira (observación de planta, dic 2026).
+   */
+  const valorVivo = (variableId: string): number | null => {
     const v = variables.find((x) => x.id === variableId);
     if (!v || v.value === null || v.value === undefined) return null;
     const n = typeof v.value === 'number' ? v.value : Number(v.value);
@@ -1672,13 +1697,22 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
   // columna a todo lo ancho dejaba el nombre en un extremo y el valor en el
   // otro. Mínimo 2 filas, para que con 2 variables queden una debajo de
   // otra en la columna izquierda (como con 4), no separadas a los lados.
+  //
+  // CUÁNTAS FILAS SE VEN lo decide quien diseña (`leyendaFilas`, 8 por
+  // defecto: dieciséis variables a la vista). Antes eran 4 fijas, y con un
+  // gráfico de quince variables había que desplazar la tabla para ver la
+  // mitad. No pasa nunca del 45 % del alto del widget: en un trend pequeño
+  // manda el gráfico y la tabla se desplaza.
   const columnasLeyenda = 2;
-  const leyendaConScroll = dibujables.length > 8;
   const filasLeyenda = Math.max(2, Math.ceil(dibujables.length / columnasLeyenda));
+  const leyendaConScroll = filasLeyenda > cfg.leyendaFilas;
   const columnaDe = (pos: number) =>
     leyendaConScroll ? pos % columnasLeyenda : Math.floor(pos / filasLeyenda);
-  // 4 filas (alto de línea 1.6) + 3 huecos de 2 px (el relleno va aparte).
-  const altoLeyenda4 = Math.ceil(4 * tamLeyenda * 1.6 + 3 * 2);
+  // N filas (alto de línea 1.6) + N-1 huecos de 2 px + el relleno (6 + 6).
+  const filasALaVista = Math.min(filasLeyenda, cfg.leyendaFilas);
+  const altoLeyenda = Math.ceil(filasALaVista * tamLeyenda * 1.6 + (filasALaVista - 1) * 2) + 12;
+  // En histórico la tabla sigue en vivo y el gráfico no: se dice en un rótulo.
+  const rotuloLeyenda = esHistorico && interactivo;
 
   // ---- EJE Y -------------------------------------------------------------- //
   //
@@ -2388,6 +2422,38 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
           {mensajeGrab || etiquetaVista}
         </span>
 
+        {/* ── ESTO ES UN RESUMEN ── cuando en el rango hay más datos guardados
+            que puntos se dibujan. Se dice, y se dice cómo: nadie debería
+            tomar seis meses resumidos por el dato segundo a segundo. En una
+            pantalla táctil el `title` no se ve, así que al pulsarlo el texto
+            sale en la barra. */}
+        {esHistorico && !hist.cargando && hist.puntos > 0 && hist.modo !== 'completo' && (
+          <button
+            type="button"
+            data-trend-resumen={hist.modo}
+            title={textoResumen(hist.modo, limiteHist)}
+            onClick={() => setAvisoBarra(textoResumen(hist.modo, limiteHist))}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              height: 21,
+              padding: '0 8px',
+              flexShrink: 0,
+              borderRadius: 999,
+              border: `1px solid ${tema.borde}`,
+              background: tema.chapa,
+              color: tema.tintaSuave,
+              fontSize: 9.5,
+              fontWeight: 700,
+              letterSpacing: '.09em',
+              cursor: 'pointer',
+              fontFamily: 'inherit',
+            }}
+          >
+            RESUMEN
+          </button>
+        )}
+
         {/* ── FILTRAR EL HISTORIZADOR ── solo en la Vista Previa y si el
             trend está configurado en vivo. Con el filtro puesto, el botón
             pasa a «Volver a en vivo» y al lado queda el lápiz para cambiarlo. */}
@@ -2777,14 +2843,14 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
             {grupoHist
               ? 'No hay nada guardado en este rango.'
               : 'Elige un grupo del historizador en Propiedades.'}
-            {/* La ventana REAL que se consultó, en UTC, que es como está la
-                tabla. Sin este renglón, «no hay nada» es indistinguible de
-                «pedí otra hora sin darme cuenta» — y con cinco horas de
-                diferencia horaria, lo segundo pasa constantemente. */}
+            {/* La ventana REAL que se consultó, escrita como está en la tabla
+                (en la hora de la planta, salvo que la base guarde UTC). Sin
+                este renglón, «no hay nada» es indistinguible de «pedí otra
+                hora sin darme cuenta». */}
             {grupoHist && ventanaHist.desde && ventanaHist.hasta && (
               <span style={{ fontSize: 10, opacity: 0.7, fontFamily: 'monospace' }}>
-                {ventanaHist.desde.slice(0, 19).replace('T', ' ')} →{' '}
-                {ventanaHist.hasta.slice(0, 19).replace('T', ' ')} UTC
+                {ventanaEnTabla(ventanaHist.desde, ventanaHist.hasta, ajustesHistorico().zonaTabla)}
+                {nombreZonaTabla(ajustesHistorico().zonaTabla) === 'UTC' ? ' UTC' : ''}
               </span>
             )}
 
@@ -2962,36 +3028,56 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
           con seis series los nombres quedaban a saltos y el número que
           interesa no estaba dos veces en el mismo sitio.
 
-          Enseña el valor DEL INSTANTE SEÑALADO cuando el cursor está sobre el
-          gráfico, y el valor en vivo cuando no. Es lo que convierte «vi un pico
-          hace dos minutos» en un número que se puede leer. */}
+          Enseña SIEMPRE el valor en vivo. El del instante señalado va en la
+          caja del cursor, sobre el gráfico: la tabla es el «cómo está ahora». */}
       {cfg.mostrarLeyenda && (
         <div
           className="psi-trend-leyenda"
           style={{
             ['--tl-barra' as any]: tema.borde,
             ['--tl-barra-encima' as any]: tema.tintaSuave,
-            // EN COLUMNAS, LLENADAS DE ARRIBA ABAJO (como la pantalla de
-            // planta): nombre a la izquierda, valor alineado a la derecha y
-            // todas las filas a la misma altura. Antes cada elemento medía lo
-            // que le tocaba y los valores quedaban a saltos.
-            display: 'grid',
-            gridTemplateColumns: `repeat(${columnasLeyenda}, minmax(0, 1fr))`,
-            gridTemplateRows: leyendaConScroll ? undefined : `repeat(${filasLeyenda}, auto)`,
-            gridAutoFlow: leyendaConScroll ? 'row' : 'column',
-            columnGap: 28,
-            rowGap: 2,
             padding: '6px 14px',
-            maxHeight: leyendaConScroll ? altoLeyenda4 : '40%',
+            maxHeight: `min(${altoLeyenda + (rotuloLeyenda ? Math.ceil(Math.max(9, tamLeyenda - 2) * 1.6) + 2 : 0)}px, 45%)`,
             overflowY: 'auto',
             flexShrink: 0,
             background: tema.chapa,
             borderTop: `1px solid ${tema.borde}`,
           }}
         >
+          {rotuloLeyenda && (
+            <div
+              data-leyenda-rotulo
+              style={{
+                marginBottom: 2,
+                fontSize: Math.max(9, tamLeyenda - 2),
+                lineHeight: 1.6,
+                fontWeight: 700,
+                letterSpacing: '.08em',
+                textTransform: 'uppercase',
+                color: tema.vivo,
+              }}
+            >
+              Valores en vivo
+            </div>
+          )}
+          <div
+            data-leyenda-filas
+            style={{
+              // EN COLUMNAS, LLENADAS DE ARRIBA ABAJO (como la pantalla de
+              // planta): nombre a la izquierda, valor alineado a la derecha y
+              // todas las filas a la misma altura. Antes cada elemento medía lo
+              // que le tocaba y los valores quedaban a saltos.
+              display: 'grid',
+              gridTemplateColumns: `repeat(${columnasLeyenda}, minmax(0, 1fr))`,
+              gridTemplateRows: leyendaConScroll ? undefined : `repeat(${filasLeyenda}, auto)`,
+              gridAutoFlow: leyendaConScroll ? 'row' : 'column',
+              columnGap: 28,
+              rowGap: 2,
+            }}
+          >
           {dibujables.map(({ s, i }, pos) => {
             const v = variables.find((x) => x.id === s.variableId);
-            const valor = valorDe(s.variableId, pos);
+            const valor = valorVivo(s.variableId);
             const completo = s.etiqueta || v?.name || '—';
             const corto = prefijo && completo.startsWith(prefijo)
               ? completo.slice(prefijo.length)
@@ -3066,6 +3152,7 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
               </span>
             );
           })}
+          </div>
         </div>
       )}
     </div>
@@ -3534,8 +3621,17 @@ function InspectorTrend({ config, setConfig }: InspectorCtx) {
   const repetidos = new Set(efectivos.filter((c, i) => efectivos.indexOf(c) !== i));
 
   const tonos = sugerencias(isDark);
-  const ventanaEnUtc =
-    cfg.rango === 'personalizado' ? ventanaUtc(cfg.desde, cfg.hasta) : '';
+  // El rango fijo, escrito como está en la tabla (ver `ventanaEnTabla`).
+  const rangoFijo =
+    cfg.rango === 'personalizado' ? resolverRango(cfg.rango, cfg.desde, cfg.hasta) : null;
+  const ajustesHist = ajustesHistorico();
+  const ventanaTabla = rangoFijo
+    ? ventanaEnTabla(rangoFijo.desde, rangoFijo.hasta, ajustesHist.zonaTabla)
+    : '';
+  const rangoDeMas =
+    !!rangoFijo &&
+    Date.parse(rangoFijo.hasta) - Date.parse(rangoFijo.desde) >
+      ajustesHist.maxDias * 86_400_000 + 60_000;
 
   return (
     <>
@@ -3856,16 +3952,20 @@ function InspectorTrend({ config, setConfig }: InspectorCtx) {
                 />
               </label>
 
-              {/* LA LÍNEA MÁS ÚTIL DE ESTE PANEL.
-                  Las horas de arriba son LOCALES; la tabla del historizador
-                  guarda UTC. Son cinco horas de diferencia, y sin verlas
-                  escritas, comparar el HMI con lo que sale en SQL Server
-                  parece un fallo cuando es solo la zona horaria. Esto es,
-                  literalmente, el WHERE que va a ejecutarse. */}
-              {ventanaEnUtc ? (
+              {/* EL RANGO, TAL COMO ESTÁ EN LA TABLA: es lo que hay que
+                  comparar con lo que se ve en SQL Server. Con la tabla en la
+                  hora de la planta (lo normal) coincide con lo de arriba; si
+                  la base guarda UTC, sale en UTC y lo dice. */}
+              {rangoDeMas ? (
+                <p className="rounded-lg bg-amber-50 px-2.5 py-2 text-[11px] leading-relaxed text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
+                  {mensajeRangoExcesivo(ajustesHist.maxDias)}
+                </p>
+              ) : ventanaTabla ? (
                 <p className="rounded-lg bg-slate-50 px-2.5 py-2 font-mono text-[10px] leading-relaxed text-slate-500 dark:bg-navy dark:text-slate-400">
-                  <span className="font-sans font-semibold">En la tabla (UTC): </span>
-                  {ventanaEnUtc}
+                  <span className="font-sans font-semibold">
+                    En la tabla ({nombreZonaTabla(ajustesHist.zonaTabla)}):{' '}
+                  </span>
+                  {ventanaTabla}
                 </p>
               ) : (
                 <p className="rounded-lg bg-amber-50 px-2.5 py-2 text-[11px] leading-relaxed text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
@@ -3891,9 +3991,7 @@ function InspectorTrend({ config, setConfig }: InspectorCtx) {
               <option value="10000">10000 (máximo)</option>
             </select>
             <span className="mt-1 block text-[10px] leading-relaxed text-slate-400">
-              Se pide una consulta POR SERIE, así que este número es de cada
-              una y no se reparte entre todas. Si el rango tiene más muestras
-              que esto, se recorta lo más antiguo y el gráfico lo avisa.
+              {AYUDA_PUNTOS}
             </span>
           </label>
         </>
@@ -4063,6 +4161,29 @@ function InspectorTrend({ config, setConfig }: InspectorCtx) {
           className="h-4 w-4 rounded border-slate-300 text-siemens focus:ring-2 focus:ring-siemens/40 dark:border-navy-slate dark:bg-navy"
         />
       </label>
+
+      {cfg.mostrarLeyenda && (
+        <label className="block">
+          <span className="mb-1 block text-xs font-medium text-slate-500 dark:text-slate-400">
+            Filas de la tabla de valores
+          </span>
+          <input
+            type="number"
+            min={2}
+            max={12}
+            value={cfg.leyendaFilas}
+            onChange={(e) =>
+              set({ leyendaFilas: Math.min(12, Math.max(2, Math.round(Number(e.target.value)) || 8)) })
+            }
+            className={INPUT}
+          />
+          <span className="mt-1 block text-[10px] leading-relaxed text-slate-400">
+            Cuántas filas se ven sin desplazarla (dos variables por fila). La
+            tabla enseña siempre el valor en vivo y no pasa del 45 % del alto
+            del gráfico.
+          </span>
+        </label>
+      )}
 
       <label className="flex items-center justify-between gap-2">
         <span className="text-xs font-medium text-slate-500 dark:text-slate-400">

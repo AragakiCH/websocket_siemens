@@ -686,6 +686,68 @@ class SqlDriver(DbDriver):
         )
 
     # ------------------------------------------------------------------ #
+    # LECTURA ACOTADA — para el histórico, que puede tener cientos de
+    # millones de filas
+    # ------------------------------------------------------------------ #
+    # `query()` recorta con `fetchmany`: el motor resuelve la consulta ENTERA
+    # y solo después se tiran las filas que sobran. Con una tabla pequeña no
+    # se nota; con 169 millones de filas, «la última fila de este tag» se
+    # planifica como «todas las filas de este tag, ordenadas», y eso son
+    # minutos. Estas tres piezas hacen que el límite viaje DENTRO del SQL,
+    # que es donde el motor puede aprovecharlo para ir al índice y parar.
+    def sql_primeras(self, columnas: str, resto: str, n: int) -> str:
+        """
+        `SELECT` de las `n` primeras filas, en la forma de cada motor.
+
+        `resto` es todo lo que va detrás de la lista de columnas
+        (`FROM … WHERE … ORDER BY …`). SQL Server pone el límite delante
+        (`TOP`) y los demás detrás (`LIMIT`); es la única diferencia.
+        """
+        n = max(1, int(n))
+        if self.motor == "mssql":
+            return f"SELECT TOP ({n}) {columnas} {resto}"
+        return f"SELECT {columnas} {resto} LIMIT {n}"
+
+    def marca_texto(self, nombre: str, tipo_columna: str = "",
+                    largo: int = 400) -> str:
+        """
+        La marca `:nombre` de un parámetro de TEXTO que se compara con una
+        columna indexada.
+
+        En SQL Server no da igual cómo se escriba. El driver ODBC manda las
+        cadenas de Python como NVARCHAR, y `tag` es VARCHAR: para compararlos
+        el motor convierte LA COLUMNA, fila a fila, y con las intercalaciones
+        `SQL_…` (la que trae una instalación en inglés) eso le impide usar el
+        índice — recorre la tabla entera en cada consulta. Convirtiendo el
+        PARÁMETRO al tipo de la columna, la columna no se toca y el índice
+        sirve siempre. Si la columna ya es NVARCHAR no hay nada que arreglar.
+        """
+        if self.motor == "mssql" and "nvarchar" not in (tipo_columna or "").lower() \
+                and "nchar" not in (tipo_columna or "").lower():
+            return f"CAST(:{nombre} AS VARCHAR({int(largo)}))"
+        return f":{nombre}"
+
+    async def leer_crudo(
+        self, sql: str, parametros: Optional[Dict[str, Any]] = None
+    ) -> List[tuple]:
+        """
+        Ejecuta un SELECT que YA viene acotado y devuelve sus filas tal cual
+        (tuplas, sin convertir a JSON).
+
+        Pasa por la misma validación de solo-lectura que `query()`. No pone
+        un límite propio: quien llama lo lleva en el SQL (`sql_primeras`).
+        """
+        if self._engine is None:
+            raise RuntimeError("leer_crudo() llamado sin conexión.")
+        validar_sql_lectura(sql)
+        async with self._engine.connect() as conn:
+            resultado = await asyncio.wait_for(
+                conn.execute(text(limpiar_sql(sql)), parametros or {}),
+                timeout=self.timeout_s,
+            )
+            return resultado.fetchall()
+
+    # ------------------------------------------------------------------ #
     # ESCRITURA INTERNA — solo para el historizador
     # ------------------------------------------------------------------ #
     # ⚠️ Estos métodos SALTAN la validación de solo-lectura a propósito, y por

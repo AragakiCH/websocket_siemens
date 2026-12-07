@@ -18,7 +18,9 @@ Es el camino de ESCRITURA del sistema, separado del de los widgets:
   POST   /historian/{grupo_id}/start -> reanudar la captura.
   POST   /historian/{grupo_id}/stop  -> pausar la captura.
   POST   /historian/flush            -> forzar el volcado del buffer.
-  GET    /historian/{grupo_id}/datos -> leer el histórico (widget de tendencia).
+  GET    /historian/{grupo_id}/datos -> leer filas del histórico (Excel, IA).
+  POST   /historian/{grupo_id}/tendencia -> las series de un gráfico de
+                                        tendencia, resumidas en el servidor.
 """
 from __future__ import annotations
 
@@ -371,3 +373,65 @@ async def leer_historico(
     ),
 ) -> dict:
     return await _hist(request).leer(grupo_id, tag, desde, hasta, limite)
+
+
+class PeticionTendencia(BaseModel):
+    """Cuerpo de POST /historian/{grupo_id}/tendencia."""
+
+    tags: List[str] = Field(
+        default_factory=list,
+        description="Las variables del gráfico, SIN el prefijo del PLC "
+                    "(`DB_snap7.temperatura`). Hasta 200.",
+        examples=[["DB_snap7.temperatura", "DB_snap7.presion"]],
+    )
+    desde: str = Field(
+        ..., description="Inicio del rango, ISO 8601 con zona "
+                         "(`2026-12-04T05:00:00Z`).")
+    hasta: str = Field(..., description="Fin del rango, ISO 8601 con zona.")
+    puntos: int = Field(
+        default=1000, ge=50, le=10000,
+        description="Puntos por variable que se quieren dibujar. Si en el "
+                    "rango hay más filas guardadas, el servidor las resume.",
+    )
+
+
+@router.post(
+    "/historian/{grupo_id}/tendencia",
+    tags=TAG,
+    summary="Las series de un gráfico de tendencia",
+    description="Devuelve, de cada variable, hasta `puntos` puntos que "
+                "cubren el rango ENTERO, y su último valor anterior al rango "
+                "(`previo`). El tiempo de respuesta no depende del tamaño de "
+                "la tabla: ninguna consulta la recorre.\n\n"
+                "Cada serie dice cómo salió (`modo`):\n\n"
+                "| `modo` | Qué trae |\n"
+                "|---|---|\n"
+                "| `completo` | Todas las filas del rango, tal cual |\n"
+                "| `resumido` | Se leyeron todas; quedan el mínimo y el "
+                "máximo de cada tramo |\n"
+                "| `muestreado` | Hay demasiadas para leerlas: la primera "
+                "fila de cada tramo |\n\n"
+                "`t` son segundos desde época (UTC) y `v` los valores, en el "
+                "mismo orden. El rango máximo es `PLC_TENDENCIA_MAX_DIAS` "
+                "(seis meses por defecto); por encima responde `ok: false` "
+                "con `codigo: \"rango_excesivo\"`.\n\n"
+                "Si no hay nada en todo el rango, cada serie trae `ultimo`: "
+                "cuándo se guardó esa variable por última vez.",
+    responses={200: {"content": {"application/json": {"example": {
+        "ok": True, "grupo_id": "proceso", "tabla": "plc_prg",
+        "desde": "2026-12-04T05:00:00Z", "hasta": "2026-12-04T13:00:00Z",
+        "puntos": 1000, "max_dias": 186, "ms": 182.4, "consultas": 6,
+        "series": [{
+            "tag": "DB_snap7.temperatura", "modo": "resumido", "filas": 28800,
+            "previo": 52.8, "t": [1796360400.0, 1796360429.0],
+            "v": [52.9, 53.4],
+        }],
+    }}}}},
+)
+async def leer_tendencia(
+    request: Request,
+    grupo_id: str,
+    cuerpo: PeticionTendencia,
+) -> dict:
+    return await _hist(request).tendencia(
+        grupo_id, cuerpo.tags, cuerpo.desde, cuerpo.hasta, cuerpo.puntos)

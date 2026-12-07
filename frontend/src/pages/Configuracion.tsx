@@ -33,6 +33,7 @@ import { fetchRexrothPrograms } from '../services/rexrothApi';
 import { PanelBasesDatos } from '../components/bd/PanelBasesDatos';
 import { PanelCarpetaDatos } from '../components/sistema/PanelCarpetaDatos';
 import { PanelMigracionDatos } from '../components/sistema/PanelMigracionDatos';
+import { PanelTraspasoHistorico } from '../components/sistema/PanelTraspasoHistorico';
 import { PanelEscritura, type EstadoEscritura } from '../components/escritura/PanelEscritura';
 import { listarPermitidos } from '../services/escrituraApi';
 
@@ -1699,6 +1700,12 @@ export function Configuracion() {
                     Datos de la base
                   </h3>
                   <PanelMigracionDatos />
+
+                  {/* El histórico no cabe en un .zip: se copia de base a base.
+                      Ver PanelTraspasoHistorico. */}
+                  <div className="mt-4">
+                    <PanelTraspasoHistorico />
+                  </div>
                 </div>
               </div>
             </>
