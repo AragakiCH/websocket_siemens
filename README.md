@@ -258,9 +258,10 @@ meses con cientos de millones de filas guardadas, qué es «Puntos por
 serie», el tope de seis meses y cuánto ocupa el histórico en la base:
 [`docs/TENDENCIAS_HISTORICO.md`](docs/TENDENCIAS_HISTORICO.md).
 
-**Pasar el histórico a PostgreSQL:** cuando SQL Server Express se queda sin
-sitio, cómo copiar el histórico a otra base desde Configuración, sin borrar
-nada y sin parar la planta:
+**Pasar todo a PostgreSQL:** cuando SQL Server Express se queda sin sitio,
+cómo copiar la base entera (cuentas, alarmas, recetas, histórico) a otra
+desde Configuración, sin crear tablas a mano, sin borrar nada y sin parar la
+planta:
 [`docs/PASAR_HISTORICO_A_POSTGRESQL.md`](docs/PASAR_HISTORICO_A_POSTGRESQL.md).
 
 **Llevar un proyecto a otro equipo:** qué viaja en el fichero, por qué las

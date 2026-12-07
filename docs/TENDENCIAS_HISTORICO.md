@@ -172,7 +172,7 @@ más cara:
 | **Quitar el índice `(plc_id, ts)`**, que las tendencias no usan | ~20 % | Las consultas propias que filtren por PLC y fecha irían más lentas. `DROP INDEX idx_plc_prg_plc_ts ON plc_prg` |
 | **Compresión de página** (SQL Server 2016 SP1 o posterior, también Express) | Habitualmente 50 – 70 % en tablas así | Un poco de CPU. `ALTER INDEX ALL ON plc_prg REBUILD WITH (DATA_COMPRESSION = PAGE)` |
 | **Tabla compacta** (un número por tag en vez de su nombre, sin `id` ni `ts_local`) | ×5 – ×6 (~25 bytes por fila) | Cambio de programa y migración de lo guardado |
-| **Otro motor**: PostgreSQL (el programa ya lo admite) o SQL Server Standard | Sin tope de tamaño: el límite es el disco | Instalación; licencia en el caso de Standard. El histórico se pasa desde Configuración: [`PASAR_HISTORICO_A_POSTGRESQL.md`](PASAR_HISTORICO_A_POSTGRESQL.md) |
+| **Otro motor**: PostgreSQL (el programa ya lo admite) o SQL Server Standard | Sin tope de tamaño: el límite es el disco | Instalación; licencia en el caso de Standard. La base entera se pasa desde Configuración: [`PASAR_HISTORICO_A_POSTGRESQL.md`](PASAR_HISTORICO_A_POSTGRESQL.md) |
 
 Los dos comandos de SQL Server son de administrador de la base, tardan
 (reconstruyen la tabla) y **no se han probado aquí**: primero en una copia.

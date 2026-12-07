@@ -230,18 +230,32 @@ async def importar_datos(
 # TRASPASO DEL HISTÓRICO, de una conexión a otra, sin fichero
 # ====================================================================== #
 # El .zip de arriba es para lo que cabe en un fichero y hay que renumerar
-# (recetas, alarmas, cuentas). El histórico son cientos de millones de filas:
-# se copia directamente de base a base, por lotes y en segundo plano. Ver
-# `app/db/traspaso_historico.py`.
+# (recetas, alarmas, cuentas). Una base con histórico son cientos de millones
+# de filas: se copia ENTERA directamente de base a base, por lotes y en
+# segundo plano. Ver `app/db/traspaso_historico.py`. (La ruta conserva el
+# nombre de su primera versión, que solo llevaba el histórico.)
 class PeticionTraspaso(BaseModel):
-    origen: str = Field(..., description="`db_id` de la base que tiene el "
-                                         "histórico hoy.", examples=["local"])
+    origen: str = Field(..., description="`db_id` de la base que se usa hoy.",
+                        examples=["local"])
     destino: str = Field(..., description="`db_id` de la base adonde se copia.",
                          examples=["postgres"])
     mover_grupos: bool = Field(
         default=False,
         description="Al terminar, los grupos del historizador que guardaban "
-                    "en `origen` pasan a guardar en `destino`.")
+                    "en `origen` pasan a guardar en `destino` (solo el "
+                    "histórico cambia de base). Se ignora con `cambiar`.")
+    cambiar: bool = Field(
+        default=False,
+        description="Al terminar, el programa pasa a usar la base nueva para "
+                    "TODO: la conexión `origen` queda apuntando a la base de "
+                    "`destino` y la anterior se guarda como "
+                    "`<origen>_anterior`.")
+    admin_usuario: str = Field(
+        default="",
+        description="Cuenta de administrador de la base de destino. Solo hace "
+                    "falta si el usuario de esa conexión no puede crear "
+                    "tablas. Se usa durante la copia y NO se guarda.")
+    admin_password: str = Field(default="", description="Su contraseña.")
 
 
 def _traspaso(request: Request):
@@ -251,10 +265,13 @@ def _traspaso(request: Request):
 @router.get(
     "/db/traspaso-historico",
     tags=["Bases de datos"],
-    summary="Cómo va el traspaso del histórico",
-    description="El estado del último traspaso: tablas, filas copiadas, "
+    summary="Cómo va la copia de una base a otra",
+    description="El estado de la última copia: tablas, filas copiadas, "
                 "velocidad y lo que falta. `estado` es `nunca`, `en_curso`, "
-                "`terminado`, `cancelado` o `error`.",
+                "`terminado`, `cancelado` o `error`. Con `error`, `codigo` "
+                "dice si hace falta algo de quien la lanzó: "
+                "`sin_permiso_tablas` (dar la cuenta de administrador del "
+                "destino) o `destino_con_datos` (elegir una base vacía).",
 )
 async def estado_traspaso(
     request: Request,
@@ -266,18 +283,22 @@ async def estado_traspaso(
 @router.post(
     "/db/traspaso-historico",
     tags=["Bases de datos"],
-    summary="Copiar el histórico de una base a otra",
+    summary="Copiar una base entera a otra",
     description=(
-        "Copia `plc_prg` y las tablas de los grupos del historizador de la "
-        "conexión `origen` a la conexión `destino`, sean del motor que sean "
-        "(de SQL Server a PostgreSQL, por ejemplo), **en segundo plano**: "
-        "responde enseguida y el avance se consulta con el `GET`.\n\n"
-        "**No borra nada** del origen. **No duplica**: antes de copiar busca "
-        "qué parte está ya en el destino y sigue desde ahí, así que se puede "
-        "parar, reiniciar el programa y volver a llamar.\n\n"
-        "Las tablas tienen que existir ya en el destino (las crea el "
-        "asistente «Crear base de datos»). Recetas, alarmas y cuentas no van "
-        "aquí: van con el `.zip` de `…/datos/exportar`."
+        "Copia TODAS las tablas de la conexión `origen` a la conexión "
+        "`destino`, sean del motor que sean (de SQL Server a PostgreSQL, por "
+        "ejemplo), **en segundo plano**: responde enseguida y el avance se "
+        "consulta con el `GET`.\n\n"
+        "**Crea las tablas** que falten en el destino: no hay que preparar "
+        "nada, basta con que la base exista. Las del HMI (cuentas, alarmas, "
+        "recetas, histórico) entran **con sus mismos `id`**, así que las "
+        "pantallas siguen apuntando a las mismas filas. Las tablas que no "
+        "son del programa se copian con su estructura básica.\n\n"
+        "**No borra nada** del origen. **No duplica**: se puede parar, "
+        "reiniciar el programa y volver a llamar, y sigue donde se quedó.\n\n"
+        "Se niega si el destino ya tiene datos propios (otras cuentas, otras "
+        "recetas): para juntar dos bases está el `.zip` de "
+        "`…/datos/exportar`, que fusiona."
     ),
 )
 async def iniciar_traspaso(
@@ -286,20 +307,26 @@ async def iniciar_traspaso(
     sesion: Optional[Sesion] = Depends(exigir_rol("Supervisor")),
 ) -> Dict[str, Any]:
     r = await _traspaso(request).iniciar(
-        cuerpo.origen, cuerpo.destino, cuerpo.mover_grupos, usuario_de(sesion))
+        cuerpo.origen, cuerpo.destino, cuerpo.mover_grupos, usuario_de(sesion),
+        cambiar=cuerpo.cambiar, admin_usuario=cuerpo.admin_usuario.strip(),
+        admin_password=cuerpo.admin_password)
     if r.get("ok"):
+        # La cuenta de administrador NO va a la auditoría: ni el nombre.
         _auditar(request, "bd.historico.traspaso", sesion, cuerpo.origen,
-                 {"destino": cuerpo.destino, "mover_grupos": cuerpo.mover_grupos})
-        logger.warning("Traspaso del histórico %s → %s iniciado por %s.",
+                 {"destino": cuerpo.destino, "mover_grupos": cuerpo.mover_grupos,
+                  "cambiar": cuerpo.cambiar,
+                  "con_admin": bool(cuerpo.admin_usuario.strip())})
+        logger.warning("Copia de la base %s → %s iniciada por %s%s.",
                        cuerpo.origen, cuerpo.destino,
-                       usuario_de(sesion) or "anónimo")
+                       usuario_de(sesion) or "anónimo",
+                       " (con cambio de base al terminar)" if cuerpo.cambiar else "")
     return r
 
 
 @router.post(
     "/db/traspaso-historico/parar",
     tags=["Bases de datos"],
-    summary="Parar el traspaso del histórico",
+    summary="Parar la copia de una base a otra",
     description="Lo para al acabar el lote en curso. Lo copiado se queda; "
                 "volver a empezarlo sigue desde ese punto.",
 )

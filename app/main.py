@@ -227,6 +227,9 @@ async def lifespan(app: FastAPI):
     # app/db/traspaso_historico.py). Se crea parado: lo arranca un Supervisor.
     app.state.traspaso_historico = TraspasoHistorico(
         db_manager, historizador, settings)
+    # Si la copia acaba cambiando el programa de base, el CRUD tiene que
+    # volver a mirar qué columnas hay: son las de otro motor.
+    app.state.traspaso_historico.al_cambiar.append(crud_manager.invalidar_columnas)
     app.state.grabador = grabador
     app.state.project_store = project_store
     app.state.tags_en_uso = tags_en_uso

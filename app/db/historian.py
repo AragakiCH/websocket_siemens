@@ -903,6 +903,19 @@ class Historizador:
                 "mensaje": f"Grupo '{grupo_id}' eliminado. "
                            f"Los datos ya guardados NO se borran."}
 
+    def olvidar_columnas(self) -> None:
+        """
+        Olvida lo que se sabía de las tablas de TODOS los grupos.
+
+        Lo llama la copia de una base a otra cuando el programa cambia de
+        base: el `db_id` de los grupos es el mismo, pero detrás hay otro
+        motor, y las columnas y sus tipos se miraron en el anterior.
+        """
+        for grupo in self.grupos.values():
+            grupo._tabla_lista = False
+            grupo._mapa = {}
+            grupo._tipo_tag = None
+
     def mover_grupos(self, origen: str, destino: str,
                      tablas: Optional[List[str]] = None) -> List[str]:
         """

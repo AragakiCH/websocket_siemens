@@ -374,6 +374,74 @@ class DbManager:
             self._elevacion_fallida.pop(db_id, None)
         return r
 
+    async def cambiar_base(self, actual_id: str, nueva_id: str) -> dict:
+        """
+        El programa deja de usar la base de `actual_id` y pasa a usar la de
+        `nueva_id`, SIN que cambie el identificador que usa todo lo demás.
+
+        Las pantallas, las consultas guardadas, los grupos del historizador
+        y «la base por defecto» apuntan a una conexión por su `db_id`. Así
+        que no se les cambia nada a ellos: se cambia lo que hay DETRÁS del
+        id. La conexión `actual_id` pasa a tener el servidor, la base y el
+        usuario de `nueva_id`; y lo que tenía antes se guarda aparte, como
+        `<actual_id>_anterior`, por si hay que volver o consultar algo.
+
+        Lo usa la copia de una base a otra (`app/db/traspaso_historico.py`)
+        cuando ya está todo copiado con sus mismos `id`.
+
+        Devuelve `{"activa_id", "anterior_id"}`.
+        """
+        from dataclasses import replace
+
+        async with self._lock:
+            s = self._store
+            actual = s.conexiones.get(actual_id)
+            nueva = s.conexiones.get(nueva_id)
+            if actual is None or nueva is None:
+                raise KeyError("No existe alguna de las dos conexiones.")
+            anterior_id = f"{actual_id}_anterior"
+            n = 2
+            while anterior_id in s.conexiones:
+                anterior_id = f"{actual_id}_anterior{n}"
+                n += 1
+            # La contraseña va cifrada con la clave del almacén, que es la
+            # misma para todas: se copia tal cual, sin pasar por texto plano.
+            entra = replace(nueva, db_id=actual_id, autoconectar=True)
+            sale = replace(
+                actual, db_id=anterior_id,
+                nombre=f"{actual.nombre or actual_id} (anterior)")
+            # Mismo ORDEN: la primera conexión es la de por defecto.
+            orden = {}
+            for db_id, c in s.conexiones.items():
+                if db_id == actual_id:
+                    orden[actual_id] = entra
+                elif db_id != nueva_id:
+                    orden[db_id] = c
+            orden[anterior_id] = sale
+            s.conexiones.clear()
+            s.conexiones.update(orden)
+            # Lo que colgaba del id de la conexión nueva la sigue.
+            for consulta in s.consultas.values():
+                if consulta.db_id == nueva_id:
+                    consulta.db_id = actual_id
+            for grupo in s.historicos.values():
+                if grupo.get("db_id") == nueva_id:
+                    grupo["db_id"] = actual_id
+            s.guardar()
+            for db_id in (actual_id, nueva_id):
+                driver = self._drivers.pop(db_id, None)
+                if driver is not None:
+                    try:
+                        await driver.disconnect()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._estados.pop(db_id, None)
+                self._errores.pop(db_id, None)
+                self._elevacion_fallida.pop(db_id, None)
+        logger.info("La conexión '%s' usa ahora la base de '%s'; la anterior "
+                    "queda guardada como '%s'.", actual_id, nueva_id, anterior_id)
+        return {"activa_id": actual_id, "anterior_id": anterior_id}
+
     async def baja_conexion(self, db_id: str) -> dict:
         """Cierra el pool y borra la conexión y sus consultas."""
         async with self._lock:
