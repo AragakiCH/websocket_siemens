@@ -105,6 +105,15 @@ a = Analysis(
         "aiosqlite",
         "aiomysql",
         "asyncpg",
+        # asyncpg está compilado (Cython) en DOS binarios, y el primero
+        # (`protocol`) importa al segundo (`pgproto.pgproto`) desde dentro del
+        # propio binario, donde PyInstaller no puede leer los `import`. Sin
+        # esta línea el .exe lleva asyncpg a medias: al conectar con
+        # PostgreSQL falla con "No module named 'asyncpg.pgproto.pgproto'" y
+        # la aplicación dice que falta el conector, aunque esté instalado en
+        # el venv que compiló.
+        "asyncpg.pgproto.pgproto",
+        "asyncpg.protocol.protocol",
         # Zona horaria en Windows: sin esto `ZoneInfo("America/Lima")` falla.
         "tzdata",
     ],

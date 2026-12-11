@@ -103,6 +103,7 @@ from app.db.sql_driver import (
     _prefijo_seguro,
     _serializable,
     a_utc,
+    ts_local_para_motor,
     ts_para_motor,
 )
 
@@ -395,6 +396,9 @@ class _Importador:
         self.driver = driver
         self.conn = conn
         self.motor = driver.motor
+        from app.config.settings import get_settings
+        # La zona de la planta: en ella se escribe `ts_local`.
+        self.zona_planta = get_settings().zona_horaria()
         self.p = _prefijo_seguro(prefijo)
         self.fusionar = modo != "añadir"
         self.usuarios = usuarios if usuarios in MODOS_USUARIOS else "inactivos"
@@ -473,9 +477,17 @@ class _Importador:
         sql = f"SELECT id, {', '.join(cols)} FROM {tabla}"
         params: Dict[str, Any] = {}
         if rango_ts and t.historico:
+            # El rango viene redondeado a milisegundos (así se comparan las
+            # claves) y la base guarda microsegundos: sin este margen, las
+            # lecturas del ÚLTIMO instante del fichero quedaban fuera por
+            # unas micras, no se veían como repetidas y volver a importar
+            # las duplicaba. Lo que entre de más por el margen no estorba:
+            # solo cuenta lo que coincide en la clave.
+            from datetime import timedelta
+            margen = timedelta(milliseconds=2)
             sql += " WHERE ts >= :a AND ts <= :b"
-            params = {"a": ts_para_motor(rango_ts[0], self.motor),
-                      "b": ts_para_motor(rango_ts[1], self.motor)}
+            params = {"a": ts_para_motor(a_utc(rango_ts[0]) - margen, self.motor),
+                      "b": ts_para_motor(a_utc(rango_ts[1]) + margen, self.motor)}
         r = await self.conn.execute(text(sql), params)
         salida: Dict[Tuple[Any, ...], int] = {}
         for fila in r.fetchall():
@@ -603,6 +615,16 @@ class _Importador:
                         fila[col_real] = None
                         continue
                     fila[col_real] = nuevo
+                elif col.lower() == "ts_local":
+                    # `ts_local` es la hora de la planta SIN zona, y su columna
+                    # no la admite (en PostgreSQL es TIMESTAMP a secas: darle
+                    # una fecha con zona es un error, no un aviso). No se
+                    # convierte como las demás fechas; y no se copia: se
+                    # recalcula de `ts`, que es el que manda, igual que hace
+                    # el historizador al guardar.
+                    origen = doc.get("ts") or v
+                    fila[col_real] = (ts_local_para_motor(
+                        origen, self.motor, self.zona_planta) if origen else None)
                 elif col in t.fechas:
                     fila[col_real] = ts_para_motor(v, self.motor) if v else None
                 else:
