@@ -62,6 +62,11 @@ from pathlib import Path
 RAIZ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ))
 
+# Contra qué motor se prueba: SQLite por defecto, o el PostgreSQL de
+# `PSI_PRUEBAS_PG` (ver tools/_motor_pruebas.py).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _motor_pruebas as mp  # noqa: E402
+
 TMP = Path(tempfile.mkdtemp(prefix="alarmas_"))
 os.environ["PLC_DATOS_DIR"] = str(TMP / "datos")
 # Sin esto, la carpeta temporal (vacia) dispara la migracion automatica
@@ -141,13 +146,13 @@ async def main() -> int:
     ruta_db = str(TMP / "alarmas.db")
 
     # ── Montaje ───────────────────────────────────────────────────
-    r = await provisionar(motor="sqlite", base_datos=ruta_db, crear_esquema=True)
-    ck("se crea el esquema HMI en SQLite", bool(r.get("ok")), str(r.get("mensaje", ""))[:60])
+    r = await provisionar(**mp.provision(ruta_db))
+    ck(f"se crea el esquema HMI en {mp.motor()}", bool(r.get("ok")), str(r.get("mensaje", ""))[:60])
 
     settings = get_settings()
     db = DbManager()
     await db.start()
-    alta = await db.alta_conexion(db_id="test", motor="sqlite", base_datos=ruta_db)
+    alta = await db.alta_conexion(**mp.conexion(ruta_db, "test"))
     ck("la conexión de pruebas queda dada de alta", bool(alta.get("ok")))
 
     crud = CrudManager(db, settings)
@@ -493,8 +498,8 @@ async def main() -> int:
     # Una base creada ANTES de que existiera la papelera no tiene la columna.
     # Tiene que seguir leyéndose igual, y estrenarla sola al eliminar.
     ruta_vieja = str(TMP / "antigua.db")
-    await provisionar(motor="sqlite", base_datos=ruta_vieja, crear_esquema=True)
-    await db.alta_conexion(db_id="antigua", motor="sqlite", base_datos=ruta_vieja)
+    await provisionar(**mp.provision(ruta_vieja))
+    await db.alta_conexion(**mp.conexion(ruta_vieja, "antigua"))
     antigua = await db._driver_de("antigua")
     # Se le quita la columna para dejarla como estaba una base de entonces.
     # (`DROP COLUMN` existe en SQLite desde la 3.35, de 2021.)
@@ -724,8 +729,11 @@ async def main() -> int:
     plc.rotos.add(RESET_L4)
     antes_pend = len(await motor2.pendientes())
     r = await motor2.reconocer_todas(usuario_id=id_ana, usuario="ana")
+    # UN pulso = un solo 1. El 0 que lo cierra llega unas décimas después: en
+    # un equipo lento ya está escrito cuando se mira, y eso no es otro pulso.
     ck("«reconocer todas»: UN pulso para tres alarmas con el mismo reset",
-       plc.de(RESET_L3) == [True], str(plc.escrito))
+       plc.de(RESET_L3)[:1] == [True] and plc.de(RESET_L3).count(True) == 1,
+       str(plc.escrito))
     ck("...la del reset que falló se queda sin reconocer, y se dice por qué",
        r.get("sin_reconocer") == 1 and len(r.get("motivos") or []) == 1
        and not (await evento(ev_d))["ts_reconocimiento"], str(r))
@@ -774,6 +782,7 @@ async def main() -> int:
     else:
         print("  Todo correcto: el motor de alarmas funciona de punta a punta.")
     print(f"{'=' * 58}\n")
+    await mp.borrar_bases()
     return 1 if FALLOS else 0
 
 

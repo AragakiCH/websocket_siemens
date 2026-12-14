@@ -313,6 +313,8 @@ export interface ResultadoImportacion {
   conexiones_renombradas: Record<string, string>;
   grupos_historian_nuevos: string[];
   grupos_historian_existentes: string[];
+  /** Grupos pasados de una conexión importada sin contraseña a la que sí sirve. */
+  grupos_historian_reapuntados: Array<{ grupo_id: string; de: string; a: string }>;
   consultas_nuevas: string[];
   consultas_existentes: string[];
   flujos_omitidos: Array<{ tipo: string; id: string; motivo: string }>;
@@ -320,9 +322,27 @@ export interface ResultadoImportacion {
   datos_bd: {
     ok: boolean;
     db_id: string;
+    /** La base en la que entraron las recetas (la de quien importa). */
+    db_recetas: string;
     mensaje: string;
-    totales: { insertadas?: number; reutilizadas?: number; omitidas?: number };
-    tablas: Array<{ tabla: string; insertadas: number; reutilizadas: number; omitidas: number; avisos?: string[] }>;
+    totales: {
+      insertadas?: number;
+      reutilizadas?: number;
+      actualizadas?: number;
+      distintas?: number;
+      omitidas?: number;
+    };
+    tablas: Array<{
+      tabla: string;
+      insertadas: number;
+      reutilizadas: number;
+      /** De las que ya existían: las que se pusieron como en el proyecto. */
+      actualizadas?: number;
+      /** De las que ya existían: las que aquí son distintas y no se tocaron. */
+      distintas?: number;
+      omitidas: number;
+      avisos?: string[];
+    }>;
     /**
      * Columnas que a la base de aqui le faltan y el HMI no pudo anadir (su
      * usuario no tiene permiso de estructura). La vista ofrece anadirlas con
@@ -424,7 +444,14 @@ export async function importarProyecto(
   doc: ProyectoExportado,
   nombre?: string
 ): Promise<ResultadoImportacion> {
-  const q = nombre ? `?nombre=${encodeURIComponent(nombre)}` : '';
+  // Las recetas del proyecto entran en la base con la que ESTE navegador
+  // trabaja las recetas (la de la vista de Recetas): es donde se van a
+  // buscar y de donde las leen los widgets. Solo lo sabe el navegador.
+  const params = new URLSearchParams();
+  if (nombre) params.set('nombre', nombre);
+  const baseRecetas = baseDeRecetas();
+  if (baseRecetas) params.set('db_recetas', baseRecetas);
+  const q = params.toString() ? `?${params.toString()}` : '';
   const d = await fetchAuth(`/proyectos/importar${q}`, {
     method: 'POST',
     body: JSON.stringify(doc),
@@ -458,12 +485,14 @@ export async function importarProyecto(
     conexiones_renombradas: d.conexiones_renombradas ?? {},
     grupos_historian_nuevos: d.grupos_historian_nuevos ?? [],
     grupos_historian_existentes: d.grupos_historian_existentes ?? [],
+    grupos_historian_reapuntados: d.grupos_historian_reapuntados ?? [],
     consultas_nuevas: d.consultas_nuevas ?? [],
     consultas_existentes: d.consultas_existentes ?? [],
     flujos_omitidos: d.flujos_omitidos ?? [],
     datos_bd: {
       ok: Boolean(d.datos_bd?.ok),
       db_id: d.datos_bd?.db_id ?? '',
+      db_recetas: d.datos_bd?.db_recetas ?? d.datos_bd?.db_id ?? '',
       mensaje: d.datos_bd?.mensaje ?? '',
       totales: d.datos_bd?.totales ?? {},
       tablas: d.datos_bd?.tablas ?? [],

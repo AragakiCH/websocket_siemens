@@ -46,12 +46,40 @@ clave natural y, si ya está, se reutiliza su id:
 | `recetas` | nombre |
 | `receta_elementos` | receta + nombre |
 | `receta_registros` | receta + nombre |
-| `receta_valores` | registro + elemento (si existe, se deja el del destino) |
+| `receta_valores` | registro + elemento |
 | `alarmas` | ts_activacion + tag + mensaje |
 | `plc_prg` | ts + plc_id + tag |
 
 Importar dos veces el mismo fichero no duplica nada. **Modo añadir** salta
 esa búsqueda y lo mete todo como nuevo.
+
+**Lo que ya existe, ¿se deja o se actualiza?** «Ser la misma fila» no es
+«tener lo mismo dentro»: si en el equipo de origen se le asignó un tag a un
+elemento de receta o se cambió un valor, la fila de aquí —que ya existía—
+seguía con lo antiguo. Al fusionar, las recetas (con sus elementos,
+registros y valores) y las reglas de alarma que ya existen se **comparan**
+con las del fichero:
+
+* **«se dejan como están aquí»** (defecto): no se tocan, pero el informe
+  cuenta cuántas son distintas (columna *Distintas*) y ofrece un botón para
+  actualizarlas.
+* **«se actualizan con lo que trae el fichero»** (`actualizar=true`): se
+  ponen como vienen en el fichero (columna *Actualiz.*). Lo que se hubiera
+  cambiado aquí en ellas se pierde; por eso no es el defecto y pregunta
+  antes.
+
+**Si en esta base hay recetas repetidas** (dos con el mismo nombre, cada
+una con sus elementos: pasa cuando alguna vez se importó «añadiendo todo
+como nuevo»), al actualizar se ponen al día **todas las copias**, no solo
+una; si no, la lista enseñaría una con los tags nuevos y otra igual de
+nombre sin ellos. El informe avisa de que las hay: conviene borrar las que
+sobren.
+
+Nunca se actualizan las cuentas (la de aquí manda), el histórico ni los
+eventos de alarma. Tampoco quién y cuándo creó la fila ni cuándo se cargó
+la receta en el PLC de este equipo. Si en esta base hay dos filas con la
+misma clave (dos recetas con el mismo nombre), el fichero se asocia a la más
+reciente y el informe lo avisa.
 
 **La papelera de alarmas no resucita nada.** Una regla eliminada
 (`alarmas_def.eliminado_en` con fecha) y otra en uso con el mismo nombre y
@@ -72,7 +100,7 @@ SQL Server a PostgreSQL (o SQLite, MySQL) el instante es el mismo.
 | Método | Ruta | Rol |
 |---|---|---|
 | `GET` | `/db/{db_id}/datos/exportar?incluir_historico=true` | Administradores |
-| `POST` | `/db/{db_id}/datos/importar` (multipart: `archivo`, `modo`, `simular`, `incluir_historico`) | Supervisor |
+| `POST` | `/db/{db_id}/datos/importar` (multipart: `archivo`, `modo`, `simular`, `incluir_historico`, `usuarios`, `actualizar`) | Supervisor |
 
 Cuelgan de `/db`, así que el proxy de Vite no necesita línea nueva. Las dos
 quedan en la auditoría (`bd.datos.exportados` / `bd.datos.importados`); tras

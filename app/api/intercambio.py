@@ -79,6 +79,19 @@ CLAVES_LISTA_DE_PANTALLA = ("pantallas",)
 #: aquí para quien lo lea mañana, de que llame `variableId` a su campo.
 CLAVES_DE_VARIABLE = ("variableId",)
 
+#: Mapas `{parámetro: variable}`. Son los «tags de esta ventana» de un
+#: faceplate: los guarda la acción «Abrir un faceplate» (`accion.params`) y
+#: el widget Faceplate (`config.params`). Sus VALORES son enlaces a variables
+#: igual que un `variableId` —un tag de PLC, una interna, una constante—, así
+#: que todo lo que reescribe o busca enlaces tiene que mirar también aquí.
+#: No hacerlo dejó las constantes de los faceplates como «no disponible» al
+#: importar un proyecto (observaciones de planta, dic 2026).
+MAPAS_DE_VARIABLES = ("params",)
+
+
+def _es_mapa_de_variables(clave: Any, dentro: Any) -> bool:
+    return clave in MAPAS_DE_VARIABLES and isinstance(dentro, dict)
+
 #: Prefijo de las variables que viven en el servidor y no en un PLC. Tiene que
 #: coincidir con `PLC_INTERNO` en `app/core/internas_store.py`.
 PREFIJO_INTERNA = "interno|"
@@ -262,14 +275,21 @@ def internas_usadas(pantallas: List[dict]) -> List[str]:
     """
     nombres: List[str] = []
 
+    def _anotar(enlace: Any) -> None:
+        if isinstance(enlace, str) and enlace.startswith(PREFIJO_INTERNA):
+            nombre = enlace[len(PREFIJO_INTERNA):]
+            if nombre and nombre not in nombres:
+                nombres.append(nombre)
+
     def _recorrer(v: Any) -> None:
         if isinstance(v, dict):
             for clave, dentro in v.items():
-                if (clave in CLAVES_DE_VARIABLE and isinstance(dentro, str)
-                        and dentro.startswith(PREFIJO_INTERNA)):
-                    nombre = dentro[len(PREFIJO_INTERNA):]
-                    if nombre and nombre not in nombres:
-                        nombres.append(nombre)
+                if clave in CLAVES_DE_VARIABLE and isinstance(dentro, str):
+                    _anotar(dentro)
+                elif _es_mapa_de_variables(clave, dentro):
+                    for enlace in dentro.values():
+                        _anotar(enlace)
+                        _recorrer(enlace)
                 else:
                     _recorrer(dentro)
         elif isinstance(v, list):
@@ -642,14 +662,24 @@ def remapear_variables(valor: Any, mapa_plc: Dict[str, str]) -> Any:
     """
     if not mapa_plc:
         return valor
+
+    def enlace(v: str) -> str:
+        if "|" not in v:
+            return v
+        plc, _, tag = v.partition("|")
+        return f"{mapa_plc[plc]}|{tag}" if plc in mapa_plc else v
+
     if isinstance(valor, dict):
         salida = {}
         for clave, dentro in valor.items():
-            if (clave in CLAVES_DE_VARIABLE and isinstance(dentro, str)
-                    and "|" in dentro):
-                plc, _, tag = dentro.partition("|")
-                salida[clave] = (f"{mapa_plc[plc]}|{tag}" if plc in mapa_plc
-                                 else dentro)
+            if clave in CLAVES_DE_VARIABLE and isinstance(dentro, str):
+                salida[clave] = enlace(dentro)
+            elif _es_mapa_de_variables(clave, dentro):
+                # Los tags de la ventana de un faceplate (ver arriba).
+                salida[clave] = {
+                    k: (enlace(v) if isinstance(v, str)
+                        else remapear_variables(v, mapa_plc))
+                    for k, v in dentro.items()}
             else:
                 salida[clave] = remapear_variables(dentro, mapa_plc)
         return salida
@@ -753,6 +783,52 @@ def _misma_base(a: dict, b: dict) -> bool:
     return _n(a) == _n(b)
 
 
+def _mismo_destino(a: dict, b: dict) -> bool:
+    """
+    ¿Las dos conexiones llevan a LA MISMA base de datos?
+
+    Motor, servidor, puerto y base; no el usuario (con qué cuenta se entra
+    no cambia adónde se llega) y sin distinguir las formas de escribir «este
+    equipo» (`localhost`, `127.0.0.1`).
+    """
+    locales = {"localhost", "127.0.0.1", "::1", ".", "(local)", ""}
+    puertos = {"postgresql": 5432, "mysql": 3306, "mssql": 1433}
+
+    def _n(c: dict) -> tuple:
+        motor = str(c.get("motor") or "").lower()
+        host = str(c.get("host") or "").strip().lower()
+        return (motor, "local" if host in locales else host,
+                int(c.get("puerto") or puertos.get(motor, 0)),
+                str(c.get("base_datos") or "").strip().lower())
+    return _n(a) == _n(b)
+
+
+def _es_importada_sin_clave(db_store, db_id: str) -> bool:
+    """Una conexión que dejó una importación: sin contraseña y sin arrancar."""
+    c = db_store.conexiones.get(db_id)
+    if c is None or SUFIJO_CONEXION_IMPORTADA not in db_id or c.autoconectar:
+        return False
+    try:
+        return not db_store.password_de(db_id)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _conexion_de_aqui(db_store, c: dict) -> str:
+    """
+    El `db_id` de una conexión de AQUÍ que ya lleva a la base de `c`, o `""`.
+
+    Si hay varias, la que sirve: una que no sea el resto de otra importación
+    (esas no tienen contraseña y no conectan).
+    """
+    gemelas = [x.db_id for x in db_store.conexiones.values()
+               if _mismo_destino(x.publico(), c)]
+    for db_id in gemelas:
+        if not _es_importada_sin_clave(db_store, db_id):
+            return db_id
+    return gemelas[0] if gemelas else ""
+
+
 def flujos_para_exportar(db_store, historizador) -> dict:
     """`{"conexiones": [...], "grupos": [...], "consultas": [...]}`."""
     salida = {"conexiones": [], "grupos": [], "consultas": []}
@@ -780,8 +856,16 @@ async def importar_flujos(db_store, historizador, datos: dict,
     Conexiones, grupos y consultas del fichero, sin pisar nada:
 
       * conexión con el mismo `db_id` y la MISMA base -> ya está, se omite;
+        OTRA conexión de aquí que lleva a esa misma base -> se usa esa (los
+        grupos y consultas del fichero apuntarán a ella);
         mismo `db_id` pero OTRA base -> entra como `<db_id>_importada`;
         nueva -> entra tal cual. Siempre sin contraseña y desactivada.
+
+        Lo de «otra conexión de aquí» no es un detalle: sin eso, cada vez
+        que se importaba el proyecto nacía una conexión más
+        (`local_importada`, `_2`… `_7`), todas a la misma base, todas sin
+        contraseña, y los grupos del historizador quedaban apuntando a una
+        que no conecta, teniendo al lado la que sí.
       * grupo con el mismo `grupo_id` -> se deja el de aquí; nuevo -> se
         crea DETENIDO, apuntando a la conexión (renombrada si lo fue) y con
         los tags reescritos si algún PLC cambió de id.
@@ -790,7 +874,8 @@ async def importar_flujos(db_store, historizador, datos: dict,
     r: Dict[str, Any] = {"conexiones_nuevas": [], "conexiones_existentes": [],
                          "conexiones_renombradas": {}, "grupos_nuevos": [],
                          "grupos_existentes": [], "consultas_nuevas": [],
-                         "consultas_existentes": [], "omitidos": []}
+                         "consultas_existentes": [], "omitidos": [],
+                         "grupos_reapuntados": []}
     if not isinstance(datos, dict):
         return r
     mapa_db: Dict[str, str] = {}
@@ -806,10 +891,19 @@ async def importar_flujos(db_store, historizador, datos: dict,
                 continue
             nuevo_id = db_id
             local = db_store.conexiones.get(db_id)
+            if local is not None and (_misma_base(local.publico(), c)
+                                      or _mismo_destino(local.publico(), c)):
+                r["conexiones_existentes"].append(db_id)
+                continue
+            # ¿Hay aquí OTRA conexión que ya lleva a esa base? Se usa esa.
+            gemela = _conexion_de_aqui(db_store, c)
+            if gemela:
+                if gemela != db_id:
+                    mapa_db[db_id] = gemela
+                    r["conexiones_renombradas"][db_id] = gemela
+                r["conexiones_existentes"].append(gemela)
+                continue
             if local is not None:
-                if _misma_base(local.publico(), c):
-                    r["conexiones_existentes"].append(db_id)
-                    continue
                 base = f"{db_id}{SUFIJO_CONEXION_IMPORTADA}"
                 nuevo_id, i = base, 2
                 while nuevo_id in db_store.conexiones:
@@ -835,6 +929,32 @@ async def importar_flujos(db_store, historizador, datos: dict,
             except Exception as exc:  # noqa: BLE001
                 r["omitidos"].append({"tipo": "conexion", "id": db_id,
                                       "motivo": str(exc)})
+
+    # ── Lo que dejaron importaciones anteriores ──────────────────
+    # Grupos y consultas que apuntan a una conexión importada sin contraseña
+    # cuando aquí hay otra, que sí sirve, a esa misma base: se pasan a ella.
+    # Las conexiones sobrantes no se borran (puede haber nodos del lienzo de
+    # Flujos que las nombren); se quedan sin nada colgando.
+    if db_store is not None:
+        for db_id in list(db_store.conexiones):
+            if not _es_importada_sin_clave(db_store, db_id):
+                continue
+            buena = _conexion_de_aqui(db_store, db_store.conexiones[db_id].publico())
+            if not buena or buena == db_id or _es_importada_sin_clave(db_store, buena):
+                continue
+            try:
+                movidos = (historizador.mover_grupos(db_id, buena)
+                           if historizador is not None else [])
+                for q in db_store.consultas.values():
+                    if q.db_id == db_id:
+                        q.db_id = buena
+                        db_store.guardar_consulta(q)
+                for gid in movidos:
+                    r["grupos_reapuntados"].append({"grupo_id": gid, "de": db_id,
+                                                    "a": buena})
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("No se pudo pasar lo de '%s' a '%s': %s",
+                               db_id, buena, exc)
 
     # ── Grupos de historización ──────────────────────────────────
     if historizador is not None:
@@ -982,6 +1102,14 @@ async def datos_bd_para_exportar(crud, db_manager, settings,
 #: Tablas de recetas, en el orden en que dependen unas de otras.
 TABLAS_RECETA = ("recetas", "receta_elementos", "receta_registros",
                  "receta_valores")
+# Lo que el proyecto TRAE AL DÍA en las recetas que ya existen aquí: su
+# diseño (la receta y sus elementos: tag, tipo, límites, orden). Los
+# registros y sus valores son datos de trabajo —lo que un operador ajustó
+# en planta— y se quedan como estén aquí.
+#
+# Y solo si lo del proyecto es MÁS RECIENTE (`actualizado_en`): importar un
+# proyecto de hace un mes no deshace los tags que se asignaron aquí ayer.
+RECETA_DISENO = ("recetas", "receta_elementos")
 
 _RE_ENLACE_RECETA = re.compile(r"^receta:(\d+):(\d+)$")
 
@@ -1273,11 +1401,23 @@ async def _recetas_de_aqui_que_no_vienen(driver, prefijo: str,
 
 async def importar_datos_bd(crud, db_manager, settings, datos: dict,
                             usos: Optional[Tuple[set, set]] = None,
-                            mapa_plc: Optional[Dict[str, str]] = None) -> dict:
+                            mapa_plc: Optional[Dict[str, str]] = None,
+                            db_recetas_aqui: str = "") -> dict:
     """
     Mete las alarmas y recetas del fichero en la base del HMI de AQUÍ (la
     de `PLC_AUTH_DB_ID`, o la primera). Devuelve el informe de la
     migración, o `{"ok": False, "mensaje": ...}` sin tumbar la importación.
+
+    `db_recetas_aqui` es la base con la que trabaja las recetas quien
+    importa (la que tiene elegida en la vista de Recetas; solo lo sabe su
+    navegador). Las RECETAS entran ahí, que es donde las va a buscar y de
+    donde las leen sus widgets; alarmas y cuentas, en la principal. Si no
+    se dice, o esa base no está, todo va a la principal, como siempre.
+
+    Las recetas que ya existen aquí con el mismo nombre no se duplican, y
+    su DISEÑO se pone como viene en el proyecto cuando el del proyecto es
+    más reciente (ver `RECETA_DISENO`): si en el equipo de origen se
+    asignaron tags a sus elementos, llegan.
 
     `usos` es lo que devuelve `referencias_receta()` sobre las pantallas del
     fichero: dice qué recetas usa el proyecto, y con eso se decide de cuál
@@ -1349,6 +1489,19 @@ async def importar_datos_bd(crud, db_manager, settings, datos: dict,
         driver = await db_manager._driver_de(db_id)
         prefijo = (getattr(settings, "esquema_prefijo", "") or
                    getattr(settings, "auth_tabla_prefijo", "") or "")
+        # Dónde entran las recetas (ver `db_recetas_aqui`).
+        db_rec, driver_rec = db_id, driver
+        pedida = str(db_recetas_aqui or "").strip()
+        if pedida and pedida != db_id and pedida in {
+                str(c.get("db_id") or "") for c in db_manager.listar_conexiones()}:
+            try:
+                driver_rec = await db_manager._driver_de(pedida)
+                db_rec = pedida
+                await db_manager.asegurar_esquema(pedida, prefijo)
+            except Exception as exc:  # noqa: BLE001
+                db_rec, driver_rec = db_id, driver
+                logger.warning("La base de recetas '%s' no responde (%s): las "
+                               "recetas entran en '%s'.", pedida, exc, db_id)
         # Si a la base de aquí le falta alguna tabla del HMI (una SQLite
         # recién creada, una base a medio provisionar), se crea: es lo que
         # evita el «La tabla receta_registros no existe» al importar. Y las
@@ -1362,7 +1515,8 @@ async def importar_datos_bd(crud, db_manager, settings, datos: dict,
         except Exception as exc:  # noqa: BLE001
             logger.warning("No se pudo asegurar el esquema en '%s': %s",
                            db_id, exc)
-        total = {"insertadas": 0, "reutilizadas": 0, "omitidas": 0}
+        total = {"insertadas": 0, "reutilizadas": 0, "actualizadas": 0,
+                 "distintas": 0, "omitidas": 0}
         por_tabla: Dict[str, dict] = {}
         for origen_id in orden:
             tablas = origenes[origen_id]
@@ -1374,10 +1528,36 @@ async def importar_datos_bd(crud, db_manager, settings, datos: dict,
                 if not any(tablas.values()):
                     continue
             tablas = remapear_tags_de_filas(tablas, mapa_plc)
-            informe = await migracion_datos.importar_filas(
-                driver, tablas, prefijo, "fusionar",
-                origen={"db_id": origen_id, "desde": "proyecto"},
-                usuarios="tal_cual", devolver_mapas=True)
+            # Solo las recetas de la base ELEGIDA ponen al día las de aquí:
+            # son las del proyecto. Las de otra base del fichero pueden ser
+            # una copia vieja.
+            al_dia: Any = RECETA_DISENO if origen_id == elegida else False
+            de_origen = {"db_id": origen_id, "desde": "proyecto"}
+            informes: List[dict] = []
+            if db_rec == db_id:
+                informe = await migracion_datos.importar_filas(
+                    driver, tablas, prefijo, "fusionar", origen=de_origen,
+                    usuarios="tal_cual", devolver_mapas=True, actualizar=al_dia,
+                    solo_mas_reciente=True)
+                informes.append(informe)
+            else:
+                # Dos bases: lo de recetas a la suya, lo demás a la principal.
+                # Las cuentas van a las dos, para que «quién la creó» se
+                # conserve en cada una.
+                resto = {k: v for k, v in tablas.items() if k not in TABLAS_RECETA}
+                suyas = {k: v for k, v in tablas.items()
+                         if k in TABLAS_RECETA or k == "usuarios"}
+                informe = {"mapas": {}, "totales": {}, "tablas": []}
+                if any(v for k, v in resto.items() if k != "usuarios"):
+                    informes.append(await migracion_datos.importar_filas(
+                        driver, resto, prefijo, "fusionar", origen=de_origen,
+                        usuarios="tal_cual"))
+                if any(suyas.get(t) for t in TABLAS_RECETA):
+                    informe = await migracion_datos.importar_filas(
+                        driver_rec, suyas, prefijo, "fusionar", origen=de_origen,
+                        usuarios="tal_cual", devolver_mapas=True,
+                        actualizar=al_dia, solo_mas_reciente=True)
+                    informes.append(informe)
             if origen_id == elegida:
                 mapas = informe.get("mapas") or {}
                 info_recetas["mapa_recetas"] = dict(mapas.get("recetas") or {})
@@ -1389,24 +1569,28 @@ async def importar_datos_bd(crud, db_manager, settings, datos: dict,
                     if isinstance(r, dict) and _entero(r.get("id"))}
                 info_recetas["sobrantes"] = \
                     await _elementos_de_aqui_que_no_vienen(
-                        driver, prefijo, tablas,
+                        driver_rec, prefijo, tablas,
                         info_recetas["mapa_recetas"],
                         info_recetas["mapa_elementos"])
                 info_recetas["solo_aqui"] = \
                     await _recetas_de_aqui_que_no_vienen(
-                        driver, prefijo, info_recetas["mapa_recetas"])
-            for k in total:
-                total[k] += int(informe.get("totales", {}).get(k, 0))
-            for t in informe.get("tablas", []):
-                acc = por_tabla.setdefault(t["tabla"], {
-                    "tabla": t["tabla"], "insertadas": 0, "reutilizadas": 0,
-                    "omitidas": 0, "avisos": []})
-                for k in ("insertadas", "reutilizadas", "omitidas"):
-                    acc[k] += int(t.get(k, 0))
-                for a in t.get("avisos", []) or []:
-                    if a not in acc["avisos"]:
-                        acc["avisos"].append(a)
-        return {"ok": True, "db_id": db_id, "totales": total,
+                        driver_rec, prefijo, info_recetas["mapa_recetas"])
+            for hecho in informes:
+                for k in total:
+                    total[k] += int(hecho.get("totales", {}).get(k, 0))
+                for t in hecho.get("tablas", []):
+                    acc = por_tabla.setdefault(t["tabla"], {
+                        "tabla": t["tabla"], "insertadas": 0, "reutilizadas": 0,
+                        "actualizadas": 0, "distintas": 0,
+                        "omitidas": 0, "avisos": []})
+                    for k in ("insertadas", "reutilizadas", "actualizadas",
+                              "distintas", "omitidas"):
+                        acc[k] += int(t.get(k, 0))
+                    for a in t.get("avisos", []) or []:
+                        if a not in acc["avisos"]:
+                            acc["avisos"].append(a)
+        return {"ok": True, "db_id": db_id, "db_recetas": db_rec,
+                "totales": total,
                 "tablas": list(por_tabla.values()),
                 "recetas": info_recetas,
                 "esquema_pendiente": pendiente,
@@ -1431,15 +1615,38 @@ async def importar_datos_bd(crud, db_manager, settings, datos: dict,
 PREFIJO_CONSTANTE = "constante|"
 
 
+def constantes_usadas(valor: Any, vistas: Optional[set] = None) -> set:
+    """Los ids de las constantes que enlazan estos widgets (`constante|<id>`)."""
+    vistas = set() if vistas is None else vistas
+    if isinstance(valor, dict):
+        for dentro in valor.values():
+            constantes_usadas(dentro, vistas)
+    elif isinstance(valor, list):
+        for x in valor:
+            constantes_usadas(x, vistas)
+    elif isinstance(valor, str) and valor.startswith(PREFIJO_CONSTANTE):
+        vistas.add(valor[len(PREFIJO_CONSTANTE):])
+    return vistas
+
+
 def constantes_para_exportar(constantes_store, pantallas: List[dict]) -> List[dict]:
-    """Las constantes de los faceplates que son pantallas de este proyecto."""
+    """
+    Las constantes de los faceplates que son pantallas de este proyecto, y
+    las que USAN sus widgets aunque sean de un faceplate de otro proyecto
+    (un tipo de faceplate se puede abrir desde cualquiera): sin ellas, ese
+    enlace llegaría al otro equipo apuntando a nada.
+    """
     if constantes_store is None:
         return []
     ids = {str(p.get("project_id") or "") for p in pantallas}
+    usadas: set = set()
+    for p in pantallas:
+        constantes_usadas(p.get("widgets", []), usadas)
     salida: List[dict] = []
     try:
         for c in constantes_store.listar():
-            if str(c.get("faceplate") or "") in ids:
+            if (str(c.get("faceplate") or "") in ids
+                    or str(c.get("id") or "") in usadas):
                 salida.append({k: c.get(k) for k in
                                ("id", "faceplate", "nombre", "tipo", "valor")})
     except Exception as exc:  # noqa: BLE001
@@ -1494,19 +1701,33 @@ def importar_constantes(constantes_store, lista: List[dict],
 
 
 def remapear_constantes(valor: Any, renombradas: Dict[str, str]) -> Any:
-    """`constante|viejo` -> `constante|nuevo` en los enlaces de los widgets."""
+    """
+    `constante|viejo` -> `constante|nuevo` en los enlaces de los widgets.
+
+    En CUALQUIER sitio donde aparezca, no solo bajo `variableId`: donde más
+    se usan las constantes es en los «tags de esta ventana» de un faceplate
+    (`accion.params`, `config.params`), que son un mapa `{parámetro: enlace}`.
+    Al mirar solo `variableId`, esos se quedaban con el id del fichero: en un
+    equipo que ya tenía el proyecto original (y por tanto ese id ocupado por
+    la constante de OTRO faceplate), el parámetro salía «no disponible».
+    Un texto `constante|<id>` no puede ser otra cosa, así que cambiarlo
+    donde esté no tiene riesgo.
+    """
     if not renombradas:
         return valor
     mapa = {f"{PREFIJO_CONSTANTE}{a}": f"{PREFIJO_CONSTANTE}{b}"
             for a, b in renombradas.items()}
-    if isinstance(valor, dict):
-        return {k: (mapa[v] if (k in CLAVES_DE_VARIABLE and isinstance(v, str)
-                                and v in mapa)
-                    else remapear_constantes(v, renombradas))
-                for k, v in valor.items()}
-    if isinstance(valor, list):
-        return [remapear_constantes(x, renombradas) for x in valor]
-    return valor
+
+    def paso(v: Any) -> Any:
+        if isinstance(v, dict):
+            return {k: paso(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [paso(x) for x in v]
+        if isinstance(v, str):
+            return mapa.get(v, v)
+        return v
+
+    return paso(valor)
 
 
 # ====================================================================== #

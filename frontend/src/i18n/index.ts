@@ -218,12 +218,18 @@ const es: Dict = {
   'projects.importedDbs':
   'conexiones a base de datos añadidas (desactivadas y sin contraseña: ponla y pruébala en Bases de datos).',
   'projects.importedHistorian': 'grupos de historización creados (detenidos).',
+  'projects.importedHistorianRepointed':
+  'grupos de historización que apuntaban a una conexión importada sin contraseña usan ahora la conexión de este equipo a esa misma base:',
   'projects.importedQueries': 'consultas guardadas.',
   'projects.importedFlowNodes': 'nodos añadidos al lienzo de Flujos.',
   'projects.importedDbData': 'En la base:',
   'projects.importedAlarms': 'reglas de alarma',
   'projects.importedRecipes': 'recetas nuevas',
   'projects.importedDbKept': 'filas ya existían',
+  'projects.importedRecipeUpdated':
+  'recetas y elementos de receta que ya existían se han puesto como vienen en el proyecto, que era más reciente (tags, tipos, límites)',
+  'projects.importedDbDifferent':
+  'filas de aquí son distintas a las del proyecto y se han dejado como estaban: valores de receta, reglas de alarma, o elementos que aquí se modificaron después (para traer las del fichero: Configuración → Sistema → Migrar datos de la base).',
   'projects.importedFlowsOmitted':
   'Esto de los flujos no se pudo crear:',
   'projects.importedDbFailed':
@@ -631,12 +637,18 @@ const en: Dict = {
   'projects.importedDbs':
   'database connections added (disabled and without password: set it and test it under Databases).',
   'projects.importedHistorian': 'historian groups created (stopped).',
+  'projects.importedHistorianRepointed':
+  'historian groups that pointed to an imported connection without a password now use this machine\'s connection to that same database:',
   'projects.importedQueries': 'saved queries.',
   'projects.importedFlowNodes': 'nodes added to the Flows canvas.',
   'projects.importedDbData': 'In the database:',
   'projects.importedAlarms': 'alarm rules',
   'projects.importedRecipes': 'new recipes',
   'projects.importedDbKept': 'rows already existed',
+  'projects.importedRecipeUpdated':
+  'existing recipes and recipe elements were updated to match the project, which was newer (tags, types, limits)',
+  'projects.importedDbDifferent':
+  'rows here differ from the project and were left as they are: recipe values, alarm rules, or elements modified here later (to bring the file\'s: Settings → System → Migrate database data).',
   'projects.importedFlowsOmitted':
   'These flow items could not be created:',
   'projects.importedDbFailed':

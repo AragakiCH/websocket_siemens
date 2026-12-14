@@ -185,6 +185,30 @@ TABLA_POR_NOMBRE: Dict[str, Tabla] = {t.nombre: t for t in TABLAS}
 EXCLUIDAS: Tuple[str, ...] = ()
 MODOS_USUARIOS = ("inactivos", "tal_cual", "omitir")
 
+# PONER AL DÍA LO QUE YA EXISTE
+# -----------------------------
+# Al fusionar, una fila del fichero que ya está aquí (misma clave natural:
+# la receta con ese nombre, el elemento con ese nombre de esa receta…) se
+# REUTILIZA: no entra otra vez. Pero «ser la misma» no es «tener lo mismo
+# dentro»: si en el equipo de origen se le cambió el tag a un elemento o el
+# valor a un registro, aquí seguía con lo antiguo y el informe decía, sin
+# más, «ya existía».
+#
+# Ahora se COMPARA. Con `actualizar` la fila de aquí se pone como la del
+# fichero; sin él se deja como está, pero se cuenta y se dice («N tienen
+# aquí datos distintos»), para que quien importa sepa que hay diferencias.
+#
+# Solo en lo que es CONFIGURACIÓN. No en las cuentas (la de aquí manda
+# siempre), ni en el histórico ni en los eventos de alarma (son hechos: no
+# se reescriben).
+ACTUALIZABLES = ("alarmas_def", "recetas", "receta_elementos",
+                 "receta_registros", "receta_valores")
+# Columnas que al poner al día se quedan como están aquí: quién y cuándo
+# creó la fila, y cuándo se cargó la receta en el PLC de ESTE equipo.
+NO_SE_ACTUALIZAN = ("id", "usuario_id", "creado_en", "ts_ultima_carga")
+# No cuenta como diferencia por sí sola, pero viaja si hay otras.
+NO_DECIDEN = ("actualizado_en",)
+
 
 # ====================================================================== #
 # Utilidades
@@ -193,6 +217,38 @@ def _clave_fecha(valor: Any) -> str:
     """Una marca de tiempo como texto comparable, venga de donde venga."""
     dt = a_utc(valor)
     return dt.isoformat(timespec="milliseconds") if dt else ""
+
+
+def _mismo_valor(a: Any, b: Any, es_fecha: bool = False) -> bool:
+    """
+    ¿Lo que hay en la base y lo que trae el fichero es el mismo dato?
+
+    Cada motor devuelve las cosas a su manera (un booleano es `True` o `1`,
+    un número es `float` o `Decimal`, un texto vacío es `''` o `NULL`) y el
+    fichero las trae como JSON: se compara el dato, no su envoltorio.
+    """
+    if es_fecha:
+        return _clave_fecha(a) == _clave_fecha(b)
+
+    def n(v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, bool):
+            return int(v)
+        if not isinstance(v, (int, float, str)):
+            try:
+                v = float(v)                 # Decimal
+            except (TypeError, ValueError):
+                return v
+        if isinstance(v, str):
+            v = v.strip()
+            return v or None
+        return v
+
+    a, b = n(a), n(b)
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(a - b) <= 1e-9 * max(1.0, abs(a), abs(b))
+    return a == b
 
 
 def _norm(valor: Any) -> Any:
@@ -339,6 +395,10 @@ class InformeTabla:
         self.leidas = 0
         self.insertadas = 0
         self.reutilizadas = 0
+        # De las reutilizadas: las que se pusieron como en el fichero, y las
+        # que tienen aquí datos distintos y se dejaron como estaban.
+        self.actualizadas = 0
+        self.distintas = 0
         self.omitidas = 0
         self.avisos: List[str] = []
 
@@ -353,6 +413,7 @@ class InformeTabla:
         return {
             "tabla": self.nombre, "leidas": self.leidas,
             "insertadas": self.insertadas, "reutilizadas": self.reutilizadas,
+            "actualizadas": self.actualizadas, "distintas": self.distintas,
             "omitidas": self.omitidas, "avisos": self.avisos,
         }
 
@@ -392,9 +453,35 @@ class _Importador:
     """Estado de UNA importación. Vive lo que dura la transacción."""
 
     def __init__(self, driver, conn, prefijo: str, modo: str,
-                 usuarios: str = "inactivos") -> None:
+                 usuarios: str = "inactivos", actualizar: Any = False,
+                 solo_mas_reciente: bool = False) -> None:
         self.driver = driver
         self.conn = conn
+        # Con esto, una fila de aquí solo se pone como la del fichero si la
+        # del fichero se modificó DESPUÉS (`actualizado_en`). Es lo que usa
+        # el proyecto: trae lo nuevo sin deshacer lo que aquí se cambió más
+        # tarde, aunque el fichero sea de hace un mes.
+        self.solo_mas_reciente = bool(solo_mas_reciente)
+        # `actualizar` es sí/no, o la lista de tablas que se ponen al día
+        # (el proyecto solo trae al día el DISEÑO de las recetas, no los
+        # valores que se hayan ajustado aquí).
+        if actualizar is True:
+            self.actualizar_en = set(ACTUALIZABLES)
+        elif actualizar:
+            self.actualizar_en = set(actualizar) & set(ACTUALIZABLES)
+        else:
+            self.actualizar_en = set()
+        self.actualizar = bool(self.actualizar_en)
+        # tabla -> cuántas claves naturales están REPETIDAS aquí.
+        self.repetidas: Dict[str, int] = {}
+        # FILAS REPETIDAS EN EL DESTINO (dos recetas con el mismo nombre).
+        # `todas`: tabla -> {clave: [ids]}, todos los que comparten clave.
+        # `copias`: tabla -> {id al que se asocia el fichero: [los otros]}.
+        # Sirven para que, al poner al día, se pongan al día TODAS las
+        # copias y no solo una: quien mira la lista ve las dos y no sabe
+        # cuál es «la buena» (ver `_otras_copias`).
+        self.todas: Dict[str, Dict[Tuple[Any, ...], List[int]]] = {}
+        self.copias: Dict[str, Dict[int, List[int]]] = {}
         self.motor = driver.motor
         from app.config.settings import get_settings
         # La zona de la planta: en ella se escribe `ts_local`.
@@ -488,11 +575,131 @@ class _Importador:
             sql += " WHERE ts >= :a AND ts <= :b"
             params = {"a": ts_para_motor(a_utc(rango_ts[0]) - margen, self.motor),
                       "b": ts_para_motor(a_utc(rango_ts[1]) + margen, self.motor)}
+        if not t.historico:
+            # Si aquí hay dos filas con la misma clave (dos recetas con el
+            # mismo nombre), el fichero se asocia SIEMPRE a la misma: la más
+            # reciente. Sin orden, dependía de cómo devolviera las filas el
+            # motor.
+            sql += " ORDER BY id"
         r = await self.conn.execute(text(sql), params)
         salida: Dict[Tuple[Any, ...], int] = {}
+        todas: Dict[Tuple[Any, ...], List[int]] = {}
+        repetidas = 0
         for fila in r.fetchall():
-            salida[self.clave(t, dict(zip(["id"] + cols, fila)))] = int(fila[0])
+            k = self.clave(t, dict(zip(["id"] + cols, fila)))
+            if k in salida and not t.historico:
+                repetidas += 1
+            salida[k] = int(fila[0])
+            if t.nombre in ACTUALIZABLES:
+                todas.setdefault(k, []).append(int(fila[0]))
+        if repetidas:
+            self.repetidas[t.nombre] = repetidas
+        if todas:
+            self.todas[t.nombre] = todas
         return salida
+
+    async def _otras_copias(self, t: Tabla, tabla: str, inf: "InformeTabla",
+                            k: Tuple[Any, ...], principal: int,
+                            actuales: Dict[int, Dict[str, Any]],
+                            comparadas: Set[int], fila: Dict[str, Any]) -> None:
+        """
+        Las OTRAS filas de aquí que son «la misma» que esta del fichero.
+
+        Pasa cuando en la base hay cosas repetidas: dos recetas con el mismo
+        nombre (porque alguna vez se importó «añadiendo todo como nuevo»),
+        cada una con sus elementos, sus registros y sus valores. El fichero
+        se asocia a UNA (la más reciente, que es a la que apuntarán los
+        widgets), pero al poner al día se ponen al día las dos: si no, la
+        lista de Recetas enseña una con los tags nuevos y otra, idéntica de
+        nombre, sin ellos, y parece que la importación «se dejó» la mitad.
+
+        Las copias de una fila hija se buscan cambiando en su clave el padre
+        por cada copia del padre: el elemento «agua» de la receta 12 y el
+        elemento «agua» de la receta 31, si 12 y 31 son la misma receta.
+        """
+        todas = self.todas.get(t.nombre) or {}
+        if not todas:
+            return
+        n = len(t.clave_natural)
+        opciones: List[List[Any]] = []
+        for i, col in enumerate(t.clave_natural):
+            padre = t.fks.get(col)
+            alternativas = [k[i]]
+            if padre and isinstance(k[i], int):
+                alternativas += self.copias.get(padre, {}).get(k[i], [])
+            opciones.append(alternativas)
+        claves: List[Tuple[Any, ...]] = [()]
+        for alternativas in opciones:
+            claves = [c + (a,) for c in claves for a in alternativas]
+        copias: List[int] = []
+        for c in claves:
+            for id_ in todas.get(c + tuple(k[n:]), []):
+                if id_ != principal and id_ not in copias:
+                    copias.append(id_)
+        if not copias:
+            return
+        self.copias.setdefault(t.nombre, {})[principal] = copias
+        for id_ in copias:
+            if id_ in actuales and id_ not in comparadas:
+                comparadas.add(id_)
+                await self.poner_al_dia(t, tabla, inf, id_, actuales[id_], fila)
+
+    async def filas_actuales(self, tabla: str,
+                             columnas: List[str]) -> Dict[int, Dict[str, Any]]:
+        """
+        id -> fila entera, de una tabla de configuración (son pequeñas).
+
+        Con las columnas por su NOMBRE y no `SELECT *`: en PostgreSQL, un
+        `SELECT *` repetido en una conexión después de que la tabla cambie
+        (una columna añadida al poner al día el esquema) falla con «cached
+        statement plan is invalid».
+        """
+        cols = ["id"] + [c for c in columnas if c.lower() != "id"]
+        r = await self.conn.execute(text(f"SELECT {', '.join(cols)} FROM {tabla}"))
+        return {int(f["id"]): dict(f) for f in r.mappings().all()}
+
+    async def poner_al_dia(self, t: Tabla, tabla: str, inf: "InformeTabla",
+                           id_: int, actual: Dict[str, Any],
+                           fila: Dict[str, Any]) -> None:
+        """
+        La fila `id_` de aquí es «la misma» que una del fichero. ¿Tiene lo
+        mismo dentro? Si no, se pone como la del fichero (`actualizar`) o se
+        cuenta como distinta. Ver `ACTUALIZABLES`.
+        """
+        por_nombre = {c.lower(): c for c in actual}
+        cambios: Dict[str, Any] = {}
+        de_paso: Dict[str, Any] = {}
+        for col, v in fila.items():
+            bajo = col.lower()
+            if (bajo in NO_SE_ACTUALIZAN or bajo in t.clave_natural
+                    or bajo == (t.marca_borrado or "") or bajo not in por_nombre):
+                continue
+            if bajo in t.fks and v is None:
+                continue        # su padre no vino: el enlace de aquí se respeta
+            if _mismo_valor(actual[por_nombre[bajo]], v, bajo in t.fechas):
+                continue
+            (de_paso if bajo in NO_DECIDEN else cambios)[col] = v
+        if not cambios:
+            return
+        if t.nombre not in self.actualizar_en:
+            inf.distintas += 1
+            return
+        if self.solo_mas_reciente:
+            marca = por_nombre.get("actualizado_en")
+            aqui = a_utc(actual.get(marca)) if marca else None
+            alli = a_utc(fila.get(marca)) if marca else None
+            # Sin fecha en el fichero no se sabe cuál es más nueva: no se toca.
+            if alli is None or (aqui is not None and alli <= aqui):
+                inf.distintas += 1
+                return
+        cambios.update(de_paso)
+        asignar = ", ".join(f"{c} = :{c}" for c in cambios)
+        await self.conn.execute(
+            text(f"UPDATE {tabla} SET {asignar} WHERE id = :id_fila"),
+            {**cambios, "id_fila": id_})
+        inf.actualizadas += 1
+        for col, v in cambios.items():
+            actual[por_nombre[col.lower()]] = v
 
     def clave(self, t: Tabla, fila: Dict[str, Any]) -> Tuple[Any, ...]:
         """
@@ -553,6 +760,20 @@ class _Importador:
                 rango = (lo, hi)
 
         existentes = await self.claves_existentes(t, tabla, reales, rango)
+        if self.repetidas.get(t.nombre):
+            inf.aviso(
+                f"En esta base hay {self.repetidas[t.nombre]} fila(s) repetidas "
+                f"(misma clave: {', '.join(t.clave_natural)}). Lo del fichero se "
+                f"asocia a la más reciente de cada grupo; al actualizar, se "
+                f"ponen al día todas las copias. Conviene borrar las que sobren.")
+        # Para comparar lo que ya existe con lo que trae el fichero.
+        comparar = self.fusionar and t.nombre in ACTUALIZABLES and bool(existentes)
+        actuales = await self.filas_actuales(tabla, reales) if comparar else {}
+        # Si el fichero trae dos filas con la misma clave, las dos dan con la
+        # misma fila de aquí: se compara con la PRIMERA, que es la que entró
+        # cuando se importó por primera vez. Si no, cada importación la
+        # cambiaría a una y a otra.
+        comparadas: Set[int] = set()
         descartadas: Set[str] = set()
         lote: List[Dict[str, Any]] = []
         campos_lote: Optional[List[str]] = None
@@ -639,6 +860,15 @@ class _Importador:
             if k is not None and all(x is not None for x in k) and k in existentes:
                 mapa[id_viejo] = existentes[k]
                 inf.reutilizadas += 1
+                # Las que acaban de entrar en esta misma importación no están
+                # en `actuales`: no se comparan consigo mismas.
+                if existentes[k] in actuales and existentes[k] not in comparadas:
+                    comparadas.add(existentes[k])
+                    await self.poner_al_dia(t, tabla, inf, existentes[k],
+                                            actuales[existentes[k]], fila)
+                if actuales:
+                    await self._otras_copias(t, tabla, inf, k, existentes[k],
+                                             actuales, comparadas, fila)
                 continue
 
             # Una cuenta NUEVA: entra con su hash (nadie conoce la
@@ -711,9 +941,19 @@ async def importar(
     incluir_historico: bool = True,
     usuarios: str = "inactivos",
     devolver_mapas: bool = False,
+    actualizar: Any = False,
+    solo_mas_reciente: bool = False,
 ) -> Dict[str, Any]:
     """
     Mete en `driver` lo que trae el zip. Devuelve el informe por tabla.
+
+    `solo_mas_reciente` acota `actualizar`: una fila de aquí solo se cambia
+    si la del fichero se modificó después (`actualizado_en`).
+
+    Con `actualizar=True` (y modo «fusionar»), las recetas, elementos,
+    registros, valores y reglas de alarma que ya existen aquí se ponen como
+    vienen en el fichero. Sin él se dejan como están y el informe cuenta
+    cuántas son distintas. Ver `ACTUALIZABLES`.
 
     Con `simular=True` hace todo el recorrido y termina en ROLLBACK: el
     informe es exactamente el que daría la importación real.
@@ -736,7 +976,8 @@ async def importar(
 
         async with driver._engine.connect() as conn:
             trans = await conn.begin()
-            imp = _Importador(driver, conn, prefijo, modo, usuarios)
+            imp = _Importador(driver, conn, prefijo, modo, usuarios, actualizar,
+                              solo_mas_reciente)
             try:
                 for t in TABLAS:
                     if t.historico and not incluir_historico:
@@ -759,9 +1000,20 @@ async def importar(
     total_ins = sum(x["insertadas"] for x in tablas)
     total_reu = sum(x["reutilizadas"] for x in tablas)
     total_omi = sum(x["omitidas"] for x in tablas)
+    total_act = sum(x["actualizadas"] for x in tablas)
+    total_dis = sum(x["distintas"] for x in tablas)
     verbo = "Se crearían" if simular else "Se crearon"
     mensaje = (f"{verbo} {total_ins} fila(s); {total_reu} ya existían y se "
                f"reutilizaron; {total_omi} omitidas.")
+    if total_act:
+        mensaje += (f" De las que ya existían, {total_act} "
+                    f"{'se actualizarían' if simular else 'se actualizaron'} "
+                    f"con los datos del fichero.")
+    if total_dis:
+        mensaje += (f" De las que ya existían, {total_dis} tienen aquí datos "
+                    f"DISTINTOS a los del fichero y se dejaron como estaban: "
+                    f"para traer los del fichero, importa con «actualizar lo "
+                    f"que ya existe».")
     resultado: Dict[str, Any] = {
         "ok": True,
         "simulado": simular,
@@ -771,7 +1023,9 @@ async def importar(
         "origen": manifiesto.get("origen", {}),
         "generado_en": manifiesto.get("generado_en", ""),
         "tablas": tablas,
+        "actualizar": bool(actualizar) and modo == "fusionar",
         "totales": {"insertadas": total_ins, "reutilizadas": total_reu,
+                    "actualizadas": total_act, "distintas": total_dis,
                     "omitidas": total_omi},
     }
     if devolver_mapas:
@@ -845,17 +1099,21 @@ async def importar_filas(driver, datos: Dict[str, List[Dict[str, Any]]],
                          origen: Optional[Dict[str, Any]] = None,
                          usuarios: str = "omitir",
                          devolver_mapas: bool = False,
+                         actualizar: Any = False,
+                         solo_mas_reciente: bool = False,
                          ) -> Dict[str, Any]:
     """
     Mete `{tabla: [fila...]}` en `driver` con las mismas garantías que
     `importar()`: es ese mismo camino, con un zip temporal por medio.
 
-    `devolver_mapas`: ver `importar()`.
+    `devolver_mapas` y `actualizar`: ver `importar()`. `actualizar` admite
+    además la lista de tablas que se ponen al día.
     """
     if not datos:
         vacio: Dict[str, Any] = {
             "ok": True, "tablas": [], "mensaje": "Nada que importar.",
-            "totales": {"insertadas": 0, "reutilizadas": 0, "omitidas": 0}}
+            "totales": {"insertadas": 0, "reutilizadas": 0, "actualizadas": 0,
+                        "distintas": 0, "omitidas": 0}}
         if devolver_mapas:
             vacio["mapas"] = {}
         return vacio
@@ -881,7 +1139,9 @@ async def importar_filas(driver, datos: Dict[str, List[Dict[str, Any]]],
                     for f in filas if isinstance(f, dict)))
         return await importar(driver, ruta, prefijo, modo, False,
                               incluir_historico=False, usuarios=usuarios,
-                              devolver_mapas=devolver_mapas)
+                              devolver_mapas=devolver_mapas,
+                              actualizar=actualizar,
+                              solo_mas_reciente=solo_mas_reciente)
     finally:
         try:
             os.unlink(ruta)

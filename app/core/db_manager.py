@@ -32,6 +32,24 @@ from app.db.store import ConexionGuardada, ConsultaGuardada, DbStore
 logger = logging.getLogger("db_manager")
 
 
+def _linea_de_diagnostico(diag: dict) -> str:
+    """
+    El diagnóstico de un fallo de conexión, en UNA línea.
+
+    Es lo que se enseña donde no cabe la ficha entera (el formulario de un
+    historizador en Flujos, la lista de conexiones). Cuando el fallo no se
+    pudo clasificar, la ficha dice «el detalle técnico de abajo es el mensaje
+    del driver»… y en esos sitios no hay ningún «abajo»: se quedaba una
+    frase que remitía a un detalle que nadie veía. Aquí el detalle va DENTRO
+    de la línea.
+    """
+    titulo = str(diag.get("titulo") or "No se pudo conectar")
+    if diag.get("codigo") == "desconocido":
+        detalle = " ".join(str(diag.get("detalle") or "").split())
+        return f"{titulo}: {detalle[:400]}" if detalle else f"{titulo}."
+    return f"{titulo}. {diag.get('sugerencia') or ''}".strip()
+
+
 class DbManager:
     """Administra N conexiones a bases de datos en simultáneo."""
 
@@ -182,7 +200,7 @@ class DbManager:
             )
             return {
                 "ok": False, "db_id": db_id,
-                "mensaje": f"{diag['titulo']}. {diag['sugerencia']}",
+                "mensaje": _linea_de_diagnostico(diag),
                 "diagnostico": diag,
             }
         finally:
@@ -372,7 +390,72 @@ class DbManager:
         )
         if r.get("ok"):
             self._elevacion_fallida.pop(db_id, None)
+            aviso = await self._permisos_tras_admin(
+                conexion, prefijo or "", admin_usuario, admin_password)
+            if aviso:
+                r.setdefault("avisos", []).append(aviso)
         return r
+
+    async def _permisos_tras_admin(self, conexion, prefijo: str,
+                                   admin_usuario: str, admin_password: str) -> str:
+        """
+        PostgreSQL: que el usuario de la conexión pueda USAR las tablas que
+        acaba de crear el administrador.
+
+        En PostgreSQL una tabla es de quien la crea, y nadie más puede ni
+        leerla hasta que se le da permiso. Así que crear las tablas del HMI
+        con la cuenta `postgres` arreglaba «no existen» y dejaba «permission
+        denied for table usuarios»: el HMI entra con OTRO usuario. Aquí se le
+        da lo justo sobre las tablas del HMI y sus contadores de id: leer,
+        escribir y numerar. No estructura. (En SQL Server y MySQL el permiso
+        se da sobre la base entera al crearla, y no hace falta.)
+
+        Devuelve un aviso si no se pudo, o `""`.
+        """
+        if conexion.motor != "postgresql" or not admin_usuario:
+            return ""
+        usuario = (conexion.usuario or "").strip()
+        if not usuario or usuario == admin_usuario.strip():
+            return ""
+        from app.db.sql_driver import SqlDriver, _nombre_seguro
+
+        admin = SqlDriver(
+            motor=conexion.motor, host=conexion.host, puerto=conexion.puerto,
+            base_datos=conexion.base_datos, usuario=admin_usuario.strip(),
+            password=admin_password, opciones=dict(conexion.opciones or {}))
+        rol = usuario.replace('"', '""')
+        try:
+            await admin.connect()
+            await admin._ejecutar_interno(f'GRANT USAGE ON SCHEMA public TO "{rol}"')
+            for tabla in admin.tablas_esquema_hmi(prefijo):
+                nombre = _nombre_seguro(tabla)
+                try:
+                    await admin._ejecutar_interno(
+                        f"GRANT SELECT, INSERT, UPDATE, DELETE ON {nombre} "
+                        f'TO "{rol}"')
+                    r = await admin.leer_crudo(
+                        f"SELECT pg_get_serial_sequence('{nombre}', 'id')")
+                    secuencia = r[0][0] if r and r[0][0] else None
+                    if secuencia:
+                        await admin._ejecutar_interno(
+                            f"GRANT USAGE, SELECT, UPDATE ON SEQUENCE {secuencia} "
+                            f'TO "{rol}"')
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Permisos sobre %s para '%s': %s",
+                                   tabla, usuario, exc)
+            logger.info("Permisos sobre las tablas del HMI dados a '%s' en '%s'.",
+                        usuario, conexion.db_id)
+            return ""
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No se pudieron dar permisos a '%s': %s", usuario, exc)
+            return (f"Las tablas están creadas, pero no se pudo dar permiso "
+                    f"sobre ellas al usuario '{usuario}': "
+                    f"{str(exc).split('[SQL')[0].strip()[:200]}")
+        finally:
+            try:
+                await admin.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
 
     async def cambiar_base(self, actual_id: str, nueva_id: str) -> dict:
         """
@@ -498,9 +581,9 @@ class DbManager:
                     await muerto.disconnect()
                 except Exception:  # noqa: BLE001
                     pass
-            self._errores[db_id] = f"{diag['titulo']}. {diag['sugerencia']}"
+            self._errores[db_id] = _linea_de_diagnostico(diag)
             return {"ok": False, "db_id": db_id,
-                    "mensaje": f"{diag['titulo']}. {diag['sugerencia']}",
+                    "mensaje": _linea_de_diagnostico(diag),
                     "diagnostico": diag}
 
     # ================================================================== #

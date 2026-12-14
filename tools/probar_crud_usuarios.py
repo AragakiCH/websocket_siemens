@@ -23,11 +23,20 @@ import time
 import urllib.request
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# Contra qué motor se prueba: SQLite por defecto, o el PostgreSQL de
+# `PSI_PRUEBAS_PG` (ver tools/_motor_pruebas.py).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _motor_pruebas as mp  # noqa: E402
 tmp = Path(tempfile.mkdtemp(prefix="crud_"))
 env = os.environ.copy(); env.update(
     PLC_AUTOSTART_PLCS="false", PLC_DISCOVERY_ENABLED="false",
     PLC_AUTH_REQUERIDA="true", PLC_AI_ENABLED="false",
-    PLC_DATOS_DIR=str(tmp/"datos"), PLC_MIGRAR_DATOS="false", PYTHONPATH=str(Path(__file__).resolve().parent.parent))
+    PLC_DATOS_DIR=str(tmp/"datos"), PLC_MIGRAR_DATOS="false",
+    # El proyecto delante, y DESPUÉS lo que ya hubiera: quien tenga las
+    # dependencias en una carpeta aparte (PYTHONPATH) no las pierde.
+    PYTHONPATH=os.pathsep.join(x for x in (str(Path(__file__).resolve().parent.parent),
+                                           os.environ.get("PYTHONPATH", "")) if x))
 p = subprocess.Popen([sys.executable,"-m","uvicorn","app.main:app","--port","8095",
     "--host","127.0.0.1","--log-level","error"], cwd=str(tmp), env=env,
     stdout=open(tmp/"s.log","w"), stderr=subprocess.STDOUT)
@@ -44,9 +53,8 @@ def ck(d,c,x=""):
 async def main():
     import httpx
     async with httpx.AsyncClient(base_url="http://127.0.0.1:8095", timeout=25) as c:
-        await c.post("/db/provision", json={"motor":"sqlite","base_datos":str(tmp/"d.db"),
-                                            "crear_esquema":True})
-        await c.post("/db", json={"db_id":"local","motor":"sqlite","base_datos":str(tmp/"d.db")})
+        await c.post("/db/provision", json=mp.provision(tmp/"d.db"))
+        await c.post("/db", json=mp.conexion(tmp/"d.db", "local"))
         await c.post("/auth/registro", json={"usuario":"hugo","password":"Planta2026!"})
         H={"Authorization":"Bearer "+(await c.post("/auth/login",
             json={"usuario":"hugo","password":"Planta2026!"})).json()["token"]}
@@ -170,4 +178,5 @@ async def main():
 
 asyncio.run(main())
 p.terminate()
+mp.borrar_bases_sync()
 print("\nFALLOS:", F)

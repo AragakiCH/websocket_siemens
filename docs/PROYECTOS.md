@@ -134,6 +134,41 @@ Se conservan los ids originales siempre que se pueda porque eso hace que el
 caso normal —llevar el proyecto a un equipo que no lo tiene— no toque
 absolutamente nada: mismos ficheros, mismos enlaces.
 
+### Las constantes de los faceplates
+
+Una constante es de UN tipo de faceplate. En un equipo que ya tiene el
+proyecto original, su id está ocupado por la constante del faceplate
+original, así que la importada nace con un id nuevo y **los enlaces
+`constante|<id>` de los widgets se reescriben**, estén donde estén: bajo
+`variableId` o —que es donde más se usan— en los «tags de esta ventana» de la
+acción «Abrir un faceplate» (`accion.params`) y del widget Faceplate
+(`config.params`). Antes solo se reescribían los primeros, y los parámetros
+del botón salían como `constante|k8d82d12075 (no disponible)`
+(observaciones de planta, dic 2026).
+
+En esos mismos mapas `params` se reescriben también los tags de un PLC que
+cambió de id al importar, y de ahí se sacan las variables internas que hay
+que llevarse. El fichero incluye además las constantes que usan sus widgets
+aunque pertenezcan a un faceplate de otro proyecto.
+
+### Las conexiones de los flujos
+
+Las conexiones a base de datos viajan sin contraseña. Al importar:
+
+* si aquí ya hay una conexión **que lleva a esa misma base** (mismo motor,
+  servidor, puerto y base; da igual su `db_id` y el usuario), se usa esa:
+  los grupos del historizador y las consultas del fichero apuntan a ella;
+* si no, entra una nueva, desactivada y sin contraseña (`<db_id>_importada`
+  cuando el id ya está ocupado por otra base).
+
+Antes se miraba solo el `db_id`, y cada importación del mismo proyecto
+dejaba una conexión más a la misma base (`local_importada`, `_2`… `_7`),
+todas sin contraseña, con los grupos del historizador apuntando a una que no
+conecta. Los grupos y consultas que una importación anterior dejó en una de
+esas se pasan solos a la conexión que sí sirve, y el aviso lo dice.
+
+`python tools/probar_importar_proyecto.py` comprueba las dos cosas.
+
 ### Las recetas de los widgets siguen siendo las suyas
 
 Un widget enlazado a una receta —un «Campo de receta», «Nueva receta»,
@@ -158,6 +193,23 @@ su número viejo: el proyecto se importaba «bien» y enseñaba otra receta.
   de la que usan los widgets; las de una base antigua que siga conectada en el
   equipo de origen no entran. Un widget que apuntaba a una receta borrada en
   origen queda **sin receta**, en vez de enlazado a otra.
+* Las recetas entran **en la base con la que trabaja las recetas quien
+  importa** (la elegida en la vista de Recetas de su navegador; se manda como
+  `?db_recetas=`), que es donde las va a buscar y de donde las leen sus
+  widgets. Antes iban siempre a la base principal: en un equipo con dos
+  bases (la de SQL Server y la nueva de PostgreSQL) y la vista puesta en la
+  segunda, el proyecto «se importaba» y en Recetas no aparecía nada nuevo.
+  Las reglas de alarma y las cuentas siguen yendo a la principal.
+* Una receta que ya está aquí **se pone al día**: la receta y sus elementos
+  (tag, tipo, límites, orden) quedan como vienen en el proyecto **si los del
+  proyecto se modificaron después** (`actualizado_en`). Es lo que hace que
+  los tags asignados en la mesa de diseño lleguen aunque la receta ya
+  existiera; y que importar un proyecto de hace un mes no deshaga lo que
+  aquí se cambió ayer. Los registros y sus valores (lo que ajusta un
+  operador) no se tocan desde un proyecto. El aviso de importar dice cuántos
+  se actualizaron y cuántos se dejaron por ser distintos; para traer TODO lo
+  del origen, valores incluidos, está «Migrar datos de la base» con
+  «actualizar lo que ya existe» (ver `MIGRACION_DATOS.md`).
 * Si una receta ya estaba aquí con elementos que el proyecto no trae, **no se
   tocan** (pueden tener valores guardados), pero el resumen de la importación
   los nombra para poder quitarlos en Recetas si son antiguos.

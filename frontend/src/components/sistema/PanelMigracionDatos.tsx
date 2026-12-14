@@ -36,6 +36,10 @@ interface InformeTabla {
   leidas: number;
   insertadas: number;
   reutilizadas: number;
+  /** De las reutilizadas: las que se pusieron como en el fichero. */
+  actualizadas?: number;
+  /** De las reutilizadas: las que aquí tienen datos distintos y no se tocaron. */
+  distintas?: number;
   omitidas: number;
   avisos: string[];
 }
@@ -48,7 +52,15 @@ interface Informe {
   origen?: { db_id?: string; nombre?: string; motor?: string; base_datos?: string };
   generado_en?: string;
   tablas: InformeTabla[];
-  totales: { insertadas: number; reutilizadas: number; omitidas: number };
+  /** Si esta importación ponía al día lo que ya existía. */
+  actualizar?: boolean;
+  totales: {
+    insertadas: number;
+    reutilizadas: number;
+    actualizadas?: number;
+    distintas?: number;
+    omitidas: number;
+  };
 }
 
 const NOMBRES: Record<string, string> = {
@@ -77,6 +89,11 @@ export function PanelMigracionDatos() {
   const [conCuentas, setConCuentas] = useState(true);
   const [cuentas, setCuentas] = useState<'inactivos' | 'tal_cual' | 'omitir'>('inactivos');
   const [modo, setModo] = useState<'fusionar' | 'añadir'>('fusionar');
+  // Al fusionar: lo que ya existe aquí (una receta con ese nombre, sus
+  // elementos…), ¿se deja como está o se pone como viene en el fichero?
+  // Por defecto NO se toca: pisar lo de aquí tiene que ser una decisión. El
+  // informe dice cuántas filas son distintas, para que se note.
+  const [actualizar, setActualizar] = useState(false);
   const [trabajando, setTrabajando] = useState('');
   const [mensaje, setMensaje] = useState('');
   const [error, setError] = useState('');
@@ -136,18 +153,23 @@ export function PanelMigracionDatos() {
     }
   };
 
-  const importar = async (simular: boolean) => {
+  const importar = async (simular: boolean, ponerAlDia: boolean = actualizar) => {
     if (!dbId || !archivo) return;
+    const conActualizar = ponerAlDia && modo === 'fusionar';
     if (
       !simular &&
       !window.confirm(
         `¿Importar «${archivo.name}» en la base «${dbId}»?\n\n` +
           `Modo: ${modo === 'fusionar' ? 'fusionar con lo que ya hay' : 'añadir todo como nuevo'}.\n` +
+          (conActualizar
+            ? 'Las recetas y las reglas de alarma que ya existen aquí SE PONDRÁN COMO VIENEN EN EL FICHERO: lo que se haya cambiado aquí en ellas se pierde.\n'
+            : '') +
           `La operación es todo o nada: si algo falla, no se aplica nada.`
       )
     ) {
       return;
     }
+    if (ponerAlDia !== actualizar) setActualizar(ponerAlDia);
     setTrabajando(simular ? 'simular' : 'importar');
     setMensaje('');
     setError('');
@@ -158,6 +180,7 @@ export function PanelMigracionDatos() {
       cuerpo.append('simular', String(simular));
       cuerpo.append('incluir_historico', String(historico));
       cuerpo.append('usuarios', cuentas);
+      cuerpo.append('actualizar', String(conActualizar));
       const r = await fetch(`${API_BASE}/db/${encodeURIComponent(dbId)}/datos/importar`, {
         method: 'POST',
         headers: cabeceras(),
@@ -333,6 +356,21 @@ export function PanelMigracionDatos() {
             Añadir todo como nuevo
           </label>
         </div>
+        {modo === 'fusionar' && (
+          <label className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px] text-slate-600 dark:text-slate-300">
+            Recetas y reglas de alarma que ya existen aquí:
+            <select
+              data-importar="actualizar"
+              value={actualizar ? 'si' : 'no'}
+              onChange={(e) => setActualizar(e.target.value === 'si')}
+              disabled={ocupado}
+              className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11.5px] text-navy outline-none focus:border-siemens dark:border-navy-slate dark:bg-navy dark:text-slate-100"
+            >
+              <option value="no">se dejan como están aquí</option>
+              <option value="si">se actualizan con lo que trae el fichero</option>
+            </select>
+          </label>
+        )}
         <label className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px] text-slate-600 dark:text-slate-300">
           Cuentas de usuario del fichero que aquí no existan:
           <select
@@ -351,7 +389,9 @@ export function PanelMigracionDatos() {
         </p>
         <p className="mt-1 text-[10.5px] leading-relaxed text-slate-400">
           {modo === 'fusionar'
-            ? 'Una receta o una regla de alarma que ya exista con el mismo nombre se reutiliza en vez de duplicarse; los eventos y lecturas repetidos se saltan. Importar dos veces no duplica nada.'
+            ? actualizar
+              ? 'Una receta o una regla de alarma que ya exista con el mismo nombre no se duplica: se pone como viene en el fichero (sus elementos, sus tags, sus registros y valores). Lo que se haya cambiado aquí en ella se pierde. Las cuentas, el histórico y los eventos de alarma de aquí no se tocan.'
+              : 'Una receta o una regla de alarma que ya exista con el mismo nombre se reutiliza tal como está aquí, sin duplicarse ni cambiarse; el informe dice cuántas son distintas a las del fichero. Los eventos y lecturas repetidos se saltan. Importar dos veces no duplica nada.'
             : 'Todo entra con ids nuevos, aunque haya algo con el mismo nombre. Para cuando dos máquinas distintas llaman igual a cosas distintas.'}{' '}
           Las claves foráneas se renumeran solas.
         </p>
@@ -424,7 +464,24 @@ export function PanelMigracionDatos() {
                 <th className="px-3 py-1.5 font-semibold">Tabla</th>
                 <th className="px-2 py-1.5 text-right font-semibold">Leídas</th>
                 <th className="px-2 py-1.5 text-right font-semibold">Nuevas</th>
-                <th className="px-2 py-1.5 text-right font-semibold">Reutil.</th>
+                <th
+                  className="px-2 py-1.5 text-right font-semibold"
+                  title="Ya existían aquí (misma clave) y no se han creado otra vez."
+                >
+                  Ya estaban
+                </th>
+                <th
+                  className="px-2 py-1.5 text-right font-semibold"
+                  title="De las que ya estaban: las que se han puesto como vienen en el fichero."
+                >
+                  Actualiz.
+                </th>
+                <th
+                  className="px-2 py-1.5 text-right font-semibold"
+                  title="De las que ya estaban: las que aquí tienen datos distintos a los del fichero y se han dejado como estaban."
+                >
+                  Distintas
+                </th>
                 <th className="px-3 py-1.5 text-right font-semibold">Omitidas</th>
               </tr>
             </thead>
@@ -451,11 +508,43 @@ export function PanelMigracionDatos() {
                     {t.insertadas}
                   </td>
                   <td className="px-2 py-1.5 text-right tabular-nums">{t.reutilizadas}</td>
+                  <td
+                    className={`px-2 py-1.5 text-right tabular-nums ${(t.actualizadas ?? 0) > 0 ? 'font-semibold text-navy dark:text-slate-100' : ''}`}
+                  >
+                    {t.actualizadas ?? 0}
+                  </td>
+                  <td
+                    data-importar-distintas={t.tabla}
+                    className={`px-2 py-1.5 text-right tabular-nums ${(t.distintas ?? 0) > 0 ? 'font-semibold text-amber-600 dark:text-amber-400' : ''}`}
+                  >
+                    {t.distintas ?? 0}
+                  </td>
                   <td className="px-3 py-1.5 text-right tabular-nums">{t.omitidas}</td>
                 </tr>
               ))}
             </tbody>
           </table>
+          {(informe.totales.distintas ?? 0) > 0 && (
+            <div
+              data-importar="hay-distintas"
+              className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-slate-200 bg-amber-50/60 px-3 py-2 text-[11px] leading-snug text-amber-700 dark:border-navy-slate dark:bg-amber-500/5 dark:text-amber-300"
+            >
+              <span className="min-w-0 flex-1">
+                <b>{informe.totales.distintas} fila(s) que ya existían aquí son distintas</b> a las
+                del fichero (otro tag, otro valor…) y se han dejado como estaban. Si los cambios
+                buenos son los del fichero:
+              </span>
+              <button
+                data-importar="traer-cambios"
+                onClick={() => void importar(false, true)}
+                disabled={ocupado || !archivo || !dbId}
+                className={BTN_SEC}
+              >
+                <UploadIcon className="h-3.5 w-3.5" />
+                Actualizarlas con el fichero
+              </button>
+            </div>
+          )}
           {informe.tablas.some((t) => t.avisos.length > 0) && (
             <ul className="space-y-0.5 border-t border-slate-200 bg-amber-50/60 px-3 py-2 text-[10.5px] leading-snug text-amber-700 dark:border-navy-slate dark:bg-amber-500/5 dark:text-amber-300">
               {informe.tablas.flatMap((t) =>

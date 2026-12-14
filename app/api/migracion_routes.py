@@ -164,6 +164,13 @@ async def importar_datos(
                     "existan: `inactivos` (entran desactivadas), `tal_cual` "
                     "(como estaban) u `omitir`. Las que ya existen aquí "
                     "nunca se tocan."),
+    actualizar: bool = Form(
+        False,
+        description="Con `modo=fusionar`: las recetas (con sus elementos, "
+                    "registros y valores) y las reglas de alarma que ya "
+                    "existen aquí se ponen como vienen en el fichero. Sin "
+                    "esto se dejan como están, y el informe dice cuántas "
+                    "son distintas (`distintas`)."),
     sesion: Optional[Sesion] = Depends(exigir_rol("Supervisor")),
 ) -> Dict[str, Any]:
     driver = await _driver(request, db_id)
@@ -188,7 +195,7 @@ async def importar_datos(
         try:
             informe = await migracion_datos.importar(
                 driver, tmp.name, _prefijo(request), modo, simular,
-                incluir_historico, usuarios)
+                incluir_historico, usuarios, actualizar=actualizar)
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         except Exception as exc:  # noqa: BLE001
@@ -205,7 +212,8 @@ async def importar_datos(
     if not simular:
         _auditar(request, "bd.datos.importados", sesion, db_id,
                  {"archivo": archivo.filename or "", "bytes": total,
-                  "modo": informe["modo"], "totales": informe["totales"],
+                  "modo": informe["modo"], "actualizar": informe.get("actualizar", False),
+                  "totales": informe["totales"],
                   "origen": informe.get("origen", {})})
         # Alarmas y recetas se leen desde la vista: que se refresquen.
         try:

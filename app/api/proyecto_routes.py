@@ -654,6 +654,13 @@ async def importar_proyecto(
         description="Nombre para el proyecto importado. Si se omite, el que "
                     "traiga el fichero.",
     ),
+    db_recetas: Optional[str] = Query(
+        default=None, max_length=64,
+        description="La base con la que trabaja las recetas quien importa "
+                    "(la elegida en la vista de Recetas de su navegador). "
+                    "Las recetas del proyecto entran ahí; sin esto, en la "
+                    "base principal.",
+    ),
     sesion: Optional[Sesion] = Depends(sesion_actual),
 ) -> dict:
     quien = usuario_de(sesion)
@@ -826,7 +833,8 @@ async def importar_proyecto(
         referencias_receta(pantalla.get("widgets", []), *usos_receta)
     r_datos = await importar_datos_bd(
         getattr(st, "crud_manager", None), db_manager, st.settings,
-        cuerpo.datos_bd, usos_receta, mapa_plc)
+        cuerpo.datos_bd, usos_receta, mapa_plc,
+        db_recetas_aqui=db_recetas or "")
 
     # ── Las recetas de los widgets, con los ids que tienen AQUÍ ──────
     #
@@ -965,6 +973,9 @@ async def importar_proyecto(
         "conexiones_renombradas": r_flujos["conexiones_renombradas"],
         "grupos_historian_nuevos": r_flujos["grupos_nuevos"],
         "grupos_historian_existentes": r_flujos["grupos_existentes"],
+        # Grupos que apuntaban a una conexión importada sin contraseña y se
+        # han pasado a la conexión de aquí que lleva a esa misma base.
+        "grupos_historian_reapuntados": r_flujos.get("grupos_reapuntados", []),
         "consultas_nuevas": r_flujos["consultas_nuevas"],
         "consultas_existentes": r_flujos["consultas_existentes"],
         "flujos_omitidos": r_flujos["omitidos"],
@@ -972,6 +983,8 @@ async def importar_proyecto(
         "datos_bd": {
             "ok": bool(r_datos.get("ok")),
             "db_id": r_datos.get("db_id", ""),
+            # La base en la que entraron las RECETAS (la de quien importa).
+            "db_recetas": r_datos.get("db_recetas", "") or r_datos.get("db_id", ""),
             "mensaje": r_datos.get("mensaje", ""),
             "totales": r_datos.get("totales", {}),
             "tablas": r_datos.get("tablas", []),

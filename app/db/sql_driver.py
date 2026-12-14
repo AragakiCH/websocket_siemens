@@ -662,13 +662,16 @@ class SqlDriver(DbDriver):
         limite = max(1, min(int(limite), 10000))
 
         inicio = time.perf_counter()
-        async with self._engine.connect() as conn:
-            resultado = await asyncio.wait_for(
-                conn.execute(text(limpio), parametros or {}),
-                timeout=self.timeout_s,
-            )
-            columnas = list(resultado.keys())
-            crudas = resultado.fetchmany(limite + 1)
+
+        async def leer():
+            async with self._engine.connect() as conn:
+                resultado = await asyncio.wait_for(
+                    conn.execute(text(limpio), parametros or {}),
+                    timeout=self.timeout_s,
+                )
+                return list(resultado.keys()), resultado.fetchmany(limite + 1)
+
+        columnas, crudas = await self._con_plan_fresco(leer)
 
         truncado = len(crudas) > limite
         crudas = crudas[:limite]
@@ -740,12 +743,36 @@ class SqlDriver(DbDriver):
         if self._engine is None:
             raise RuntimeError("leer_crudo() llamado sin conexión.")
         validar_sql_lectura(sql)
-        async with self._engine.connect() as conn:
-            resultado = await asyncio.wait_for(
-                conn.execute(text(limpiar_sql(sql)), parametros or {}),
-                timeout=self.timeout_s,
-            )
-            return resultado.fetchall()
+
+        async def leer():
+            async with self._engine.connect() as conn:
+                resultado = await asyncio.wait_for(
+                    conn.execute(text(limpiar_sql(sql)), parametros or {}),
+                    timeout=self.timeout_s,
+                )
+                return resultado.fetchall()
+
+        return await self._con_plan_fresco(leer)
+
+    async def _con_plan_fresco(self, leer):
+        """
+        Una lectura, repetida UNA vez si PostgreSQL dice que su plan guardado
+        ya no vale.
+
+        PostgreSQL (asyncpg) guarda el plan de cada consulta por conexión. Si
+        después cambia la tabla —se añade una columna al poner al día el
+        esquema—, la siguiente vez que esa conexión repite un `SELECT *`
+        falla con «cached statement plan is invalid»: una sola vez, porque
+        el propio fallo vacía lo guardado. Sin este reintento, la primera
+        lectura tras actualizar el programa daba un error que a la segunda ya
+        no salía. Solo se reintentan LECTURAS: repetirlas no cambia nada.
+        """
+        try:
+            return await leer()
+        except Exception as exc:  # noqa: BLE001
+            if "cached statement plan is invalid" not in str(exc).lower():
+                raise
+            return await leer()
 
     # ------------------------------------------------------------------ #
     # ESCRITURA INTERNA — solo para el historizador

@@ -265,6 +265,12 @@ export function ProyectoSelector() {
           `${r.grupos_historian_nuevos.length} ${t('projects.importedHistorian')}`
         );
       }
+      if (r.grupos_historian_reapuntados.length > 0) {
+        const destinos = [...new Set(r.grupos_historian_reapuntados.map((g) => `«${g.a}»`))];
+        partes.push(
+          `${r.grupos_historian_reapuntados.length} ${t('projects.importedHistorianRepointed')} ${destinos.join(', ')}.`
+        );
+      }
       if (r.consultas_nuevas.length > 0) {
         partes.push(`${r.consultas_nuevas.length} ${t('projects.importedQueries')}`);
       }
@@ -283,6 +289,25 @@ export function ProyectoSelector() {
         partes.push(
           `${t('projects.importedDbData')} ${alarmas?.insertadas ?? 0} ${t('projects.importedAlarms')}, ${recetas?.insertadas ?? 0} ${t('projects.importedRecipes')}, ${cuentas?.insertadas ?? 0} ${t('projects.importedAccounts')} (${reu} ${t('projects.importedDbKept')})`
         );
+        // Las recetas que ya existían aquí: su diseño (los tags de sus
+        // elementos…) se pone como viene en el proyecto. Se dice cuántas,
+        // y en qué base, que puede no ser la principal.
+        const deReceta = bd.tablas.filter(
+          (x) => x.tabla === 'recetas' || x.tabla === 'receta_elementos'
+        );
+        const alDia = deReceta.reduce((n, x) => n + (x.actualizadas ?? 0), 0);
+        if (alDia > 0) {
+          partes.push(
+            `${alDia} ${t('projects.importedRecipeUpdated')}${bd.db_recetas ? ` («${bd.db_recetas}»)` : ''}.`
+          );
+        }
+        // Lo que aquí es distinto y NO se ha tocado: valores de receta y
+        // reglas de alarma (un proyecto no los pisa), y elementos que aquí
+        // se modificaron después que en el proyecto. Se avisa de que existen.
+        const distintas = bd.tablas.reduce((n, x) => n + (x.distintas ?? 0), 0);
+        if (distintas > 0) {
+          partes.push(`${distintas} ${t('projects.importedDbDifferent')}`);
+        }
       }
 
       // Los dos avisos de problema se juntan en UNO.

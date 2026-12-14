@@ -58,6 +58,10 @@ from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ))
+# Contra qué motor se prueba: SQLite por defecto, o el PostgreSQL de
+# `PSI_PRUEBAS_PG` (ver tools/_motor_pruebas.py).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _motor_pruebas as mp  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="importar_"))
 os.environ["PLC_DATOS_DIR"] = str(TMP / "datos")
@@ -152,14 +156,21 @@ def widgets_del_proyecto() -> list:
 async def main() -> int:
     print(f"\nBase de pruebas: {TMP}\n")
     ruta_db = str(TMP / "hmi.db")
-    r = await provisionar(motor="sqlite", base_datos=ruta_db, crear_esquema=True)
+    r = await provisionar(**mp.provision(ruta_db))
     ck("se crea el esquema HMI en SQLite", bool(r.get("ok")))
 
     settings = get_settings()
     db = DbManager()
     await db.start()
-    await db.alta_conexion(db_id="test", motor="sqlite", base_datos=ruta_db)
+    await db.alta_conexion(**mp.conexion(ruta_db, "test"))
     crud = CrudManager(db, settings)
+
+    async def sql(db_id: str, sentencia: str, parametros: dict = None) -> None:
+        """Escribe directamente en la base, sin pasar por el CRUD."""
+        await (await db._driver_de(db_id))._ejecutar_interno(sentencia, parametros or {})
+
+    async def leer(db_id: str, sentencia: str) -> list:
+        return [tuple(f) for f in await (await db._driver_de(db_id)).leer_crudo(sentencia)]
 
     async def filas(recurso: str) -> list:
         return (await crud.listar(recurso, "test", {}, None, None, "id", False,
@@ -295,6 +306,90 @@ async def main() -> int:
     ck("sigue estando en la base",
        any(x["nombre"] == "solo_aqui" for x in await filas("receta_elementos")))
 
+    print("\n--- Las recetas que ya existen se ponen como vienen en el proyecto ---")
+    # Lo que pasó en planta (dic 2026): las recetas ya estaban aquí, pero de
+    # antes de asignarles los tags en el equipo de diseño. Al importar el
+    # proyecto «ya existían» y se quedaban sin tag.
+    e_sp = info["mapa_elementos"][50]
+    await sql("test", "UPDATE receta_elementos SET tag = NULL WHERE id = :id", {"id": e_sp})
+    await sql("test", "UPDATE receta_valores SET valor_num = 99.9")   # lo ajustó un operador
+    # Un fichero SIN fecha de modificación no dice cuál es más nuevo: no toca.
+    r3a = await importar_datos_bd(crud, db, settings, datos, (ids, pares), None)
+    ck("si el proyecto no dice cuándo se modificó el elemento, no se toca (y se cuenta)",
+       next(x["tag"] for x in await filas("receta_elementos") if x["id"] == e_sp) in (None, "")
+       and r3a["totales"].get("actualizadas") == 0 and r3a["totales"].get("distintas", 0) >= 1,
+       str(r3a["totales"]))
+    # El de verdad sí la trae: en el equipo de diseño el tag se asignó DESPUÉS.
+    import copy
+    datos_sin_fecha = datos
+    datos = copy.deepcopy(datos)
+    for e in datos["bases"]["local"]["receta_elementos"]:
+        e["actualizado_en"] = "2030-01-01T10:00:00+00:00"
+    r3b = await importar_datos_bd(crud, db, settings, datos, (ids, pares), None)
+    por = {t["tabla"]: t for t in r3b["tablas"]}
+    tag_ahora = next(x["tag"] for x in await filas("receta_elementos") if x["id"] == e_sp)
+    ck("el elemento que aquí estaba sin tag recibe el del proyecto",
+       tag_ahora == "PLC_A|DB1.sp" and por["receta_elementos"].get("actualizadas") == 1,
+       f"{tag_ahora} {por['receta_elementos']}")
+    valor_ahora = (await filas("receta_valores"))[0]["valor_num"]
+    ck("el valor que se ajustó aquí NO se pisa: se cuenta como distinto",
+       valor_ahora == 99.9 and por["receta_valores"].get("distintas") == 1
+       and por["receta_valores"].get("actualizadas") == 0,
+       f"{valor_ahora} {por['receta_valores']}")
+    ck("no se crea ninguna fila, y el elemento que solo existe aquí sigue",
+       r3b["totales"]["insertadas"] == 0
+       and any(x["nombre"] == "solo_aqui" for x in await filas("receta_elementos")))
+    r3c = await importar_datos_bd(crud, db, settings, datos, (ids, pares), None)
+    ck("importar otra vez ya no actualiza nada", r3c["totales"].get("actualizadas") == 0,
+       str(r3c["totales"]))
+    # Y al revés: aquí se cambió el tag DESPUÉS de exportar el proyecto.
+    await sql("test", "UPDATE receta_elementos SET tag = 'PLC_A|DB1.nuevo_de_aqui', "
+                      "actualizado_en = '2031-06-01 08:00:00.000+00:00' WHERE id = :id",
+              {"id": e_sp})
+    r3f = await importar_datos_bd(crud, db, settings, datos, (ids, pares), None)
+    ck("un proyecto MÁS ANTIGUO que lo de aquí no deshace el cambio de aquí",
+       next(x["tag"] for x in await filas("receta_elementos") if x["id"] == e_sp)
+       == "PLC_A|DB1.nuevo_de_aqui" and r3f["totales"].get("actualizadas") == 0,
+       str(r3f["totales"]))
+    await sql("test", "UPDATE receta_elementos SET tag = 'PLC_A|DB1.sp', "
+                      "actualizado_en = NULL WHERE id = :id", {"id": e_sp})
+    datos = datos_sin_fecha
+
+    print("\n--- Las recetas entran en la base con la que trabaja quien importa ---")
+    # En planta había DOS bases: la principal (SQL Server) y la nueva
+    # (PostgreSQL), y la vista de Recetas estaba puesta en la nueva. El
+    # proyecto metía las recetas en la principal: en la que se miraba no
+    # aparecía nada.
+    ruta_otra = str(TMP / "otra.db")
+    await provisionar(**mp.provision(ruta_otra))
+    await db.alta_conexion(**mp.conexion(ruta_otra, "otra"))
+
+    async def en_otra(sentencia: str) -> list:
+        return await leer("otra", sentencia)
+
+    antes_test = len(await filas("recetas"))
+    r3d = await importar_datos_bd(crud, db, settings, datos, (ids, pares), None,
+                                  db_recetas_aqui="otra")
+    ck("lo dice: las recetas fueron a «otra»", r3d.get("ok") and r3d.get("db_recetas") == "otra",
+       f"{r3d.get('db_recetas')} {r3d.get('mensaje')}")
+    ck("las recetas y sus elementos, con sus tags, están en «otra»",
+       sorted(n for (n,) in await en_otra("SELECT nombre FROM recetas")) == ["LAZOS", "NOMINALES"]
+       and sorted(t for (t,) in await en_otra("SELECT tag FROM receta_elementos"))
+       == ["PLC_A|DB1.hh", "PLC_A|DB1.sp", "PLC_A|DB2.vel"],
+       str(await en_otra("SELECT nombre FROM recetas")))
+    ck("los widgets se enlazan a los ids de ESA base",
+       r3d["recetas"]["mapa_recetas"].get(10)
+       == (await en_otra("SELECT id FROM recetas WHERE nombre = 'LAZOS'"))[0][0])
+    ck("las reglas de alarma no: siguen yendo a la principal",
+       (await en_otra("SELECT COUNT(*) FROM alarmas_def"))[0][0] == 0
+       and len(await filas("recetas")) == antes_test)
+    r3e = await importar_datos_bd(crud, db, settings, datos, (ids, pares), None,
+                                  db_recetas_aqui="no_existe")
+    ck("si esa base no existe, todo va a la principal, como siempre",
+       r3e.get("ok") and r3e.get("db_recetas") == "test"
+       and r3e["recetas"]["mapa_recetas"] == info["mapa_recetas"],
+       f"{r3e.get('db_recetas')}")
+
     print("\n--- Si la receta venía pero no entró, el enlace NO se vacía ---")
     cuenta = {}
     a_medias = dict(info)
@@ -307,10 +402,10 @@ async def main() -> int:
     # ── 3 · Un fichero con dos bases ───────────────────────────────────────
     print("\n--- Fichero con dos bases: no se cuelan las recetas de la antigua ---")
     ruta2 = str(TMP / "hmi2.db")
-    await provisionar(motor="sqlite", base_datos=ruta2, crear_esquema=True)
+    await provisionar(**mp.provision(ruta2))
     db2 = DbManager()
     await db2.start()
-    await db2.alta_conexion(db_id="test", motor="sqlite", base_datos=ruta2)
+    await db2.alta_conexion(**mp.conexion(ruta2, "test"))
     crud2 = CrudManager(db2, settings)
     dos = {"db_id": "vieja", "bases": {"vieja": vieja, "actual": tablas_del_proyecto()}}
     r4 = await importar_datos_bd(crud2, db2, settings, dos, (ids, pares), None)
@@ -419,6 +514,7 @@ async def main() -> int:
        [p["columna"] for p in r9["pendiente"]] == ["eliminado_en"])
 
     await db.stop()
+    await mp.borrar_bases()
     print("\n" + "=" * 58)
     if FALLOS:
         print(f"  {FALLOS} comprobación(es) fallaron.")

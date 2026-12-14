@@ -40,6 +40,11 @@ import time
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parent.parent
+
+# Contra qué motor se prueba: SQLite por defecto, o el PostgreSQL de
+# `PSI_PRUEBAS_PG` (ver tools/_motor_pruebas.py).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _motor_pruebas as mp  # noqa: E402
 PUERTO = 8077
 BASE = f"http://127.0.0.1:{PUERTO}"
 WS = f"ws://127.0.0.1:{PUERTO}/ws"
@@ -159,15 +164,13 @@ async def escenario(tmp: Path) -> None:
         # El esquema ya NO se crea desde POST /db: eso se mudó a
         # POST /db/provision, que además puede crear la base y su usuario.
         # `POST /db` se limitó a dar de alta la conexión, que es lo suyo.
-        r = await c.post("/db/provision", json={
-            "motor": "sqlite", "base_datos": str(db), "crear_esquema": True})
+        r = await c.post("/db/provision", json=mp.provision(db))
         prov = r.json() if r.status_code == 200 else {}
         check("se puede provisionar la BD sin cuentas (modo arranque)",
               r.status_code == 200 and prov.get("ok") is True,
               "" if r.status_code == 200 else f"HTTP {r.status_code}")
 
-        r = await c.post("/db", json={
-            "db_id": "local", "motor": "sqlite", "base_datos": str(db)})
+        r = await c.post("/db", json=mp.conexion(db, "local"))
         check("la conexión se da de alta", r.status_code == 200 and r.json()["ok"])
 
         tablas = set((await c.get("/db/local/tablas")).json().get("tablas", []))
@@ -478,6 +481,7 @@ def main() -> int:
 
     asyncio.run(comprobar_persistencia(tmp))
     shutil.rmtree(tmp, ignore_errors=True)
+    mp.borrar_bases_sync()
 
     print()
     if _fallos == 0:

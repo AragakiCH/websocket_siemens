@@ -411,6 +411,66 @@ class AuthManager:
                 codigo=503,
             ) from exc
 
+    @staticmethod
+    def _es_tabla_inexistente(exc: Exception) -> bool:
+        """«La tabla no existe», lo diga el motor que lo diga."""
+        texto = str(exc).lower()
+        return ("no such table" in texto or "doesn't exist" in texto
+                or "does not exist" in texto or "invalid object name" in texto)
+
+    async def _hay_tabla(self, db_id: Optional[str] = None) -> bool:
+        """¿Existe la tabla de cuentas en esa base?"""
+        driver = await self._driver(db_id)
+        try:
+            await driver.query(f"SELECT COUNT(*) AS n FROM {self.tabla}", limite=1)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            if self._es_tabla_inexistente(exc):
+                return False
+            raise
+
+    async def asegurar_tablas(self, db_id: Optional[str] = None) -> None:
+        """
+        Crea las tablas del HMI en la base de cuentas si todavía no están.
+
+        Una base recién creada (en pgAdmin, en SSMS) existe y responde, pero
+        está VACÍA: no tiene `usuarios` ni ninguna otra tabla. La pantalla de
+        acceso la daba por buena («todavía no existe ninguna cuenta») y al
+        crear la primera, el INSERT fallaba con un HTTP 500 sin explicación.
+
+        Las tablas se crean aquí, al dar de alta la primera cuenta, que es el
+        primer momento en que hacen falta. Si el usuario de la conexión no
+        puede crearlas, se dice eso —y cómo arreglarlo— en vez de un 500.
+        """
+        elegida = self._db_id(db_id)
+        if await self._hay_tabla(elegida):
+            return
+        prefijo = (self._settings.auth_tabla_prefijo or "").strip()
+        if prefijo and not prefijo.endswith("_"):
+            prefijo += "_"
+        detalle = ""
+        try:
+            r = await self._db.asegurar_esquema(elegida, prefijo)
+            fallos = [str(f) for f in (r.get("fallos") or [])]
+            if fallos:
+                detalle = fallos[0].split("[SQL")[0].strip()[:300]
+        except Exception as exc:  # noqa: BLE001
+            detalle = str(exc).split("[SQL")[0].strip()[:300]
+        if await self._hay_tabla(elegida):
+            logger.info("Tablas del HMI creadas en la base '%s' (estaba vacía).",
+                        elegida)
+            return
+        raise ErrorAuth(
+            "Esta base de datos está vacía: no tiene las tablas del HMI, y el "
+            "usuario de la conexión no tiene permiso para crearlas. Hay dos "
+            "arreglos: usar en la conexión un usuario que pueda crear tablas "
+            "(el dueño de la base o el administrador), o crearlas una vez con "
+            "la cuenta de administrador desde Configuración → Bases de datos → "
+            "«Crear o actualizar las tablas del HMI»."
+            + (f" Detalle: {detalle}" if detalle else ""),
+            409,
+        )
+
     async def _fila_usuario(
         self, usuario: str, db_id: Optional[str] = None
     ) -> Optional[dict]:
@@ -472,6 +532,9 @@ class AuthManager:
                 f"Estado inválido. Opciones: {', '.join(ESTADOS)}.", 400)
 
         driver = await self._driver(db_id)
+
+        # Una base recién creada no tiene tablas: se crean ahora.
+        await self.asegurar_tablas(db_id)
 
         if await self._fila_usuario(usuario, db_id) is not None:
             raise ErrorAuth(f"El usuario '{usuario}' ya existe.", 409)
@@ -998,7 +1061,17 @@ class AuthManager:
         # Resolver la base ANTES de tocarla: si el db_id no existe, el error
         # dice cuál se pidió y cuáles hay, en vez de un fallo de conexión.
         elegida = self._db_id(db_id)
-        fila = await self._fila_usuario(usuario, elegida)
+        try:
+            fila = await self._fila_usuario(usuario, elegida)
+        except ErrorAuth:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if not self._es_tabla_inexistente(exc):
+                raise
+            # Base vacía, sin tablas: no hay con quién entrar todavía.
+            raise ErrorAuth(
+                "En esta base de datos todavía no hay ninguna cuenta. Crea "
+                "la primera en «Crear cuenta».", 401) from exc
 
         if fila is None or not verificar_password(
             password, str(fila.get("password_hash") or "")

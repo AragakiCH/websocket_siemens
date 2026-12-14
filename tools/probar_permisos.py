@@ -52,6 +52,11 @@ import urllib.request
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parent.parent
+
+# Contra qué motor se prueba: SQLite por defecto, o el PostgreSQL de
+# `PSI_PRUEBAS_PG` (ver tools/_motor_pruebas.py).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _motor_pruebas as mp  # noqa: E402
 PUERTO = 8096
 BASE = f"http://127.0.0.1:{PUERTO}"
 tmp = Path(tempfile.mkdtemp(prefix="permisos_"))
@@ -134,6 +139,7 @@ def main() -> int:
     finally:
         for p in procesos:
             p.terminate()
+        mp.borrar_bases_sync()
 
 
 procesos = []
@@ -142,8 +148,8 @@ procesos = []
 def pruebas(proceso) -> int:
     procesos.append(proceso)
     db = str(tmp / "d.db")
-    llamar("POST", "/db/provision", {"motor": "sqlite", "base_datos": db, "crear_esquema": True})
-    llamar("POST", "/db", {"db_id": "local", "motor": "sqlite", "base_datos": db})
+    llamar("POST", "/db/provision", mp.provision(db))
+    llamar("POST", "/db", mp.conexion(db, "local"))
     llamar("POST", "/auth/registro", {"usuario": "hugo", "password": "Planta2026!"})
     sup = Cuenta("hugo", "Planta2026!")
     CLAVE = "Operador2026!"

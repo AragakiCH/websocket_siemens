@@ -32,6 +32,11 @@ import urllib.request
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parent.parent
+
+# Contra qué motor se prueba: SQLite por defecto, o el PostgreSQL de
+# `PSI_PRUEBAS_PG` (ver tools/_motor_pruebas.py).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _motor_pruebas as mp  # noqa: E402
 PUERTO = 8093
 BASE = f"http://127.0.0.1:{PUERTO}"
 
@@ -88,10 +93,8 @@ async def escenario(tmp: Path) -> None:
 
     db = tmp / "traza.db"
     async with httpx.AsyncClient(base_url=BASE, timeout=25) as c:
-        await c.post("/db/provision", json={
-            "motor": "sqlite", "base_datos": str(db), "crear_esquema": True})
-        await c.post("/db", json={
-            "db_id": "local", "motor": "sqlite", "base_datos": str(db)})
+        await c.post("/db/provision", json=mp.provision(db))
+        await c.post("/db", json=mp.conexion(db, "local"))
         await c.post("/auth/registro", json={
             "usuario": "supervisor", "password": "Planta2026!"})
         SUP = {"Authorization": "Bearer " + (await c.post("/auth/login", json={
@@ -217,6 +220,7 @@ def main() -> int:
             p.kill()
     import shutil
     shutil.rmtree(tmp, ignore_errors=True)
+    mp.borrar_bases_sync()
     print()
     if _fallos == 0:
         print(f"{VERDE}Trazabilidad correcta.{FIN}")
