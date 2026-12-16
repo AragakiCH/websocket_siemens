@@ -374,6 +374,8 @@ class GrupoHistorizacion:
         self.db_id = db_id
         # Claves "plc|tag" (el mismo formato que usa el WebSocket).
         self.tags = list(tags)
+        # (lista, largo, conjunto) para `interesa`; ver ahí.
+        self._tags_cache: Optional[tuple] = None
         self.tabla = tabla
         self.nombre = nombre or grupo_id
         self.activo = activo
@@ -418,7 +420,17 @@ class GrupoHistorizacion:
     # ------------------------------------------------------------------ #
     def interesa(self, clave: str) -> bool:
         """True si este grupo guarda ese tag. Lista vacía = TODOS los tags."""
-        return not self.tags or clave in self.tags
+        tags = self.tags
+        if not tags:
+            return True
+        # Esto se pregunta por CADA cambio de CADA tag de la planta, así que
+        # buscar en la lista (cientos de comparaciones de texto) pesaba. El
+        # conjunto se rehace solo si alguien cambió o reemplazó la lista.
+        cache = self._tags_cache
+        if cache is None or cache[0] is not tags or cache[1] != len(tags):
+            cache = (tags, len(tags), frozenset(tags))
+            self._tags_cache = cache
+        return clave in cache[2]
 
     def debe_guardar(self, clave: str, valor: Any, ahora: float) -> bool:
         """
@@ -643,10 +655,18 @@ class Historizador:
         """
         if self._plc is None:
             return 0
-        snapshot = self._plc.build_snapshot_message()
+        # Con lista de tags se piden SOLO esos (lo normal). Armar el snapshot
+        # completo de todos los PLC en cada periodo de cada grupo era, con la
+        # planta grande simulada, el segundo mayor gasto de CPU del backend.
+        # Sin lista ("todos los tags") no queda otra que el snapshot entero.
+        directo = getattr(self._plc, "entradas_de", None)
+        if grupo.tags and callable(directo):
+            entradas = directo(grupo.tags)
+        else:
+            entradas = self._plc.build_snapshot_message().get("tags") or {}
         ts = _ahora_iso()
         n = 0
-        for clave, entrada in (snapshot.get("tags") or {}).items():
+        for clave, entrada in entradas.items():
             if not grupo.interesa(clave):
                 continue
             valor = entrada.get("value")
@@ -711,8 +731,28 @@ class Historizador:
                 logger.warning("Error en el bucle de volcado: %s", exc)
 
     async def _volcar_todo(self) -> None:
+        """
+        Vuelca lo pendiente de cada grupo.
+
+        Antes se escribía UN lote (`max_lote` filas) por grupo y ciclo: con
+        los valores por defecto, 250 filas por segundo como mucho. Un grupo
+        que produce más (300 tags muestreados cada segundo ya lo hace) iba
+        llenando el buffer hasta el tope y, a partir de ahí, perdía las
+        muestras más antiguas sin que la base tuviera ningún problema. Ahora
+        se siguen escribiendo lotes mientras queden filas, con dos frenos: se
+        para si una escritura falla (se reintenta en el ciclo siguiente, como
+        siempre) y no se le dedica más de un intervalo seguido a volcar.
+        """
+        limite = time.monotonic() + max(self.intervalo_flush_s, 0.5)
         for grupo_id in list(self._buffer.keys()):
-            await self._volcar(grupo_id)
+            while True:
+                escritas = await self._volcar(grupo_id)
+                if escritas < self.max_lote:
+                    break               # vacío, último lote o escritura fallida
+                if not self._buffer.get(grupo_id):
+                    break
+                if time.monotonic() >= limite:
+                    break
 
     async def _volcar(self, grupo_id: str, todo: bool = False) -> int:
         """

@@ -97,7 +97,7 @@ async def lifespan(app: FastAPI):
     logger = logging.getLogger("main")
 
     # Construcción de componentes (inyección de dependencias sencilla).
-    manager = ConnectionManager()
+    manager = ConnectionManager(lote_ms=settings.ws_lote_ms)
     plc_manager = PlcManager(manager, settings)
     db_manager = DbManager()
     crud_manager = CrudManager(db_manager, settings)
@@ -342,6 +342,7 @@ async def lifespan(app: FastAPI):
         auditoria.registrar("servicio.parada")
         auditoria.stop()
         await plc_manager.stop()
+        await manager.cerrar()
         # Orden importante: primero el historizador (vuelca su buffer
         # pendiente), y solo después se cierran los pools de la BD.
         await grabador.stop()

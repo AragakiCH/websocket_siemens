@@ -7,6 +7,11 @@ Endpoint WebSocket `/ws`. Es el ÚNICO canal de bajada del sistema.
 Selección de PLC: el cliente puede conectarse a `/ws?plc=<id>` para recibir SOLO
 los cambios de ese PLC (y su snapshot). Sin el parámetro, recibe todos los PLCs.
 
+Cambios agrupados: con `/ws?lote=1` los cambios de valor llegan juntos, en
+marcos `{"type": "lote", "cambios": [ {...}, {...} ]}` (como mucho uno cada
+`PLC_WS_LOTE_MS`, 50 ms por defecto). Cada elemento de `cambios` es el mismo
+objeto que antes llegaba suelto. Sin el parámetro, un mensaje por cambio.
+
 Identidad: `/ws?token=<token>` identifica la conexión. El token se obtiene de
 `POST /auth/login`. Va en el query string y no en una cabecera porque la API de
 WebSocket del navegador no permite cabeceras personalizadas al conectar.
@@ -168,6 +173,7 @@ async def websocket_endpoint(
     websocket: WebSocket,
     plc: Optional[str] = None,
     token: Optional[str] = None,
+    lote: Optional[str] = None,
 ) -> None:
     manager = websocket.app.state.manager
     plc_manager = websocket.app.state.plc_manager
@@ -200,7 +206,11 @@ async def websocket_endpoint(
             await websocket.close(code=1008, reason="Sesión requerida")
             return
 
-    await manager.connect(websocket, plc_filter=plc, usuario=datos_usuario)
+    # `?lote=1`: la vista entiende los cambios de valor agrupados en un marco
+    # `{"type": "lote", "cambios": [...]}` (ver ConnectionManager).
+    por_lotes = (lote or "").strip().lower() in ("1", "true", "si", "sí")
+    await manager.connect(websocket, plc_filter=plc, usuario=datos_usuario,
+                          lote=por_lotes)
     try:
         # Snapshot inicial (completo o solo del PLC elegido).
         await manager.send_personal(

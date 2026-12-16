@@ -7,6 +7,24 @@ mensajes (cambios de tags, snapshots, estados) a todos ellos.
 
 Es agnóstico al origen de los datos: solo sabe de conexiones WebSocket y de
 enviar JSON. Un cliente lento o que se desconecta no debe afectar a los demás.
+
+CÓMO SALEN LOS MENSAJES (desde la rama de rendimiento)
+------------------------------------------------------
+`broadcast()` ya no escribe en los sockets: serializa el mensaje UNA vez y
+lo deja en la cola de salida de cada cliente. Cada cliente tiene su propia
+tarea que vacía esa cola, en orden. Con eso:
+
+  * difundir un valor cuesta lo mismo con un visor que con veinte, y quien
+    difunde (la subscription del PLC, la lectura por turnos) no espera a
+    ningún navegador;
+  * un cliente lento solo se retrasa a sí mismo, y si acumula demasiado se
+    le cierra el socket para que reconecte y reciba un snapshot fresco;
+  * un cliente que se conecta con `/ws?lote=1` recibe los cambios de valor
+    AGRUPADOS: `{"type": "lote", "cambios": [ {...}, {...} ]}`, como mucho
+    un marco cada `lote_ms`. Con una planta que mueve mil señales por
+    segundo son veinte marcos por segundo y puesto en vez de mil. Quien no
+    lo pide (test_client.html, clientes de terceros) sigue recibiendo un
+    mensaje por cambio, exactamente como antes.
 """
 from __future__ import annotations
 
@@ -31,6 +49,21 @@ LARGO_CLAVE_A_LA_VISTA = 400
 #: se queda en `send` para siempre. Sin este límite, `gather` esperaría por
 #: él y el broadcast entero —los diez visores— se congelaría con él.
 TIMEOUT_ENVIO = 5.0
+
+#: Cada cuánto, como mucho, sale un marco hacia un cliente que agrupa
+#: (`/ws?lote=1`). 50 ms no se ven en una pantalla y dejan juntar una ráfaga
+#: entera en un solo marco. 0 = sin agrupar para nadie.
+LOTE_MS_POR_DEFECTO = 50
+
+#: Marcos que se mandan bajo un mismo plazo de `TIMEOUT_ENVIO`. Un cliente
+#: sano se los lleva en milisegundos; uno atascado agota el plazo igual.
+MARCOS_POR_PLAZO = 200
+
+#: Lo que puede acumular la cola de UN cliente antes de darlo por perdido.
+#: Entregar minutos de valores viejos a una pantalla no sirve de nada: se
+#: cierra, su RealPLCService reconecta solo y recibe el snapshot actual.
+MAX_MENSAJES_EN_COLA = 50_000
+MAX_BYTES_EN_COLA = 64 * 1024 * 1024
 
 
 def _sin_no_finitos(nodo: Any) -> Any:
@@ -69,11 +102,60 @@ def a_json(message: dict) -> str:
 _NADA_A_LA_VISTA: FrozenSet[str] = frozenset()
 
 
+class _Canal:
+    """La cola de salida de UN cliente y la tarea que la vacía."""
+
+    __slots__ = ("ws", "cola", "bytes", "evento", "tarea", "lote",
+                 "ultimo_envio")
+
+    def __init__(self, ws: Any, lote: bool) -> None:
+        self.ws = ws
+        # (texto ya serializado, ¿es un cambio de valor agrupable?)
+        self.cola: List[tuple] = []
+        self.bytes = 0
+        self.evento = asyncio.Event()
+        self.tarea: Optional[asyncio.Task] = None
+        self.lote = lote
+        self.ultimo_envio = 0.0
+
+
+def _marcos(pendientes: List[tuple], agrupar: bool) -> List[str]:
+    """
+    Los textos que hay que escribir en el socket, en orden.
+
+    Agrupando, cada racha de cambios de valor seguidos va en UN marco
+    `lote`; lo demás (snapshot, status, alarmas, presencia…) va suelto y en
+    su sitio, para que nada adelante a nada.
+    """
+    if not agrupar:
+        return [texto for texto, _ in pendientes]
+    salida: List[str] = []
+    racha: List[str] = []
+    for texto, es_valor in pendientes:
+        if es_valor:
+            racha.append(texto)
+            continue
+        if racha:
+            salida.append(racha[0] if len(racha) == 1 else
+                          '{"type":"lote","cambios":[' + ",".join(racha) + "]}")
+            racha = []
+        salida.append(texto)
+    if racha:
+        salida.append(racha[0] if len(racha) == 1 else
+                      '{"type":"lote","cambios":[' + ",".join(racha) + "]}")
+    return salida
+
+
 class ConnectionManager:
     """Administra las conexiones WebSocket activas y el broadcast."""
 
-    def __init__(self) -> None:
+    def __init__(self, lote_ms: int = LOTE_MS_POR_DEFECTO) -> None:
+        self._lote_s = max(0, int(lote_ms)) / 1000.0
         self._active: Set[WebSocket] = set()
+        # Cola de salida de cada cliente (ver la cabecera del módulo).
+        self._canales: Dict[WebSocket, _Canal] = {}
+        # Para /health: cuántos se cerraron por no seguir el ritmo.
+        self.clientes_descartados = 0
         # Filtro opcional por conexión: websocket -> plc_id (o None = todos).
         self._filtros: Dict[WebSocket, Optional[str]] = {}
         # MULTIUSUARIO: quién está detrás de cada socket. Va al lado del filtro,
@@ -106,6 +188,7 @@ class ConnectionManager:
         websocket: WebSocket,
         plc_filter: Optional[str] = None,
         usuario: Optional[dict] = None,
+        lote: bool = False,
     ) -> None:
         """
         Acepta una nueva conexión WebSocket y la registra.
@@ -113,6 +196,8 @@ class ConnectionManager:
         `plc_filter`: si se indica, ese cliente solo recibirá cambios de ese PLC.
         `usuario`: {"usuario": ..., "categoria": ...} si la conexión venía
                    autenticada. None para conexiones anónimas.
+        `lote`: el cliente entiende los marcos `{"type": "lote", ...}` y
+                quiere los cambios de valor agrupados (`/ws?lote=1`).
         """
         await websocket.accept()
         async with self._lock:
@@ -120,9 +205,11 @@ class ConnectionManager:
             self._filtros[websocket] = plc_filter
             if usuario:
                 self._usuarios[websocket] = usuario
-        logger.info("Cliente WS conectado (usuario=%s, filtro=%s). Total: %d",
+            self._abrir_canal(websocket, lote)
+        logger.info("Cliente WS conectado (usuario=%s, filtro=%s%s). Total: %d",
                     (usuario or {}).get("usuario", "anónimo"),
-                    plc_filter or "todos", len(self._active))
+                    plc_filter or "todos", ", por lotes" if lote else "",
+                    len(self._active))
 
     async def disconnect(self, websocket: WebSocket) -> None:
         """Da de baja una conexión WebSocket."""
@@ -130,8 +217,140 @@ class ConnectionManager:
             self._active.discard(websocket)
             self._filtros.pop(websocket, None)
             self._usuarios.pop(websocket, None)
+        self._cerrar_canal(websocket)
         self._olvidar_vista(websocket)
         logger.info("Cliente WS desconectado. Total: %d", len(self._active))
+
+    async def cerrar(self) -> None:
+        """Para las tareas de envío (apagado del servicio)."""
+        for ws in list(self._canales):
+            self._cerrar_canal(ws)
+
+    # ------------------------------------------------------------------ #
+    # Cola de salida por cliente
+    # ------------------------------------------------------------------ #
+    def _abrir_canal(self, websocket: WebSocket, lote: bool = False) -> _Canal:
+        canal = self._canales.get(websocket)
+        if canal is None:
+            canal = _Canal(websocket, bool(lote) and self._lote_s > 0)
+            self._canales[websocket] = canal
+            canal.tarea = asyncio.create_task(self._bombear(canal))
+        return canal
+
+    def _cerrar_canal(self, websocket: WebSocket) -> None:
+        canal = self._canales.pop(websocket, None)
+        if canal is None or canal.tarea is None:
+            return
+        # Si quien da de baja es la propia tarea de envío (falló un envío),
+        # no se cancela a sí misma: termina sola al volver.
+        try:
+            actual = asyncio.current_task()
+        except RuntimeError:
+            actual = None
+        if canal.tarea is not actual:
+            canal.tarea.cancel()
+
+    def _encolar(self, canal: _Canal, texto: str, es_valor: bool) -> None:
+        canal.cola.append((texto, es_valor))
+        canal.bytes += len(texto)
+        if (len(canal.cola) > MAX_MENSAJES_EN_COLA
+                or canal.bytes > MAX_BYTES_EN_COLA):
+            # No sigue el ritmo: se le suelta. Va en una tarea aparte porque
+            # esto se ejecuta dentro de `broadcast`, que no debe esperar.
+            canal.cola = []
+            canal.bytes = 0
+            asyncio.create_task(self._descartar(
+                canal.ws, "acumuló demasiados mensajes sin recogerlos"))
+            return
+        # `Event.set()` por cada mensaje de cada cliente se notaba en el
+        # perfil; solo hace falta despertar a la tarea si no lo está ya.
+        if not canal.evento.is_set():
+            canal.evento.set()
+
+    async def _bombear(self, canal: _Canal) -> None:
+        """Vacía la cola de un cliente, en orden, hasta que se va."""
+        ws = canal.ws
+        loop = asyncio.get_running_loop()
+        try:
+            while True:
+                await canal.evento.wait()
+                if canal.lote:
+                    # Como mucho un marco cada `lote_ms`: el primer cambio
+                    # tras un rato de calma sale al momento; en ráfaga, se
+                    # juntan los que lleguen hasta que toque.
+                    espera = canal.ultimo_envio + self._lote_s - loop.time()
+                    if espera > 0:
+                        await asyncio.sleep(espera)
+                canal.evento.clear()
+                pendientes, canal.cola = canal.cola, []
+                canal.bytes = 0
+                if not pendientes:
+                    continue
+                marcos = _marcos(pendientes, canal.lote)
+                for i in range(0, len(marcos), MARCOS_POR_PLAZO):
+                    await asyncio.wait_for(
+                        self._escribir(ws, marcos[i:i + MARCOS_POR_PLAZO]),
+                        timeout=TIMEOUT_ENVIO)
+                canal.ultimo_envio = loop.time()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # Socket cerrado, búfer TCP lleno más de TIMEOUT_ENVIO…
+            if self._canales.get(ws) is canal:
+                # Solo el plazo agotado es «no recoge»; lo demás es un cliente
+                # que cerró la pestaña justo cuando se le escribía.
+                await self._descartar(
+                    ws, f"fallo al enviar ({type(exc).__name__})",
+                    lento=isinstance(exc, asyncio.TimeoutError))
+
+    @staticmethod
+    async def _escribir(ws: WebSocket, marcos: List[str]) -> None:
+        for texto in marcos:
+            await ws.send_text(texto)
+
+    async def _descartar(self, ws: WebSocket, motivo: str,
+                         lento: bool = True) -> None:
+        """
+        Da de baja a un cliente al que ya no se le puede escribir y le cierra
+        el socket. `lento=True` (no recoge: cola desbordada o plazo de envío
+        agotado) es lo que cuenta `clientes_descartados`; un socket que ya
+        estaba cerrado es una salida normal y no se cuenta.
+        """
+        if ws not in self._active and ws not in self._canales:
+            return
+        async with self._lock:
+            self._active.discard(ws)
+            self._filtros.pop(ws, None)
+            self._usuarios.pop(ws, None)
+        self._cerrar_canal(ws)
+        self._olvidar_vista(ws)
+        if lento:
+            self.clientes_descartados += 1
+            logger.warning("Cliente WS descartado por lento: %s. Total: %d",
+                           motivo, len(self._active))
+        else:
+            logger.info("Cliente WS dado de baja: %s. Total: %d",
+                        motivo, len(self._active))
+        # Se cierra el socket de verdad, no solo se olvida. Si solo se
+        # quitara de la lista, un cliente que se quedó atascado y luego se
+        # recupera seguiría con la conexión abierta pero sin recibir nada
+        # más: una pantalla "En vivo" con datos congelados. Cerrado, su
+        # RealPLCService reconecta solo a los 3 s y vuelve a estar en la
+        # lista.
+        try:
+            await asyncio.wait_for(ws.close(code=1011), timeout=1.0)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def resumen_envio(self) -> dict:
+        """Para `/health`: cómo va la salida hacia los clientes."""
+        colas = [len(c.cola) for c in self._canales.values()]
+        return {
+            "por_lotes": sum(1 for c in self._canales.values() if c.lote),
+            "lote_ms": int(self._lote_s * 1000),
+            "en_cola_max": max(colas) if colas else 0,
+            "descartados": self.clientes_descartados,
+        }
 
     def count(self) -> int:
         """Número de clientes conectados."""
@@ -306,19 +525,39 @@ class ConnectionManager:
     # Envío de mensajes
     # ------------------------------------------------------------------ #
     async def send_personal(self, message: dict, websocket: WebSocket) -> None:
-        """Envía un mensaje JSON a un cliente concreto (ej. snapshot inicial)."""
+        """
+        Envía un mensaje JSON a un cliente concreto (ej. snapshot inicial).
+
+        Va por la MISMA cola que los difundidos, para que llegue en orden:
+        un snapshot no puede adelantar a un cambio anterior a él que todavía
+        estuviera esperando (la pantalla se quedaría con el valor viejo).
+        """
         try:
-            await websocket.send_text(a_json(message))
+            texto = a_json(message)
+        except (TypeError, ValueError) as exc:
+            logger.warning("Mensaje personal no serializable: %s", exc)
+            return
+        canal = self._canales.get(websocket)
+        if canal is not None:
+            self._encolar(canal, texto, False)
+            return
+        # Un socket que no pasó por `connect()`: envío directo, como antes.
+        try:
+            await websocket.send_text(texto)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Fallo enviando mensaje personal, se desconecta: %s", exc)
             await self.disconnect(websocket)
 
     async def broadcast(self, message: dict) -> None:
         """
-        Envía un mensaje JSON a los clientes conectados. Si un cliente definió
-        un filtro de PLC, solo recibe mensajes de ese PLC (los mensajes sin
-        campo 'plc', como estados globales, llegan a todos).
-        Los clientes que fallen se eliminan de la lista.
+        Deja un mensaje JSON en la cola de salida de los clientes conectados.
+        Si un cliente definió un filtro de PLC, solo recibe mensajes de ese
+        PLC (los mensajes sin campo 'plc', como estados globales, llegan a
+        todos).
+
+        NO espera a que ningún cliente lo reciba: de escribir en cada socket
+        se ocupa la tarea de ese cliente (`_bombear`). Sigue siendo una
+        corrutina para no cambiar a quien la llama, pero no cede el control.
         """
         # Observadores internos primero: deben ver TODOS los mensajes aunque
         # no haya ningún cliente web conectado (el historizador tiene que
@@ -329,66 +568,35 @@ class ConnectionManager:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Observador interno falló: %s", exc)
 
-        plc_msg = message.get("plc")
-        # Copia para iterar sin bloquear altas/bajas concurrentes.
-        async with self._lock:
-            destinatarios = list(self._active)
-            filtros = dict(self._filtros)
-
-        # Destinatarios que pasan el filtro.
-        objetivo = [
-            ws for ws in destinatarios
-            if not (filtros.get(ws) and plc_msg and filtros.get(ws) != plc_msg)
-        ]
-        if not objetivo:
+        if not self._active:
             return
 
-        # MULTIUSUARIO: envío CONCURRENTE.
-        #
-        # Antes era un `for` secuencial con `await` dentro: un cliente lento
-        # (por VPN, o con la pestaña en segundo plano) retrasaba a todos los
-        # que iban detrás en la lista. Con `gather` todos los envíos se lanzan
-        # a la vez y el lento solo se retrasa a sí mismo.
-        #
-        # Se serializa UNA vez y se manda el texto: `send_json` hacía un
-        # `json.dumps` por cliente, y con diez visores y decenas de mensajes
-        # por segundo de tags eso era la mayor parte del trabajo del bucle.
+        # Se serializa UNA vez y se reparte el texto: un `json.dumps` por
+        # cliente, con diez visores y cientos de mensajes por segundo, era
+        # buena parte del trabajo del bucle.
         try:
             texto = a_json(message)
         except (TypeError, ValueError) as exc:
             logger.warning("Mensaje no serializable, no se difunde: %s", exc)
             return
 
-        async def enviar(ws: WebSocket) -> None:
-            await asyncio.wait_for(ws.send_text(texto), timeout=TIMEOUT_ENVIO)
-
-        resultados = await asyncio.gather(
-            *(enviar(ws) for ws in objetivo),
-            return_exceptions=True,
-        )
-
-        # Limpiar los clientes que fallaron.
-        caidos: List[WebSocket] = [
-            ws for ws, r in zip(objetivo, resultados) if isinstance(r, Exception)
-        ]
-        if caidos:
-            async with self._lock:
-                for ws in caidos:
-                    self._active.discard(ws)
-                    self._filtros.pop(ws, None)
-                    self._usuarios.pop(ws, None)
-            for ws in caidos:
-                self._olvidar_vista(ws)
-            logger.info("Depurados %d clientes WS caídos. Total: %d",
-                        len(caidos), len(self._active))
-            # Se cierra el socket de verdad, no solo se olvida. Si solo se
-            # quitara de la lista, un cliente que se quedó atascado y luego
-            # se recupera seguiría con la conexión abierta pero sin recibir
-            # nada más: una pantalla "En vivo" con datos congelados. Cerrado,
-            # su RealPLCService reconecta solo a los 3 s y vuelve a estar en
-            # la lista.
-            for ws in caidos:
+        plc_msg = message.get("plc")
+        # Un cambio de valor (lo único que se agrupa) se reconoce como en la
+        # vista: trae `tag` y `plc`. Nada más los lleva arriba del todo.
+        es_valor = plc_msg is not None and "tag" in message
+        filtros = self._filtros
+        canales = self._canales
+        # Sin `await` de aquí al final: nadie puede darse de alta o de baja
+        # a mitad del reparto, así que no hace falta ni copia ni candado.
+        for ws in tuple(self._active):
+            filtro = filtros.get(ws)
+            if filtro and plc_msg and filtro != plc_msg:
+                continue
+            canal = canales.get(ws)
+            if canal is None:
+                # Registrado sin pasar por `connect()` (no debería ocurrir).
                 try:
-                    await asyncio.wait_for(ws.close(code=1011), timeout=1.0)
-                except Exception:  # noqa: BLE001
-                    pass
+                    canal = self._abrir_canal(ws)
+                except RuntimeError:
+                    continue
+            self._encolar(canal, texto, es_valor)

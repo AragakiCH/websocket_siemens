@@ -232,6 +232,16 @@ class Settings(BaseSettings):
     healthcheck_interval: float = Field(default=5.0)
 
     # ------------------------------------------------------------------ #
+    # WebSocket: cambios de valor agrupados
+    # ------------------------------------------------------------------ #
+    # Cada cuánto, como mucho, sale un marco hacia una vista que agrupa
+    # (`/ws?lote=1`, que es lo que pide el frontend). Con una planta que
+    # mueve cientos de señales por segundo, un marco cada 50 ms en vez de
+    # uno por señal es la diferencia entre un bucle libre y uno saturado.
+    # 0 = sin agrupar: un mensaje por cambio para todos, como antes.
+    ws_lote_ms: int = Field(default=50, ge=0, le=1000)
+
+    # ------------------------------------------------------------------ #
     # Filtro opcional de Data Blocks (default: todos)
     # ------------------------------------------------------------------ #
     # Lista de nombres de DB a incluir. Vacío/None => descubrir todos.

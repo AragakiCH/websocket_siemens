@@ -343,6 +343,36 @@ class SubscriptionHandler:
             }
         return salida
 
+    def entradas_de(self, nombres) -> Dict[str, dict]:
+        """
+        Las mismas entradas que `snapshot_entries()`, pero SOLO de los tags
+        pedidos y solo de los que tienen valor ahora mismo.
+
+        Existe para quien necesita unas pocas variables muchas veces por
+        segundo (el historiador muestrea cada grupo cada periodo): armar el
+        snapshot entero —un diccionario por cada tag del PLC— para quedarse
+        con 300 de 5.000 era, medido con dos PLC de 5.500 variables, más de
+        una décima parte de la CPU del backend.
+        """
+        salida: Dict[str, dict] = {}
+        if not self._en_linea():
+            return salida
+        for nombre in nombres:
+            fv = self._snapshot.get(nombre)
+            if fv is None:
+                continue
+            salida[f"{self.plc_id}|{fv.tag}"] = {
+                "plc": self.plc_id,
+                "tag": fv.tag,
+                "value": fv.value,
+                "type": fv.data_type,
+                "timestamp": fv.timestamp,
+                "source_ts": fv.source_ts,
+                "server_ts": fv.server_ts,
+                "delta_ms": fv.delta_ms,
+            }
+        return salida
+
     def get_tags_con_valor(self) -> List[dict]:
         """Lista de tags de este PLC con su último valor (para GET /tags)."""
         salida: List[dict] = []

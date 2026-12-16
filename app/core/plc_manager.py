@@ -711,6 +711,51 @@ class PlcManager:
     # ------------------------------------------------------------------ #
     # Agregación para snapshot / REST (con filtro opcional por PLC)
     # ------------------------------------------------------------------ #
+    def entradas_de(self, claves) -> Dict[str, dict]:
+        """
+        Entradas de snapshot SOLO de las claves `<plc>|<tag>` pedidas.
+
+        Mismo contenido que `build_snapshot_message()["tags"]` filtrado a esas
+        claves, sin construir el snapshot completo. Lo usa el historiador en
+        cada muestreo; con miles de tags por PLC, la diferencia es leer 300
+        valores o crear 11.000 diccionarios cada segundo por grupo.
+
+        Un tag sin valor o de un PLC desconectado simplemente no aparece.
+        """
+        por_plc: Dict[str, List[str]] = {}
+        for clave in claves:
+            plc_id, sep, tag = str(clave).partition("|")
+            if sep:
+                por_plc.setdefault(plc_id, []).append(tag)
+
+        salida: Dict[str, dict] = {}
+        for plc_id, nombres in por_plc.items():
+            origen = None
+            try:
+                h = self._handlers.get(plc_id)
+                if h is not None:
+                    directo = getattr(h, "entradas_de", None)
+                    if callable(directo):
+                        salida.update(directo(nombres))
+                        continue
+                    origen = h.snapshot_entries()
+                elif plc_id == "interno" and self._internas is not None:
+                    origen = self._internas.snapshot_entries()
+                elif (plc_id == "constante"
+                        and getattr(self, "_constantes", None) is not None):
+                    origen = self._constantes.snapshot_entries()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("No se pudieron leer los valores de '%s': %s",
+                               plc_id, exc)
+                continue
+            if not origen:
+                continue
+            for tag in nombres:
+                entrada = origen.get(f"{plc_id}|{tag}")
+                if entrada is not None:
+                    salida[f"{plc_id}|{tag}"] = entrada
+        return salida
+
     def build_snapshot_message(self, plc: Optional[str] = None) -> dict:
         """
         Snapshot de los PLCs (para clientes WS nuevos). Si se pasa `plc`, solo
@@ -800,6 +845,10 @@ class PlcManager:
         resumen = getattr(self._manager, "resumen_vistas", None)
         if resumen is not None:
             salud["vistas"] = resumen()
+        # Cómo va la salida hacia las vistas (ver `ConnectionManager._bombear`).
+        envio = getattr(self._manager, "resumen_envio", None)
+        if envio is not None:
+            salud["envio_ws"] = envio()
         return salud
 
     # ------------------------------------------------------------------ #

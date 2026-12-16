@@ -296,7 +296,9 @@ class RealPLCServiceImpl {
     const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
     // El token va en el query string porque la API de WebSocket del
     // navegador no permite cabeceras personalizadas al conectar.
-    const url = tokenParaWs(`${proto}://${window.location.host}/ws`);
+    // `lote=1`: los cambios de valor llegan agrupados en un solo marco
+    // (`{type: 'lote', cambios: [...]}`) en vez de uno por variable.
+    const url = tokenParaWs(`${proto}://${window.location.host}/ws?lote=1`);
     const ws = new WebSocket(url);
     this.ws = ws;
 
@@ -312,13 +314,24 @@ class RealPLCServiceImpl {
     // solo cubre los valores de los tags, no el diseño.
 
     ws.onmessage = (ev) => {
-      let msg: any;
+      let recibido: any;
       try {
-        msg = JSON.parse(ev.data);
+        recibido = JSON.parse(ev.data);
       } catch {
         return;
       }
+      // Un lote son varios cambios de valor en un marco: se procesan uno a
+      // uno, igual que si hubieran llegado sueltos.
+      if (recibido && recibido.type === 'lote' && recibido.tag === undefined
+          && Array.isArray(recibido.cambios)) {
+        for (const cambio of recibido.cambios) procesar(cambio);
+      } else {
+        procesar(recibido);
+      }
+    };
 
+    const procesar = (msg: any) => {
+      if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'snapshot') {
         // Reemplaza todo el estado con lo del snapshot.
         this.tags = msg.tags ?? {};
