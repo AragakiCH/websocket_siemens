@@ -20,20 +20,29 @@ No toca ningún PLC ni ninguna base de verdad: todo va contra
         --plcs opc.tcp://127.0.0.1:48400 \
         --pg postgresql://postgres:CLAVE@127.0.0.1:5432 --base psi_carga
 
-    # 3) Cargar y medir
+    # 3) Cargar y medir (--lote = como conecta el frontend; sin él, como
+    #    un cliente antiguo, un mensaje por cambio)
     python tools/prueba_carga.py correr --url http://127.0.0.1:8000 \
-        --clientes 12 --duracion 600 --pid <pid de uvicorn> --salida salida/
+        --clientes 12 --lote --duracion 600 --pid <pid de uvicorn> \
+        --salida salida/
+
+Necesita `httpx` y `websockets` (este último ya viene con uvicorn[standard]).
+La tabla del histórico (`--hist-tabla`, por defecto `plc_prg`) tiene que
+existir: la crea el aprovisionamiento de la base.
 
 Qué mide (`resumen.json` y `linea_tiempo.csv` en --salida):
 
-  * mensajes por segundo que recibe cada puesto y en total
-  * retraso backend → puesto (del `timestamp` del mensaje a su llegada) y
-    PLC → puesto (del `source_ts`), p50 / p95 / p99 / máximo
+  * cambios de valor por segundo que recibe cada puesto y en total, y en
+    cuántos mensajes WebSocket llegan
+  * retraso backend → puesto (del `timestamp` del mensaje a su llegada),
+    media / p50 / p95 / p99 / máximo
   * CPU y memoria del proceso del backend (con --pid)
   * lo que tarda `GET /health` (si el bucle de eventos está ocupado, sube)
   * lo que tardan el snapshot inicial, `GET /tags`, la tendencia y las
     alarmas pendientes
-  * desconexiones y errores
+  * filas pendientes del histórico, desconexiones y errores
+  * la CPU que gasta la propia prueba (los puestos van en `--procesos`
+    procesos aparte para que no sea ella el cuello de botella)
 """
 from __future__ import annotations
 
@@ -198,9 +207,16 @@ async def preparar(a: argparse.Namespace) -> int:
         # ---- Histórico -----------------------------------------------
         for plc in esc["plcs"]:
             gid = f"proceso_{esc['plcs'].index(plc)}"
-            tags_h = [f"{plc}|{t['tag']}"
-                      for t in rng.sample(numericas[plc],
-                                          min(a.hist_tags, len(numericas[plc])))]
+            # Primero las analógicas que se mueven; si se piden más, se
+            # completa con el resto de variables simples del programa.
+            elegidas_h = rng.sample(numericas[plc],
+                                    min(a.hist_tags, len(numericas[plc])))
+            if len(elegidas_h) < a.hist_tags:
+                ya = {t["tag"] for t in elegidas_h}
+                resto = [t for t in escalares[plc] if t["tag"] not in ya]
+                elegidas_h += rng.sample(
+                    resto, min(a.hist_tags - len(elegidas_h), len(resto)))
+            tags_h = [f"{plc}|{t['tag']}" for t in elegidas_h]
             r = await c.post("/historian", json={
                 "grupo_id": gid, "db_id": "local", "tags": tags_h,
                 "tabla": a.hist_tabla, "modo": "muestreo",
@@ -359,8 +375,14 @@ async def puesto(n: int, a: argparse.Namespace, esc: dict, m: _Parcial,
                 esperando: Optional[set] = None
                 t_cambio = 0.0
                 visto = 0
+                # Un operador que recarga la página o cambia de equipo.
+                t_recarga = (time.monotonic() + rng.uniform(
+                    a.reconexion * 0.5, a.reconexion * 1.5)
+                    if a.reconexion > 0 else float("inf"))
                 while _ahora() < fin:
                     ahora = time.monotonic()
+                    if ahora >= t_recarga:
+                        break
                     if ahora >= proximo_cambio:
                         pid = rng.choice(pantallas)
                         claves = esc["pantallas"][pid]
@@ -422,11 +444,32 @@ async def puesto(n: int, a: argparse.Namespace, esc: dict, m: _Parcial,
                             esperando = None
                     if esperando is not None and time.monotonic() - t_cambio > 10:
                         esperando = None
+                await _cerrar_leyendo(ws)
         except Exception as exc:  # noqa: BLE001
             if _ahora() < fin:
                 m.desconexiones += 1
                 m.error(f"ws:{type(exc).__name__}")
                 await asyncio.sleep(1.0)
+
+
+async def _cerrar_leyendo(ws) -> None:
+    """
+    Cierra como lo hace un navegador: sigue recogiendo lo que llega hasta que
+    el cierre termina. Si el puesto dejara de leer antes de cerrar, su cola de
+    entrada se llenaría, el cierre se quedaría a medias y el backend acabaría
+    cortándolo por lento a los 5 s: un descarte que en planta no existe.
+    """
+    cierre = asyncio.ensure_future(ws.close())
+    try:
+        while not cierre.done():
+            try:
+                await asyncio.wait_for(ws.recv(), timeout=0.2)
+            except asyncio.TimeoutError:
+                pass
+            except Exception:  # noqa: BLE001  (conexión ya cerrada)
+                break
+    finally:
+        await cierre
 
 
 def _trabajador(numeros: List[int], a: argparse.Namespace, esc: dict,
@@ -449,7 +492,10 @@ def _trabajador(numeros: List[int], a: argparse.Namespace, esc: dict,
         while _ahora() < fin:
             await asyncio.sleep(2.0)
             _enviar()
-        for t in tareas:
+        # Los puestos ven que se acabó el tiempo y cierran solos, leyendo
+        # hasta el final; solo se cancela al que no termine en unos segundos.
+        _, colgados = await asyncio.wait(tareas, timeout=5.0)
+        for t in colgados:
             t.cancel()
         await asyncio.gather(*tareas, return_exceptions=True)
         _enviar()
@@ -688,6 +734,7 @@ async def correr(a: argparse.Namespace) -> int:
         "desconexiones": m.desconexiones,
         "errores": m.errores,
         "cambios_de_pantalla": m.viendo_enviados,
+        "conexiones_abiertas": len(m.snapshots),
         "final": final,
     }
     (salida / "resumen.json").write_text(
@@ -724,6 +771,9 @@ def main() -> int:
                     help="procesos entre los que se reparten los puestos")
     co.add_argument("--lote", action="store_true",
                     help="conectar a /ws?lote=1 (cambios agrupados)")
+    co.add_argument("--reconexion", type=float, default=0.0,
+                    help="cada cuántos segundos (de media) un puesto recarga "
+                         "la página; 0 = nunca")
     co.add_argument("--duracion", type=float, default=300)
     co.add_argument("--cambio-pantalla", type=float, default=30.0)
     co.add_argument("--rango-tendencia-min", type=int, default=30)
