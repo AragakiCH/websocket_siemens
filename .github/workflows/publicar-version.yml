@@ -63,14 +63,14 @@ jobs:
             pip_extra: ""
           # 32 bits. Dos paquetes no publican versión de 32 bits para este
           # Python: `cryptography` (sus versiones nuevas) y `greenlet`.
-          # Con --prefer-binary pip toma la última `cryptography` que sí la
-          # trae y compila `greenlet` aquí mismo con el compilador de la
-          # máquina, en vez de fallar.
+          # El fichero de restricciones fija la última `cryptography` que sí
+          # la trae, y `greenlet` se compila aquí mismo con el compilador de
+          # la máquina.
           - arq: x86
             bits: 32
             sufijo: "_x86"
             nombre: win32
-            pip_extra: "--prefer-binary"
+            pip_extra: "--prefer-binary -c desktop/restricciones_win32.txt"
 
     steps:
       - name: Checkout

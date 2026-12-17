@@ -1,0 +1,9 @@
+# Restricciones de pip SOLO para construir la aplicación de 32 bits:
+#   pip install --prefer-binary -c desktop/restricciones_win32.txt ^
+#       -r requirements.txt -r requirements-desktop.txt
+#
+# `cryptography` dejó de publicar versión para Windows de 32 bits a partir de
+# la 49; la última que la trae es la 48. Sin este tope, pip elige una nueva e
+# intenta compilarla, y eso falla (pide Rust y OpenSSL de 32 bits). Con el
+# tope, pip toma también un `pyOpenSSL` que se entiende con ella.
+cryptography<49

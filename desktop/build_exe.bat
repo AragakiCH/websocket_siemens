@@ -12,6 +12,9 @@ REM sale la de 32, que funciona en Windows de 32 y de 64 bits, y sus ficheros
 REM llevan el sufijo _x86 para no pisar a los otros:
 REM   dist\PsiCore_portable_x86.zip
 REM   dist\PsiCore_Setup_<version>_x86.exe
+REM Las dependencias de la de 32 bits se instalan con un tope (ver
+REM desktop\restricciones_win32.txt):
+REM   pip install --prefer-binary -c desktop\restricciones_win32.txt -r requirements.txt -r requirements-desktop.txt
 REM
 REM Ejecutar desde la RAIZ del proyecto con el venv activo:
 REM   desktop\build_exe.bat
