@@ -1,0 +1,40 @@
+Psi Core para Linux
+===================
+
+Para arrancarlo, descomprime el archivo y ejecuta el programa:
+
+    tar -xzf PsiCore_<version>_linux_<arquitectura>.tar.gz
+    ./PsiCore/PsiCore
+
+Qué hace al arrancar
+    Pone en marcha el servidor de Psi Core en el puerto 8000 (o el primero
+    libre a partir de ahí) y abre la aplicación en Chrome, Chromium o Edge en
+    modo ventana. Si no hay ninguno de los tres, la abre en el navegador por
+    defecto. Esta versión no lleva ventana propia, a diferencia de la de
+    Windows.
+
+    En un equipo sin escritorio (un servidor al que se entra por SSH) no abre
+    nada: deja el servidor funcionando y dice desde qué dirección abrirlo en
+    otro equipo de la red.
+
+    Para detenerlo, pulsa Ctrl+C en la terminal donde se arrancó.
+
+Qué necesita el equipo
+    Linux de 64 bits con glibc 2.35 o posterior: Ubuntu 22.04, Debian 12 o
+    más nuevos. Nada más para arrancar.
+    Para conectar con SQL Server hace falta además el «ODBC Driver 18 for SQL
+    Server» de Microsoft instalado en el sistema. SQLite, PostgreSQL y MySQL
+    funcionan sin instalar nada.
+
+Dónde quedan los datos
+    En /var/lib/psicore/datos si el programa puede escribir ahí (por ejemplo,
+    arrancado como root o como servicio). Si no, en la carpeta del usuario:
+    ~/.local/share/psicore/datos
+    Esa carpeta no está dentro de PsiCore/: reemplazar el programa por una
+    versión nueva no la toca.
+
+Modo servidor o visor
+    El fichero psi_core.ini, junto al programa, dice el papel de este equipo.
+    Se crea solo la primera vez. También se puede elegir al arrancar:
+        ./PsiCore/PsiCore --servidor
+        ./PsiCore/PsiCore --visor 192.168.1.50:8000

@@ -117,15 +117,29 @@ def instancias_sql_server() -> List[str]:
         return []
     try:
         import winreg  # noqa: WPS433
-
-        clave = r"SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL"
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, clave) as k:
-            total = winreg.QueryInfoKey(k)[1]
-            return [winreg.EnumValue(k, i)[0] for i in range(total)]
-    except FileNotFoundError:
-        return []
     except Exception:  # noqa: BLE001
         return []
+
+    clave = r"SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL"
+    # Se miran LAS DOS vistas del registro. Psi Core de 32 bits en un Windows
+    # de 64 ve por defecto solo la vista de 32 (WOW6432Node), y un SQL Server
+    # de 64 bits —el normal— se apunta en la otra: sin pedirla a propósito,
+    # el diagnóstico diría "no hay SQL Server instalado" con la instancia
+    # delante. En un proceso de 64 bits la primera vista ya es la buena, y en
+    # un Windows de 32 bits las dos son la misma: por eso se quitan repetidos.
+    instancias: List[str] = []
+    for vista in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, clave, 0,
+                                winreg.KEY_READ | vista) as k:
+                total = winreg.QueryInfoKey(k)[1]
+                for i in range(total):
+                    nombre = winreg.EnumValue(k, i)[0]
+                    if nombre not in instancias:
+                        instancias.append(nombre)
+        except Exception:  # noqa: BLE001
+            continue
+    return instancias
 
 
 # Instancia por defecto de SQL Server: responde en `localhost` a secas.
@@ -242,8 +256,9 @@ def revisar(motor: str = "mssql", host: str = "localhost",
             "El ODBC Driver for SQL Server",
             "Es el componente de Windows que traduce entre el programa y SQL "
             "Server. No es un paquete de Python: `pip install` no lo instala.",
-            "Descarga «ODBC Driver 18 for SQL Server» (x64), siguiente-"
-            "siguiente. Son unos 5 MB y no pide reiniciar.",
+            "Descarga «ODBC Driver 18 for SQL Server» (x64; en un Windows de "
+            "32 bits, x86), siguiente-siguiente. Son unos 5 MB y no pide "
+            "reiniciar.",
             DESCARGAS["odbc"],
         ))
 

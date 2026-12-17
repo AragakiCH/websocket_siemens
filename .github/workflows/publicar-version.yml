@@ -1,0 +1,488 @@
+# Publica cada versión de Psi Core en Releases de GitHub.
+#
+# Al subir a la rama Claude-op (o a main) un cambio del fichero VERSION, este
+# flujo construye la aplicación de escritorio para cada tipo de equipo, la
+# prueba y la deja en la página Releases del repositorio como «Psi Core X.Y.Z»
+# (etiqueta vX.Y.Z), con estos ficheros:
+#
+#   PsiCore_Setup_<v>_win64.exe        instalador, Windows de 64 bits
+#   PsiCore_<v>_win64_portable.zip     lo mismo sin instalar
+#   PsiCore_Setup_<v>_win32.exe        instalador, Windows de 32 bits
+#                                      (funciona también en los de 64)
+#   PsiCore_<v>_win32_portable.zip     lo mismo sin instalar
+#   PsiCore_<v>_linux_x64.tar.gz       Linux de 64 bits, Intel/AMD
+#   PsiCore_<v>_linux_arm64.tar.gz     Linux de 64 bits, ARM
+#   SHA256SUMS.txt                     huellas para comprobar las descargas
+#
+# Los de Windows salen de desktop\build_exe.bat, tal cual se haría a mano: la
+# única diferencia entre el de 64 y el de 32 bits es el Python con el que se
+# ejecuta. El de Linux es el mismo programa empaquetado con PyInstaller, sin
+# ventana propia (abre el navegador).
+#
+# TODO O NADA: solo se publica si los seis paquetes se construyen y pasan su
+# prueba de arranque. Si uno falla, no se publica ninguno.
+#
+# Si la versión ya estaba publicada (se vuelve a lanzar sin cambiar VERSION),
+# se reemplazan sus ficheros y la etiqueta pasa al commit nuevo: la release
+# de una versión contiene siempre lo último que se construyó de ella.
+#
+# El repositorio es público: lo que se publica aquí lo puede descargar
+# cualquiera.
+
+name: Publicar versión (Releases)
+
+on:
+  push:
+    branches: [Claude-op, main]
+    paths:
+      - VERSION
+      - .github/workflows/publicar-version.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publicar-version-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ── Windows: 64 y 32 bits ───────────────────────────────────────────────
+  windows:
+    name: Windows ${{ matrix.bits }} bits
+    runs-on: windows-2022
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arq: x64
+            bits: 64
+            sufijo: ""
+            nombre: win64
+            pip_extra: ""
+          # 32 bits. Dos paquetes no publican versión de 32 bits para este
+          # Python: `cryptography` (sus versiones nuevas) y `greenlet`.
+          # Con --prefer-binary pip toma la última `cryptography` que sí la
+          # trae y compila `greenlet` aquí mismo con el compilador de la
+          # máquina, en vez de fallar.
+          - arq: x86
+            bits: 32
+            sufijo: "_x86"
+            nombre: win32
+            pip_extra: "--prefer-binary"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Versión
+        id: version
+        shell: pwsh
+        run: |
+          $v = (Get-Content VERSION -Raw).Trim()
+          if ($v -notmatch '^\d+(\.\d+){1,3}$') { throw "VERSION no parece una versión: '$v'" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "Versión del proyecto: $v"
+
+      - name: Python (${{ matrix.arq }})
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.arq }}
+
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Dependencias de Python
+        shell: cmd
+        run: |
+          python -c "import struct, sys; print(sys.version); print(struct.calcsize('P') * 8, 'bits')"
+          python -m pip install --upgrade pip
+          pip install ${{ matrix.pip_extra }} -r requirements.txt -r requirements-desktop.txt
+          if errorlevel 1 exit /b 1
+          pip list
+
+      - name: Dependencias del frontend
+        working-directory: frontend
+        shell: cmd
+        run: npm ci --no-audit --no-fund
+
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup 6 no está instalado" }
+          $es = "${env:ProgramFiles(x86)}\Inno Setup 6\Languages\Spanish.isl"
+          if (-not (Test-Path $es)) { throw "Falta el idioma español de Inno Setup" }
+
+      - name: desktop\build_exe.bat
+        shell: cmd
+        run: |
+          call desktop\build_exe.bat
+          if errorlevel 1 exit /b 1
+
+      - name: Comprobar lo generado
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          $suf = "${{ matrix.sufijo }}"
+          $esperados = @(
+            "dist\PsiCore\PsiCore.exe",
+            "dist\PsiCore_portable$suf.zip",
+            "dist\PsiCore_Setup_$v$suf.exe"
+          )
+          foreach ($f in $esperados) {
+            if (-not (Test-Path $f)) { throw "No se generó $f" }
+            "{0,-44} {1,8:N1} MB" -f $f, ((Get-Item $f).Length / 1MB)
+          }
+          # Módulos que el .spec declara y PyInstaller no encontró: el .exe
+          # sale igual, pero falla después en el equipo del cliente.
+          $aviso = "build\psi_core\warn-psi_core.txt"
+          $criticos = "pycomm3","snap7","pyodbc","aioodbc","aiosqlite","aiomysql","asyncpg","tzdata","webview","greenlet","cryptography"
+          $faltan = @()
+          if (Test-Path $aviso) {
+            foreach ($m in $criticos) {
+              if (Select-String -Path $aviso -Pattern "missing module named '?$m'? " -Quiet) { $faltan += $m }
+            }
+          }
+          if ($faltan) { throw "PyInstaller no encontró: $($faltan -join ', ')" }
+
+      # El ZIP portable, descomprimido en otra carpeta: se prueba el fichero
+      # que se va a publicar, no la carpeta de trabajo de la que salió.
+      - name: Prueba de arranque del portable
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          $dest = Join-Path $env:RUNNER_TEMP "portable"
+          Expand-Archive -Path "dist\PsiCore_portable${{ matrix.sufijo }}.zip" -DestinationPath $dest -Force
+          .\.github\scripts\probar_arranque.ps1 -Exe "$dest\PsiCore.exe" -Version $v -Bits ${{ matrix.bits }}
+
+      # Solo el de 32 bits: si en el equipo ya hay un Psi Core de 64, tiene
+      # que negarse a instalar encima. Se simula esa instalación con su
+      # entrada del registro y se comprueba que el instalador sale sin tocar
+      # nada.
+      - name: El instalador de 32 bits no pisa una instalación de 64
+        if: matrix.bits == 32
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          $clave = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8F3C1A94-7B2E-4E6D-9E11-6C2A7D40B913}_is1"
+          New-Item -Path $clave -Force | Out-Null
+          New-ItemProperty -Path $clave -Name DisplayVersion -Value "1.0.0" -PropertyType String -Force | Out-Null
+          try {
+            $inst = (Resolve-Path "dist\PsiCore_Setup_${v}_x86.exe").Path
+            $p = Start-Process -FilePath $inst -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -PassThru
+            if (-not $p.WaitForExit(180000)) {
+              Stop-Process -Id $p.Id -Force
+              throw "El instalador se quedó esperando en vez de salir"
+            }
+            Write-Host "Código de salida con un Psi Core de 64 bits presente: $($p.ExitCode)"
+            if ($p.ExitCode -eq 0) { throw "El instalador de 32 bits siguió adelante encima de uno de 64" }
+            if (Test-Path "${env:ProgramFiles(x86)}\Psi Core\PsiCore.exe") { throw "Instaló a pesar de todo" }
+            Write-Host "Correcto: se negó a instalar."
+          } finally {
+            Remove-Item -Path $clave -Recurse -Force
+          }
+
+      # Instala de verdad, en silencio, en esta máquina limpia, y arranca el
+      # programa instalado. Es una instalación NUEVA: no prueba actualizar
+      # desde una versión anterior.
+      - name: Prueba del instalador
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          $bits = ${{ matrix.bits }}
+          $suf = "${{ matrix.sufijo }}"
+          $inst = (Resolve-Path "dist\PsiCore_Setup_$v$suf.exe").Path
+          $log = Join-Path $env:RUNNER_TEMP "instalar.log"
+          $p = Start-Process -FilePath $inst -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/LOG=`"$log`"" -PassThru
+          if (-not $p.WaitForExit(600000)) {
+            Stop-Process -Id $p.Id -Force
+            throw "El instalador no terminó en 10 minutos (¿una ventana esperando respuesta?)"
+          }
+          if ($p.ExitCode -ne 0) {
+            if (Test-Path $log) { Get-Content $log -Tail 60 }
+            throw "El instalador terminó con código $($p.ExitCode)"
+          }
+          if ($bits -eq 32) {
+            $dir = "${env:ProgramFiles(x86)}\Psi Core"
+            $reg = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+          } else {
+            $dir = "$env:ProgramFiles\Psi Core"
+            $reg = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+          }
+          foreach ($f in "PsiCore.exe", "psi_core.ini", ".env", "unins000.exe", "_internal\VERSION") {
+            if (-not (Test-Path "$dir\$f")) { throw "Tras instalar falta $dir\$f" }
+          }
+          if (-not (Select-String -Path "$dir\psi_core.ini" -Pattern '^modo = servidor' -Quiet)) {
+            throw "psi_core.ini no quedó en modo servidor"
+          }
+          $k = Get-ItemProperty "$reg\{8F3C1A94-7B2E-4E6D-9E11-6C2A7D40B913}_is1"
+          Write-Host "Instalado: $($k.DisplayName) en $($k.InstallLocation)"
+          if ($k.DisplayVersion -ne $v) { throw "El registro dice $($k.DisplayVersion) y VERSION dice $v" }
+          if (-not (Test-Path "$env:ProgramData\PsiCore\datos")) { throw "No se creó la carpeta de datos" }
+          .\.github\scripts\probar_arranque.ps1 -Exe "$dir\PsiCore.exe" -Version $v -Bits $bits
+
+      - name: Preparar los ficheros a publicar
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          $suf = "${{ matrix.sufijo }}"
+          $n = "${{ matrix.nombre }}"
+          New-Item -ItemType Directory -Force salida | Out-Null
+          Copy-Item "dist\PsiCore_Setup_$v$suf.exe" "salida\PsiCore_Setup_${v}_$n.exe"
+          Copy-Item "dist\PsiCore_portable$suf.zip" "salida\PsiCore_${v}_${n}_portable.zip"
+          $lineas = Get-ChildItem salida -File | Sort-Object Name | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          }
+          $lineas
+          [IO.File]::WriteAllText("$PWD\salida\sha256-$n.txt", (($lineas -join "`n") + "`n"))
+
+      - name: Guardar para la publicación
+        uses: actions/upload-artifact@v4
+        with:
+          name: psicore-${{ matrix.nombre }}
+          path: salida/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # ── Linux: x64 y arm64 ──────────────────────────────────────────────────
+  # Se construye en Ubuntu 22.04, la más antigua que ofrece GitHub: el
+  # programa funciona en esa versión de Linux y en las posteriores, no en
+  # las anteriores.
+  linux:
+    name: Linux ${{ matrix.arq }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arq: x64
+            runner: ubuntu-22.04
+          - arq: arm64
+            runner: ubuntu-22.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Versión
+        id: version
+        run: |
+          set -euo pipefail
+          v="$(tr -d '[:space:]' < VERSION)"
+          echo "$v" | grep -Eq '^[0-9]+(\.[0-9]+){1,3}$' || { echo "VERSION no parece una versión: '$v'"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Versión del proyecto: $v"
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # Todo lo de Windows menos pywebview: la ventana nativa necesita en
+      # Linux GTK o Qt del sistema, que no se pueden meter en el paquete.
+      # Sin él, el programa abre el navegador (ver desktop/psi_core.py).
+      - name: Dependencias de Python
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          grep -v '^pywebview' requirements-desktop.txt > "$RUNNER_TEMP/requirements-linux.txt"
+          pip install -r requirements.txt -r "$RUNNER_TEMP/requirements-linux.txt"
+          pip list
+
+      - name: Compilar el frontend
+        working-directory: frontend
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run build
+          test -f dist/index.html
+
+      - name: PyInstaller
+        run: |
+          set -euo pipefail
+          pyinstaller desktop/psi_core.spec --noconfirm --distpath dist --workpath build
+          test -x dist/PsiCore/PsiCore
+          # Módulos que el .spec declara y PyInstaller no encontró.
+          aviso=build/psi_core/warn-psi_core.txt
+          faltan=""
+          for m in pycomm3 snap7 pyodbc aioodbc aiosqlite aiomysql asyncpg tzdata greenlet cryptography; do
+            if [ -f "$aviso" ] && grep -Eq "missing module named '?$m'? " "$aviso"; then faltan="$faltan $m"; fi
+          done
+          if [ -n "$faltan" ]; then echo "PyInstaller no encontró:$faltan"; exit 1; fi
+          # La versión de glibc más nueva que pide alguno de los binarios:
+          # es la que marca en qué Linux arranca.
+          echo "glibc mínima que piden los binarios del paquete:"
+          (find dist/PsiCore -type f \( -name '*.so' -o -name '*.so.*' -o -name PsiCore \) -print0 |
+            xargs -0 objdump -T 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1) || true
+
+      - name: Empaquetar
+        id: paquete
+        run: |
+          set -euo pipefail
+          v="${{ steps.version.outputs.version }}"
+          nombre="PsiCore_${v}_linux_${{ matrix.arq }}.tar.gz"
+          cp desktop/LEEME_linux.txt dist/PsiCore/LEEME.txt
+          mkdir -p salida
+          tar -C dist -czf "salida/$nombre" PsiCore
+          ls -lh salida
+          echo "nombre=$nombre" >> "$GITHUB_OUTPUT"
+
+      # El .tar.gz, descomprimido en otra carpeta: se prueba el fichero que
+      # se va a publicar, no la carpeta de trabajo de la que salió.
+      - name: Prueba de arranque
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/prueba"
+          tar -C "$RUNNER_TEMP/prueba" -xzf "salida/${{ steps.paquete.outputs.nombre }}"
+          .github/scripts/probar_arranque.sh "$RUNNER_TEMP/prueba/PsiCore/PsiCore" "${{ steps.version.outputs.version }}"
+
+      # En un Ubuntu 22.04 recién instalado y sin nada más (sin Python, sin
+      # bibliotecas de desarrollo): comprueba que el paquete no depende de
+      # algo que solo estaba en la máquina que lo construyó.
+      - name: Prueba en un Ubuntu 22.04 limpio
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$RUNNER_TEMP/prueba:/opt/psi:ro" ubuntu:22.04 bash -c '
+            cp -r /opt/psi/PsiCore /tmp/PsiCore
+            /tmp/PsiCore/PsiCore --servidor >/tmp/salida.log 2>&1 &
+            for i in $(seq 1 60); do
+              sleep 2
+              if (exec 3<>/dev/tcp/127.0.0.1/8000) 2>/dev/null; then
+                exec 3<>/dev/tcp/127.0.0.1/8000
+                printf "GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n" >&3
+                if head -n 1 <&3 | grep -q " 200"; then
+                  echo "/health -> 200 en un Ubuntu 22.04 limpio"
+                  exit 0
+                fi
+                exec 3>&-
+              fi
+            done
+            echo "No contestó en 2 minutos"
+            cat /tmp/salida.log
+            exit 1'
+
+      - name: Huella
+        run: |
+          set -euo pipefail
+          cd salida
+          sha256sum PsiCore_* | tee "sha256-linux_${{ matrix.arq }}.txt"
+
+      - name: Guardar para la publicación
+        uses: actions/upload-artifact@v4
+        with:
+          name: psicore-linux_${{ matrix.arq }}
+          path: salida/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # ── Publicar ────────────────────────────────────────────────────────────
+  publicar:
+    name: Publicar en Releases
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Versión
+        id: version
+        run: |
+          set -euo pipefail
+          v="$(tr -d '[:space:]' < VERSION)"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Reunir los paquetes
+        uses: actions/download-artifact@v4
+        with:
+          pattern: psicore-*
+          path: salida
+          merge-multiple: true
+
+      # Cada paquete llega con la huella que se calculó en la máquina que lo
+      # construyó y lo probó. Si no coinciden, lo que se publicaría no es lo
+      # que se probó.
+      - name: Comprobar las huellas
+        run: |
+          set -euo pipefail
+          cd salida
+          ls -lh
+          cat sha256-*.txt | sha256sum -c -
+          cat sha256-*.txt | sort -k 2 > SHA256SUMS.txt
+          rm sha256-*.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 6
+          cat SHA256SUMS.txt
+
+      - name: Texto de la release
+        run: |
+          set -euo pipefail
+          v="${{ steps.version.outputs.version }}"
+          sed -e "s/@VERSION@/$v/g" -e "s/@COMMIT@/${GITHUB_SHA:0:7}/g" \
+            .github/scripts/notas_release.md > "$RUNNER_TEMP/notas.md"
+          cat "$RUNNER_TEMP/notas.md"
+
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          v="${{ steps.version.outputs.version }}"
+          tag="v$v"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "La release $tag ya existe: se reemplazan sus ficheros."
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$tag" -f sha="$GITHUB_SHA" -F force=true --silent
+            gh release upload "$tag" salida/* --clobber
+            gh release edit "$tag" --title "Psi Core $v" --notes-file "$RUNNER_TEMP/notas.md"
+          else
+            gh release create "$tag" salida/* --target "$GITHUB_SHA" \
+              --title "Psi Core $v" --notes-file "$RUNNER_TEMP/notas.md"
+          fi
+          gh release view "$tag" --json url,tagName,assets \
+            --jq '.url, (.assets[] | "\(.name)  \(.size) bytes")'
+
+  # ── Comprobar la descarga pública ───────────────────────────────────────
+  # Baja cada fichero de la página Releases sin iniciar sesión, como lo haría
+  # cualquiera, y comprueba que es byte a byte el que se construyó y probó.
+  descarga:
+    name: Comprobar la descarga pública
+    needs: publicar
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Descargar y comprobar
+        run: |
+          set -euo pipefail
+          base="https://github.com/${{ github.repository }}/releases/download/v${{ needs.publicar.outputs.version }}"
+          curl -fsSL --retry 5 --retry-delay 5 -o SHA256SUMS.txt "$base/SHA256SUMS.txt"
+          cat SHA256SUMS.txt
+          for f in $(awk '{print $2}' SHA256SUMS.txt); do
+            curl -fsSL --retry 5 --retry-delay 5 -o "$f" "$base/$f"
+          done
+          ls -lh
+          sha256sum -c SHA256SUMS.txt

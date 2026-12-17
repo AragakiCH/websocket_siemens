@@ -520,7 +520,15 @@ def abrir_ventana(puerto: int, url: str = "", titulo: str = "",
     try:
         import webview  # pywebview
     except ImportError:
-        print("[ventana] pywebview no está instalado (pip install pywebview).")
+        if getattr(sys, "frozen", False) and os.name != "nt":
+            # El paquete para Linux se construye SIN pywebview a propósito:
+            # allí la ventana nativa necesita GTK o Qt del sistema, que no se
+            # pueden meter dentro del programa. Se usa el navegador.
+            print("[ventana] Esta versión para Linux no lleva ventana propia: "
+                  "se usa el navegador.")
+        else:
+            print("[ventana] pywebview no está instalado "
+                  "(pip install pywebview).")
         return False
 
     # ── ALLOW_DOWNLOADS: sin esto NINGUNA descarga funciona ─────────────
@@ -626,17 +634,48 @@ def abrir_en_navegador(puerto: int) -> None:
     import webbrowser
 
     url = f"http://127.0.0.1:{puerto}"
-    candidatos = [
-        os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
-        os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
-        os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
-        os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
-    ]
+
+    if os.name == "nt":
+        candidatos = [
+            os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+            os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
+            os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+        ]
+    else:
+        # LINUX SIN ESCRITORIO. Un servidor de planta al que se entra por SSH
+        # no tiene pantalla donde abrir nada: lanzar un navegador ahí solo
+        # deja un error de "cannot open display" que parece un fallo del
+        # programa. El backend ya está arrancado y sirviendo, que es lo que
+        # importa; se dice desde dónde se abre y se sigue.
+        if sys.platform.startswith("linux") and not (
+                os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+            print("[ventana] Este equipo no tiene escritorio gráfico: no se "
+                  "abre ningún navegador.")
+            for ip in _ips_locales():
+                print(f"[ventana] Ábrelo desde otro equipo de la red en "
+                      f"http://{ip}:{puerto}")
+            return
+        import shutil
+
+        # Los navegadores de la familia Chromium aceptan `--app=`, igual que
+        # en Windows. Firefox no tiene un modo equivalente: si es el único
+        # que hay, se abre como una pestaña normal más abajo.
+        nombres = ("google-chrome", "google-chrome-stable", "chromium",
+                   "chromium-browser", "microsoft-edge",
+                   "microsoft-edge-stable", "brave-browser")
+        candidatos = [r for r in (shutil.which(n) for n in nombres) if r]
+
     for exe in candidatos:
         if os.path.isfile(exe):
-            subprocess.Popen([exe, f"--app={url}",
-                              f"--window-size={ANCHO},{ALTO}"])
-            return
+            try:
+                subprocess.Popen([exe, f"--app={url}",
+                                  f"--window-size={ANCHO},{ALTO}"],
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+                return
+            except OSError:
+                continue
     webbrowser.open(url)
 
 

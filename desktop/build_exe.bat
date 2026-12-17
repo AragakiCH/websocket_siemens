@@ -6,11 +6,32 @@ REM   dist\PsiCore\PsiCore.exe        aplicacion de escritorio (carpeta)
 REM   dist\PsiCore_portable.zip       version portable, sin instalar
 REM   dist\PsiCore_Setup_<version>.exe instalador (si hay Inno Setup)
 REM
+REM 64 O 32 BITS: lo decide el Python del venv con el que se ejecuta. Con un
+REM Python de 64 bits sale la aplicacion de 64 (la normal). Con uno de 32
+REM sale la de 32, que funciona en Windows de 32 y de 64 bits, y sus ficheros
+REM llevan el sufijo _x86 para no pisar a los otros:
+REM   dist\PsiCore_portable_x86.zip
+REM   dist\PsiCore_Setup_<version>_x86.exe
+REM
 REM Ejecutar desde la RAIZ del proyecto con el venv activo:
 REM   desktop\build_exe.bat
 REM ======================================================================
 setlocal
 cd /d "%~dp0.."
+
+REM  La arquitectura la marca el interprete: PyInstaller empaqueta el Python
+REM  con el que corre, asi que no hay forma de sacar un .exe de 32 bits desde
+REM  un Python de 64 ni al reves. Se pregunta aqui una vez y de ello salen el
+REM  nombre del ZIP, el del instalador y el modo en que instala Inno Setup.
+set "PSI_ARQ=x64"
+set "PSI_SUFIJO="
+python -c "import sys; sys.exit(1 if sys.maxsize < 2**32 else 0)"
+if errorlevel 1 (
+    set "PSI_ARQ=x86"
+    set "PSI_SUFIJO=_x86"
+)
+echo.
+echo Arquitectura del Python de este venv: %PSI_ARQ%
 
 echo.
 echo [1/5] Dependencias de empaquetado...
@@ -133,7 +154,8 @@ if errorlevel 1 goto :error
 if not exist dist\PsiCore\PsiCore.exe goto :error
 
 echo [4/5] Empaquetando la version portable (ZIP)...
-if exist dist\PsiCore_portable.zip del /q dist\PsiCore_portable.zip
+set "PSI_ZIP=dist\PsiCore_portable%PSI_SUFIJO%.zip"
+if exist "%PSI_ZIP%" del /q "%PSI_ZIP%"
 
 REM  Compress-Archive escribe sus errores en el flujo de errores de PowerShell
 REM  pero NO devuelve un codigo de salida distinto de cero, asi que el
@@ -144,7 +166,7 @@ REM  El fallo tipico es que Psi Core siga abierto de una prueba anterior:
 REM  Windows mantiene bloqueado _internal\base_library.zip y no se puede leer.
 REM  Con try/catch y 'exit 1' el aviso sale limpio y explicando que hacer.
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "try { Compress-Archive -Path 'dist\PsiCore\*' -DestinationPath 'dist\PsiCore_portable.zip' -Force -ErrorAction Stop; exit 0 }" ^
+  "try { Compress-Archive -Path 'dist\PsiCore\*' -DestinationPath '%PSI_ZIP%' -Force -ErrorAction Stop; exit 0 }" ^
   "catch { Write-Host ('   ' + $_.Exception.Message); exit 1 }"
 if errorlevel 1 (
     echo.
@@ -164,7 +186,7 @@ if exist VERSION set /p PSI_VERSION=<VERSION
 set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
 if not exist "%ISCC%" set "ISCC=%ProgramFiles%\Inno Setup 6\ISCC.exe"
 if exist "%ISCC%" (
-    "%ISCC%" /DMiVersion=%PSI_VERSION% desktop\instalador.iss
+    "%ISCC%" /DMiVersion=%PSI_VERSION% /DMiArq=%PSI_ARQ% desktop\instalador.iss
     if errorlevel 1 goto :error
 ) else (
     echo.
@@ -178,11 +200,12 @@ echo ============================================================
 echo  LISTO.
 echo.
 echo  PARA INSTALAR EN OTRO EQUIPO
-echo    dist\PsiCore_Setup_%PSI_VERSION%.exe   -^> doble clic, siguiente-siguiente
-echo    dist\PsiCore_portable.zip      -^> descomprimir y ejecutar PsiCore.exe
+echo    dist\PsiCore_Setup_%PSI_VERSION%%PSI_SUFIJO%.exe   -^> doble clic, siguiente-siguiente
+echo    %PSI_ZIP%      -^> descomprimir y ejecutar PsiCore.exe
 echo.
 echo  QUE NECESITA EL EQUIPO DE DESTINO
-echo    Windows 10/11 de 64 bits. Nada mas para arrancar el programa.
+if "%PSI_ARQ%"=="x86" echo    Windows 10 de 32 bits, o Windows 10/11 de 64. Nada mas para arrancar.
+if not "%PSI_ARQ%"=="x86" echo    Windows 10/11 de 64 bits. Nada mas para arrancar el programa.
 echo    Para usar SQL Server hacen falta ademas dos cosas que la propia
 echo    aplicacion detecta y explica en la pantalla de acceso:
 echo      - ODBC Driver 18 for SQL Server  (unos 5 MB, de Microsoft)

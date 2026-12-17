@@ -49,6 +49,23 @@
 #ifndef MiVersion
   #define MiVersion   "1.1.0"
 #endif
+; La arquitectura también la pasa build_exe.bat, según el Python con el que
+; se compiló el programa:
+;     ISCC.exe /DMiVersion=1.2.0 /DMiArq=x86 desktop\instalador.iss
+;   x64  (por defecto) el programa es de 64 bits y solo se instala en un
+;        Windows de 64 bits.
+;   x86  el programa es de 32 bits. Se instala en un Windows de 32 o de 64
+;        bits, y el instalador lleva _x86 en el nombre para no confundirlos.
+#ifndef MiArq
+  #define MiArq       "x64"
+#endif
+#if MiArq == "x86"
+  #define MiSufijo    "_x86"
+  #define MiEtiqueta  " (32 bits)"
+#else
+  #define MiSufijo    ""
+  #define MiEtiqueta  ""
+#endif
 #define MiEmpresa     "Psi Core"
 #define MiExe         "PsiCore.exe"
 #define MiCarpetaDatos "{commonappdata}\PsiCore"
@@ -65,7 +82,7 @@ DefaultDirName={autopf}\{#MiNombre}
 DefaultGroupName={#MiNombre}
 ; El desinstalador queda en Configuración -> Aplicaciones, como cualquier
 ; programa serio. Sin esto, quitarlo es borrar una carpeta a mano.
-UninstallDisplayName={#MiNombre} {#MiVersion}
+UninstallDisplayName={#MiNombre} {#MiVersion}{#MiEtiqueta}
 UninstallDisplayIcon={app}\{#MiExe}
 ; Icono del PROPIO instalador, que es distinto del que acaba teniendo el
 ; programa instalado (ese lo lleva dentro el .exe, puesto por PyInstaller).
@@ -81,16 +98,22 @@ UninstallDisplayIcon={app}\{#MiExe}
 SetupIconFile=psi_core.ico
 #endif
 OutputDir=..\dist
-OutputBaseFilename=PsiCore_Setup_{#MiVersion}
+OutputBaseFilename=PsiCore_Setup_{#MiVersion}{#MiSufijo}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 ; Hace falta administrador para escribir en Archivos de programa y para
 ; crear la carpeta de datos común con permisos para todos.
 PrivilegesRequired=admin
-; Psi Core es de 64 bits (Python, WebView2 y el driver ODBC lo son).
+; El instalador tiene que casar con el programa que lleva dentro. El de 64
+; bits (Python, WebView2 y el driver ODBC lo son) instala en modo de 64 bits
+; y se niega a correr en un Windows de 32, donde el .exe no arrancaría. El de
+; 32 bits no pone ninguna de las dos líneas: Inno Setup instala entonces en
+; modo de 32 bits en cualquier Windows, que es justo lo que ese programa es.
+#if MiArq != "x86"
 ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64compatible
+#endif
 DisableProgramGroupPage=yes
 LicenseFile=
 SetupLogging=yes
@@ -102,7 +125,7 @@ SetupLogging=yes
 VersionInfoVersion={#MiVersion}
 VersionInfoCompany={#MiEmpresa}
 VersionInfoProductName={#MiNombre}
-VersionInfoDescription=Instalador de {#MiNombre}
+VersionInfoDescription=Instalador de {#MiNombre}{#MiEtiqueta}
 
 ; Si Psi Core está abierto, sus ficheros están BLOQUEADOS por Windows y la
 ; actualización dejaría una instalación a medias: unos ficheros nuevos y
@@ -224,22 +247,40 @@ var
   vistas del registro (64 y 32 bits) porque una instalación antigua pudo
   hacerse con un instalador de 32 bits.
   --------------------------------------------------------------------- }
-function LeerInstalacionPrevia(var Version, Carpeta: String): Boolean;
+function LeerDeVista(Raiz: Integer; var Version, Carpeta: String): Boolean;
 var
   Clave: String;
 begin
   Clave := 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\' +
            '{8F3C1A94-7B2E-4E6D-9E11-6C2A7D40B913}_is1';
-
-  Result := RegQueryStringValue(HKLM64, Clave, 'DisplayVersion', Version);
+  Result := RegQueryStringValue(Raiz, Clave, 'DisplayVersion', Version);
   if Result then
-    RegQueryStringValue(HKLM64, Clave, 'InstallLocation', Carpeta)
-  else
-  begin
-    Result := RegQueryStringValue(HKLM32, Clave, 'DisplayVersion', Version);
-    if Result then
-      RegQueryStringValue(HKLM32, Clave, 'InstallLocation', Carpeta);
-  end;
+    RegQueryStringValue(Raiz, Clave, 'InstallLocation', Carpeta);
+end;
+
+{ OJO con HKLM64: en un Windows de 32 bits no existe esa vista y usarla
+  lanza una excepción, que aquí sería un instalador que se cierra nada más
+  abrirlo. Mientras solo había instalador de 64 bits daba igual (nunca
+  llegaba a correr en un Windows de 32); con el de 32 bits ya no. Por eso
+  cada vista de 64 va detrás de un IsWin64. }
+function LeerInstalacionPrevia(var Version, Carpeta: String): Boolean;
+begin
+  Result := False;
+  if IsWin64 then
+    Result := LeerDeVista(HKLM64, Version, Carpeta);
+  if not Result then
+    Result := LeerDeVista(HKLM32, Version, Carpeta);
+end;
+
+{ ¿Hay instalado un Psi Core de 64 bits? Solo le importa al instalador de
+  32 bits: ver InitializeSetup. }
+function HayInstalacionDe64(var Version: String): Boolean;
+var
+  Carpeta: String;
+begin
+  Result := False;
+  if IsWin64 then
+    Result := LeerDeVista(HKLM64, Version, Carpeta);
 end;
 
 { Compara '1.2.3' con '1.10.0' NUMÉRICAMENTE.
@@ -281,6 +322,36 @@ begin
   EsActualizacion := False;
   VersionAnterior := '';
   CarpetaAnterior := '';
+
+  { --- El de 32 bits encima del de 64: NO ---
+    Los dos comparten el AppId, pero Windows apunta cada uno en una vista
+    distinta del registro y los instala en carpetas distintas (Archivos de
+    programa y Archivos de programa (x86)). Seguir adelante dejaría los DOS
+    programas instalados a la vez, con dos entradas iguales en la lista de
+    aplicaciones y un acceso directo que apunta a uno cualquiera. Se para
+    aquí y se dice cómo cambiar de uno a otro sin perder nada. }
+#if MiArq == "x86"
+  if HayInstalacionDe64(VersionAnterior) then
+  begin
+    { SuppressibleMsgBox y no MsgBox: en una instalación desatendida
+      (/VERYSILENT /SUPPRESSMSGBOXES) no hay nadie para pulsar Aceptar, y
+      el instalador se quedaría esperando para siempre. Así sale sin
+      instalar y con código de error, que es lo que un script puede ver. }
+    SuppressibleMsgBox('En este equipo ya está instalado Psi Core ' + VersionAnterior +
+           ' de 64 bits.' + #13#10 + #13#10 +
+           'Este instalador es el de 32 bits. En un Windows de 64 bits ' +
+           'conviene seguir con el de 64: descarga el instalador sin ' +
+           '"x86" en el nombre.' + #13#10 + #13#10 +
+           'Si de verdad quieres pasar al de 32 bits, desinstala antes el ' +
+           'actual desde Configuración -> Aplicaciones y vuelve a abrir ' +
+           'este instalador. Los datos (PLCs, pantallas, conexiones y ' +
+           'cuentas) no se borran al desinstalar.',
+           mbInformation, MB_OK, IDOK);
+    Result := False;
+    Exit;
+  end;
+  VersionAnterior := '';
+#endif
 
   if not LeerInstalacionPrevia(VersionAnterior, CarpetaAnterior) then
     Exit;   { instalación nueva: nada que avisar }
