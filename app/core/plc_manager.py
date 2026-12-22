@@ -181,6 +181,12 @@ class PlcManager:
         # funcionando exactamente igual sin internas.
         self._internas = None
         self._constantes = None
+        # La lista blanca de escritura y la auditoría, también inyectadas
+        # desde main.py. Solo se usan para habilitar las variables NUEVAS de
+        # un PLC que lo tiene pedido (ver `_catalogo_descubierto`); sin
+        # ellas, nada se habilita solo.
+        self.escritura_store = None
+        self.auditoria = None
 
         # MULTIUSUARIO: la lista de PLCs se persiste para que un reinicio del
         # servicio no borre el trabajo de todos los usuarios a la vez.
@@ -365,6 +371,7 @@ class PlcManager:
             prioridad=self.tags_en_uso_de,
             permanentes=self.tags_permanentes_de,
             a_la_vista=getattr(self._manager, "tags_a_la_vista", None),
+            al_cambiar_catalogo=self._catalogo_descubierto,
         )
         self._handlers[plc_id] = handler
         self._endpoints[plc_id] = ep
@@ -526,6 +533,45 @@ class PlcManager:
         self._handlers[handler.plc_id] = handler
         await handler.start()
         logger.info("Variables internas registradas como PLC '%s'.", handler.plc_id)
+
+    async def _catalogo_descubierto(self, plc_id: str, anteriores, actuales) -> None:
+        """
+        Un PLC acaba de descubrir sus variables (al conectar, al reconectar
+        tras cargarle un programa, o con «Buscar variables nuevas»).
+
+        Si ese PLC tiene pedido que sus variables nuevas se habiliten solas
+        para escritura, se habilitan aquí, se deja constancia y se avisa a
+        las vistas. El criterio vive en `EscrituraStore.al_cambiar_catalogo`.
+        """
+        store = self.escritura_store
+        if store is None:
+            return
+        from app.drivers.escritura import es_escribible
+
+        def escribibles(tags) -> List[dict]:
+            return [{"tag": t.full_name, "node_id": t.node_id,
+                     "data_type": t.data_type}
+                    for t in tags if es_escribible(t.data_type)]
+
+        habilitadas = store.al_cambiar_catalogo(
+            plc_id, escribibles(anteriores), escribibles(actuales))
+        if not habilitadas:
+            return
+        logger.info("PLC %s: %d variable(s) nueva(s) habilitadas solas para "
+                    "escritura.", plc_id, habilitadas)
+        if self.auditoria is not None:
+            try:
+                self.auditoria.registrar(
+                    "plc.escritura.habilitada_auto", usuario="automático",
+                    recurso=plc_id,
+                    detalle={"plc_id": plc_id, "habilitados": habilitadas})
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            await self._manager.difundir_config(
+                "escritura", "automático", "habilitados_auto")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("No se pudo avisar de las variables nuevas: %s", exc)
 
     def releer_variables(self, plc_id: str) -> dict:
         """

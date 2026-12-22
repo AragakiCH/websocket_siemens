@@ -181,6 +181,12 @@ async def _avisar_cambio(request: Request, sesion, accion: str) -> None:
         logger.debug("No se pudo avisar del cambio en la lista de escritura: %s", exc)
 
 
+def _todas_habilitadas(handler, store, plc_id: str) -> bool:
+    """¿Están habilitadas todas las variables escribibles de ese PLC?"""
+    return store.todas_habilitadas(
+        plc_id, [t.full_name for t in handler._tags if es_escribible(t.data_type)])
+
+
 def _auditar(request: Request, accion: str, sesion, recurso: str,
              detalle: dict, resultado: str = "ok") -> None:
     aud = getattr(request.app.state, "auditoria", None)
@@ -461,9 +467,26 @@ async def habilitar_lote(
         _auditar(request, "plc.escritura.habilitada_lote", sesion, cuerpo.plc_id,
                  {"plc_id": cuerpo.plc_id, "habilitados": nuevos,
                   "ya_estaban": len(entradas) - nuevos, "omitidos": len(omitidos)})
+
+    # «Habilitar todas» no es una foto del día en que se pulsa: si con este
+    # lote quedan habilitadas TODAS las variables escribibles del PLC, las
+    # que traiga un programa nuevo también entrarán solas (ver la cabecera
+    # de escritura_store.py). Con un filtro puesto en la pantalla no quedan
+    # todas, y entonces no se toca.
+    store = _permitidos(request)
+    auto_cambio = False
+    if _todas_habilitadas(handler, store, cuerpo.plc_id):
+        auto_cambio = store.fijar_automatico(
+            cuerpo.plc_id, True, usuario=usuario_de(sesion))
+        if auto_cambio:
+            _auditar(request, "plc.escritura.automatico", sesion, cuerpo.plc_id,
+                     {"plc_id": cuerpo.plc_id, "activo": True,
+                      "motivo": "habilitar todas"})
+    if nuevos or auto_cambio:
         await _avisar_cambio(request, sesion, "habilitados")
     return {"ok": True, "habilitados": nuevos,
-            "ya_estaban": len(entradas) - nuevos, "omitidos": omitidos}
+            "ya_estaban": len(entradas) - nuevos, "omitidos": omitidos,
+            "auto_nuevas": store.es_automatico(cuerpo.plc_id)}
 
 
 @router.post(
@@ -483,7 +506,8 @@ async def deshabilitar_lote(
     sesion: Sesion = Depends(exigir_rol(ROL_ESCRITURA)),
 ) -> dict:
     tags = list(dict.fromkeys(cuerpo.tags))
-    quitados = _permitidos(request).deshabilitar_lote(cuerpo.plc_id, tags)
+    store = _permitidos(request)
+    quitados = store.deshabilitar_lote(cuerpo.plc_id, tags)
     if quitados:
         if len(tags) == 1:
             _auditar(request, "plc.escritura.deshabilitada", sesion, tags[0],
@@ -491,8 +515,62 @@ async def deshabilitar_lote(
         else:
             _auditar(request, "plc.escritura.deshabilitada_lote", sesion,
                      cuerpo.plc_id, {"plc_id": cuerpo.plc_id, "quitados": quitados})
+
+    # «Deshabilitar todas» deshace también lo de las variables nuevas: quien
+    # deja un PLC sin nada escribible no espera que lo siguiente que traiga
+    # un programa entre habilitado. Quitar UN tag (el interruptor de su
+    # fila) no lo toca: ese tag se queda fuera y lo nuevo sigue entrando.
+    auto_cambio = False
+    if (quitados and len(tags) > 1 and store.es_automatico(cuerpo.plc_id)
+            and not store.listar(cuerpo.plc_id)):
+        auto_cambio = store.fijar_automatico(
+            cuerpo.plc_id, False, usuario=usuario_de(sesion))
+        _auditar(request, "plc.escritura.automatico", sesion, cuerpo.plc_id,
+                 {"plc_id": cuerpo.plc_id, "activo": False,
+                  "motivo": "deshabilitar todas"})
+    if quitados or auto_cambio:
         await _avisar_cambio(request, sesion, "deshabilitados")
-    return {"ok": True, "quitados": quitados, "no_estaban": len(tags) - quitados}
+    return {"ok": True, "quitados": quitados, "no_estaban": len(tags) - quitados,
+            "auto_nuevas": store.es_automatico(cuerpo.plc_id)}
+
+
+class AutoNuevas(BaseModel):
+    plc_id: str = Field(..., min_length=1)
+    activo: bool = Field(
+        ..., description="`true`: las variables nuevas de ese PLC quedan "
+                         "habilitadas para escritura en cuanto se descubren.")
+
+
+@router.put(
+    "/escritura/automatico",
+    tags=TAG,
+    summary="Habilitar solas las variables nuevas de un PLC",
+    description=
+    "Decide qué pasa con las variables que aparezcan en ese PLC a partir de "
+    "ahora (al cargarle un programa con bloques nuevos): con `activo: true` "
+    "quedan habilitadas para escritura en cuanto el servidor las descubre; "
+    "con `false`, hay que habilitarlas a mano como siempre.\n\n"
+    "No cambia nada de lo que ya está en la lista: ni habilita las que hoy "
+    "están deshabilitadas ni quita ninguna. Se activa solo al dejar "
+    "habilitadas todas las variables del PLC con «Habilitar todas», y se "
+    "apaga con «Deshabilitar todas».",
+    responses={404: {"description": "No existe ese PLC."}},
+)
+async def fijar_automatico(
+    request: Request,
+    cuerpo: AutoNuevas,
+    sesion: Sesion = Depends(exigir_rol(ROL_ESCRITURA)),
+) -> dict:
+    if _manager(request)._handlers.get(cuerpo.plc_id) is None:
+        raise HTTPException(404, f"No hay ningún PLC con id '{cuerpo.plc_id}'.")
+    store = _permitidos(request)
+    if store.fijar_automatico(cuerpo.plc_id, cuerpo.activo,
+                              usuario=usuario_de(sesion)):
+        _auditar(request, "plc.escritura.automatico", sesion, cuerpo.plc_id,
+                 {"plc_id": cuerpo.plc_id, "activo": cuerpo.activo})
+        await _avisar_cambio(request, sesion, "automatico")
+    return {"ok": True, "plc_id": cuerpo.plc_id,
+            "auto_nuevas": store.es_automatico(cuerpo.plc_id)}
 
 
 @router.delete(
@@ -550,4 +628,5 @@ async def candidatos(
         })
     return {"plc_id": plc_id, "num_candidatos": len(salida),
             "soporta_escritura": handler.soporta_escritura(),
+            "auto_nuevas": store.es_automatico(plc_id),
             "candidatos": sorted(salida, key=lambda x: x["tag"])}

@@ -239,6 +239,10 @@ async def lifespan(app: FastAPI):
     app.state.auth_manager = auth_manager
     app.state.lock_manager = lock_manager
     app.state.auditoria = auditoria
+    # Para que las variables nuevas de un PLC se habiliten solas donde se
+    # pidió (Configuración → Escritura). Antes de `plc_manager.start()`.
+    plc_manager.escritura_store = escritura_store
+    plc_manager.auditoria = auditoria
 
     logger.info("=== Iniciando servicio OPC UA -> WebSocket (multi-PLC) ===")
     logger.info("Endpoint semilla: %s | discovery=%s | subred=%s",

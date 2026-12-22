@@ -51,6 +51,7 @@ import {
   habilitarLote,
   deshabilitarLote,
   releerVariables,
+  fijarAutoNuevas,
   EVENTO_PERMITIDOS,
   type TagCandidato } from
 '../../services/escrituraApi';
@@ -297,6 +298,11 @@ export function PanelEscritura({ plcs, onEstado, buscaInicial = '' }: Props) {
   const [plcId, setPlcId] = useState('');
   const [lista, setLista] = useState<TagCandidato[]>([]);
   const [soporta, setSoporta] = useState(true);
+  // ¿Las variables NUEVAS de este PLC se habilitan solas? Lo decide el
+  // servidor (se activa con «Habilitar todas»); aquí solo se enseña y se
+  // deja cambiar con su interruptor.
+  const [autoNuevas, setAutoNuevas] = useState(false);
+  const [cambiandoAuto, setCambiandoAuto] = useState(false);
   const [cargando, setCargando] = useState(false);
   const [error, setError] = useState('');
   const [sinPermiso, setSinPermiso] = useState(false);
@@ -339,6 +345,7 @@ export function PanelEscritura({ plcs, onEstado, buscaInicial = '' }: Props) {
         const d = await pedirCandidatos(id);
         setLista(d.candidatos ?? []);
         setSoporta(d.soporta_escritura !== false);
+        setAutoNuevas(d.auto_nuevas === true);
       } catch {
         /* se queda lo que había */
       }
@@ -351,6 +358,7 @@ export function PanelEscritura({ plcs, onEstado, buscaInicial = '' }: Props) {
       const d = await pedirCandidatos(id);
       setLista(d.candidatos ?? []);
       setSoporta(d.soporta_escritura !== false);
+      setAutoNuevas(d.auto_nuevas === true);
     } catch (e: any) {
       // El 403 es el caso previsible, no una avería: el endpoint pide rol
       // `Administradores`. Merece su propio mensaje y no un error rojo.
@@ -478,7 +486,8 @@ export function PanelEscritura({ plcs, onEstado, buscaInicial = '' }: Props) {
               ? ` · ${r.omitidos.length} saltada${r.omitidos.length === 1 ? '' : 's'} ` +
                 `(${r.omitidos.slice(0, 3).map((o) => `${o.tag}: ${o.motivo}`).join('; ')}` +
                 `${r.omitidos.length > 3 ? '…' : ''})`
-              : '')
+              : '') +
+            (r.auto_nuevas ? ' · las variables nuevas también quedarán habilitadas' : '')
         );
       } else {
         const r = await deshabilitarLote(plcId, porQuitar.map((c) => c.tag));
@@ -493,6 +502,23 @@ export function PanelEscritura({ plcs, onEstado, buscaInicial = '' }: Props) {
     } finally {
       enAccion.current = false;
       setAplicandoLote(false);
+    }
+  };
+
+  /** El interruptor «Habilitar también las variables nuevas». */
+  const cambiarAuto = async () => {
+    if (!plcId || cambiandoAuto) return;
+    const quiere = !autoNuevas;
+    enAccion.current = true;
+    setCambiandoAuto(true);
+    setErrorFila('');
+    try {
+      setAutoNuevas(await fijarAutoNuevas(plcId, quiere));
+    } catch (e: any) {
+      setErrorFila(e?.message ?? 'El servidor rechazó el cambio.');
+    } finally {
+      enAccion.current = false;
+      setCambiandoAuto(false);
     }
   };
 
@@ -724,6 +750,40 @@ export function PanelEscritura({ plcs, onEstado, buscaInicial = '' }: Props) {
       </div>
       }
 
+      {/* ── Variables nuevas ── lo que pasa con lo que traiga un programa
+          cargado DESPUÉS. Sin esto, «Habilitar todas» valía solo para las
+          variables del día en que se pulsó, y las nuevas se leían pero no
+          dejaban escribir hasta habilitarlas a mano. */}
+      {!sinPermiso && !error && soporta &&
+      <div className="flex items-start justify-between gap-3 rounded-lg border border-slate-200 px-3 py-2 dark:border-navy-slate">
+          <div className="min-w-0">
+            <p className="text-[12.5px] font-semibold text-navy dark:text-slate-100">
+              Habilitar también las variables nuevas
+            </p>
+            <p className="mt-0.5 text-[11.5px] leading-relaxed text-slate-500 dark:text-slate-400">
+              {autoNuevas ?
+            'Si se carga en el PLC un programa con variables nuevas, quedan habilitadas para escritura en cuanto se reconocen, sin límites.' :
+            'Las variables que traiga un programa nuevo se podrán leer, pero no escribir hasta habilitarlas aquí. Se activa solo al usar «Habilitar todas».'}
+            </p>
+          </div>
+          <button
+          type="button"
+          role="switch"
+          aria-checked={autoNuevas}
+          aria-label="Habilitar también las variables nuevas"
+          disabled={cargando || cambiandoAuto || aplicandoLote}
+          onClick={() => void cambiarAuto()}
+          className={`relative mt-0.5 h-5 w-9 shrink-0 rounded-full transition disabled:cursor-not-allowed disabled:opacity-50 ${
+          autoNuevas ? 'bg-siemens' : 'bg-slate-300 dark:bg-navy-slate'}`
+          }>
+            <span
+            className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all ${
+            autoNuevas ? 'left-[18px]' : 'left-0.5'}`
+            } />
+          </button>
+        </div>
+      }
+
       {/* ── Confirmación del lote ── siempre: habilitar miles de tags de
           golpe es justo lo que el aviso de arriba pide pensar dos veces. */}
       {confirmarLote &&
@@ -750,6 +810,9 @@ export function PanelEscritura({ plcs, onEstado, buscaInicial = '' }: Props) {
           <p className="mt-2 rounded-lg border border-state-warn/30 bg-state-warn/[0.07] px-3 py-2 text-[12px] leading-relaxed text-slate-600 dark:text-slate-300">
                 <b className="text-state-warn">Habilita solo lo que el programa del PLC NO escriba.</b>{' '}
                 Las nuevas entran sin límites; las que ya estaban conservan los suyos.
+                {!busca && !soloActivos ?
+            ' Las variables que traiga después un programa nuevo también quedarán habilitadas; se puede apagar con el interruptor de esta pantalla.' :
+            ''}
               </p> :
           <p className="mt-2 text-[12px] leading-relaxed text-slate-500 dark:text-slate-400">
                 Desde ese momento el HMI no podrá escribir en ellos. No cambia nada en el PLC.

@@ -26,6 +26,20 @@ QUÉ COMPRUEBA, contra el servidor de verdad y un PLC simulado por OPC UA:
      vistas reciben el catálogo nuevo, y se puede habilitar y escribir.
      Lo que ya estaba habilitado sigue habilitado.
 
+EL SEGUNDO FALLO (1.6.2), que era el de verdad. En planta se había pulsado
+«Habilitar todas»; después se cargó en el PLC un programa con bloques
+nuevos, y sus variables se leían pero no dejaban escribir: había que
+habilitarlas a mano una por una. «Habilitar todas» valía solo para las
+variables del día en que se pulsó.
+
+  4. Tras «Habilitar todas», el PLC queda en modo «las nuevas entran
+     solas»: un bloque nuevo aparece YA habilitado y se escribe sin tocar
+     nada. Lo que alguien deshabilita a mano no vuelve a entrar. Con el
+     interruptor apagado (o tras «Deshabilitar todas») las nuevas vuelven
+     a necesitar que alguien las habilite.
+  5. Al actualizar desde una versión anterior: un PLC que tenía TODO
+     habilitado pasa a ese modo solo; uno con solo una parte, no.
+
 Uso:  python tools/probar_escritura_al_dia.py
 Necesita las dependencias de requirements.txt (asyncua, fastapi, uvicorn,
 websockets). No toca nada fuera de una carpeta temporal.
@@ -251,6 +265,22 @@ def permitidos(plc: str) -> List[str]:
     return [t.get("tag") for t in (r.get("tags") or [])] if s == 200 else []
 
 
+def info_escritura(plc: str) -> dict:
+    s, r = llamar("GET", "/escritura/candidatos?plc_id=" + urllib.parse.quote(plc))
+    return r if s == 200 and isinstance(r, dict) else {}
+
+
+def releer(vista: "Vista", plc: str) -> bool:
+    """«Buscar variables nuevas» y esperar a que el PLC vuelva a estar conectado."""
+    m = vista.marca()
+    s, r = llamar("POST", "/plcs/" + urllib.parse.quote(plc, safe="") + "/releer")
+    if not (s == 200 and isinstance(r, dict) and r.get("ok")):
+        return False
+    if vista.espera(estado_plc(plc, "reconectando"), m, 10) is None:
+        return False
+    return vista.espera(estado_plc(plc, "conectado"), m, 90) is not None
+
+
 def es_entero(tipo: str) -> bool:
     t = (tipo or "").lower()
     return "int" in t and "64" not in t
@@ -394,6 +424,148 @@ def pruebas() -> None:
     ck("lo que estaba habilitado antes de releer sigue escribiéndose",
        s == 200 and r.get("ok"), (s, r))
     ck("y lo deshabilitado sigue rechazado", escribir(plc, t2, 1)[0] == 403)
+
+    # ── 3. «Habilitar todas» vale también para lo que venga ────────────
+    titulo("3 · Tras «Habilitar todas», las variables nuevas entran habilitadas")
+    ck("con solo una parte habilitada, este PLC no habilita nada solo",
+       info_escritura(plc).get("auto_nuevas") is False,
+       info_escritura(plc).get("auto_nuevas"))
+
+    todos = [c["tag"] for c in candidatos(plc)]
+    m = vista.marca()
+    s, r = llamar("PUT", "/escritura/permitidos/lote",
+                  {"plc_id": plc, "tags": todos})
+    ck("«Habilitar todas»", s == 200 and r.get("ok") and not r.get("omitidos"),
+       (s, {k: v for k, v in r.items() if k != "omitidos"}
+        if isinstance(r, dict) else r))
+    ck("  · el PLC queda en «las nuevas entran solas»",
+       isinstance(r, dict) and r.get("auto_nuevas") is True
+       and info_escritura(plc).get("auto_nuevas") is True)
+    ck("  · llega el aviso", vista.espera(aviso_escritura("habilitados"), m)
+       is not None)
+
+    r1 = ctl("nuevo VAPOR35.N10.:1")
+    r2 = ctl("nuevo VAPOR35.N10.:0/0")
+    ck("se carga otro bloque nuevo en el PLC",
+       bool(r1.get("ok") and r2.get("ok")), (r1, r2))
+    m = vista.marca()
+    ck("el servidor vuelve a descubrir las variables", releer(vista, plc))
+    nuevos = [c for c in candidatos(plc) if c["tag"].startswith("VAPOR35")]
+    ck("las dos variables nuevas aparecen YA habilitadas, sin tocar nada",
+       len(nuevos) == 2 and all(c.get("habilitado") for c in nuevos),
+       [(c["tag"], c.get("habilitado")) for c in nuevos])
+    ck("  · las vistas reciben el aviso de que se habilitaron solas",
+       vista.espera(aviso_escritura("habilitados_auto"), m, 5) is not None)
+    palabra35 = next((c["tag"] for c in nuevos if es_entero(c["data_type"])), "")
+    bit35 = next((c["tag"] for c in nuevos if not es_entero(c["data_type"])), "")
+    s, r = escribir(plc, palabra35, 321)
+    ck("escribir la palabra nueva sin haberla habilitado a mano",
+       s == 200 and r.get("ok"), (s, r))
+    s, r = escribir(plc, bit35, True)
+    ck("escribir el bit nuevo sin haberlo habilitado a mano",
+       s == 200 and r.get("ok"), (s, r))
+    ck("todo sigue habilitado",
+       all(c.get("habilitado") for c in candidatos(plc)))
+
+    # Lo que alguien quita a mano no vuelve solo.
+    s, r = llamar("POST", "/escritura/permitidos/quitar",
+                  {"plc_id": plc, "tags": [palabra35]})
+    ck("deshabilitar UNA a mano no apaga el modo",
+       s == 200 and r.get("quitados") == 1 and r.get("auto_nuevas") is True,
+       (s, r))
+    ctl("nuevo VAPOR36.N10.:1")
+    ck("otra relectura con otra variable nueva", releer(vista, plc))
+    por_tag = {c["tag"]: c for c in candidatos(plc)}
+    v36 = next((t for t in por_tag if t.startswith("VAPOR36")), "")
+    ck("  · la nueva entra habilitada",
+       bool(v36) and por_tag[v36].get("habilitado") is True, v36)
+    ck("  · la que se deshabilitó a mano sigue deshabilitada",
+       por_tag.get(palabra35, {}).get("habilitado") is False)
+    ck("  · y su escritura se rechaza (403)",
+       escribir(plc, palabra35, 1)[0] == 403)
+
+    # El interruptor.
+    s, r = llamar("PUT", "/escritura/automatico",
+                  {"plc_id": "no_existe", "activo": True})
+    ck("el interruptor de un PLC que no existe se rechaza (404)", s == 404, (s, r))
+    m = vista.marca()
+    s, r = llamar("PUT", "/escritura/automatico", {"plc_id": plc, "activo": False})
+    ck("apagar el interruptor", s == 200 and r.get("auto_nuevas") is False, (s, r))
+    ck("  · llega el aviso", vista.espera(aviso_escritura("automatico"), m)
+       is not None)
+    ck("  · no quita nada de lo que ya estaba habilitado",
+       por_tag[v36]["tag"] in permitidos(plc) and t1 in permitidos(plc))
+    ctl("nuevo VAPOR37.N10.:1")
+    ck("relectura con el interruptor apagado", releer(vista, plc))
+    v37 = next((c for c in candidatos(plc) if c["tag"].startswith("VAPOR37")), None)
+    ck("  · la variable nueva aparece SIN habilitar",
+       v37 is not None and v37.get("habilitado") is False, v37)
+    ck("  · y su escritura se rechaza (403)",
+       v37 is not None and escribir(plc, v37["tag"], 1)[0] == 403)
+
+    s, r = llamar("PUT", "/escritura/automatico", {"plc_id": plc, "activo": True})
+    ck("encender el interruptor a mano", s == 200 and r.get("auto_nuevas") is True,
+       (s, r))
+    ck("  · no habilita lo que ya estaba deshabilitado",
+       v37 is not None and v37["tag"] not in permitidos(plc)
+       and palabra35 not in permitidos(plc))
+    s, r = llamar("POST", "/escritura/permitidos/quitar",
+                  {"plc_id": plc, "tags": permitidos(plc)})
+    ck("«Deshabilitar todas» apaga también el modo",
+       s == 200 and r.get("quitados", 0) > 1 and r.get("auto_nuevas") is False
+       and not permitidos(plc), (s, r))
+    ctl("nuevo VAPOR38.N10.:1")
+    ck("relectura tras «Deshabilitar todas»", releer(vista, plc))
+    ck("  · nada entra habilitado", not permitidos(plc), permitidos(plc)[:3])
+
+    actualizacion()
+
+
+def actualizacion() -> None:
+    """
+    Lo que pasa al ACTUALIZAR desde una versión sin «las nuevas entran
+    solas»: el fichero de la lista blanca no dice nada de ese modo, y hay
+    que decidirlo una vez mirando lo que ya había.
+    """
+    titulo("4 · Al actualizar: quien tenía todo habilitado sigue teniéndolo todo")
+    sys.path.insert(0, str(RAIZ))
+    from app.core.escritura_store import EscrituraStore
+
+    def E(*tags: str) -> List[dict]:
+        return [{"tag": t, "node_id": "ns=3;s=" + t, "data_type": "Int16"}
+                for t in tags]
+
+    carpeta = tempfile.mkdtemp(prefix="psi_lista_")
+    st = EscrituraStore(carpeta=carpeta)
+    st.habilitar_lote("TODO", E("a", "b", "c"), "ana")     # como la planta
+    st.habilitar_lote("PARTE", E("x"), "ana")              # eligió tag a tag
+    doc = json.loads(st.ruta.read_text("utf-8"))
+    doc.pop("automatico", None)
+    doc.pop("apartados", None)                             # fichero de la 1.6.1
+    st.ruta.write_text(json.dumps(doc), "utf-8")
+
+    st = EscrituraStore(carpeta=carpeta)
+    ck("el fichero antiguo se lee igual", len(st.tags) == 4 and not st.automatico)
+    n = st.al_cambiar_catalogo("TODO", E("a", "b", "c"), E("a", "b", "c", "d", "e"))
+    ck("PLC con TODO habilitado: las 2 nuevas entran solas",
+       n == 2 and st.es_automatico("TODO") and "TODO|d" in st.tags, n)
+    n = st.al_cambiar_catalogo("PARTE", E("x", "y"), E("x", "y", "z"))
+    ck("PLC con solo una parte: no entra nada y queda en manual",
+       n == 0 and not st.es_automatico("PARTE") and "PARTE|z" not in st.tags, n)
+    n = st.al_cambiar_catalogo("RECIEN", [], E("m", "n"))
+    ck("PLC recién dado de alta: no entra nada", n == 0 and not st.tags.get("RECIEN|m"))
+
+    st.deshabilitar_lote("TODO", ["d"])
+    # Un descubrimiento a medias hace «desaparecer» y «reaparecer» variables.
+    st.al_cambiar_catalogo("TODO", E("a", "b", "c", "d", "e"), E("a"))
+    n = st.al_cambiar_catalogo("TODO", E("a"), E("a", "b", "c", "d", "e", "f"))
+    ck("lo deshabilitado a mano no vuelve ni tras un descubrimiento a medias",
+       "TODO|d" not in st.tags and "TODO|f" in st.tags, n)
+
+    st = EscrituraStore(carpeta=carpeta)
+    ck("la decisión queda guardada en disco",
+       st.es_automatico("TODO") and st.automatico.get("PARTE") is False
+       and st.apartados.get("TODO") == {"d"}, (st.automatico, st.apartados))
 
 
 def main() -> int:

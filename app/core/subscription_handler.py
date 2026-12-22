@@ -104,8 +104,14 @@ class SubscriptionHandler:
         prioridad: Optional[Callable[[str], Iterable[str]]] = None,
         permanentes: Optional[Callable[[str], Iterable[str]]] = None,
         a_la_vista: Optional[Callable[[str], Iterable[str]]] = None,
+        al_cambiar_catalogo=None,
     ) -> None:
         self._driver = driver
+        # A quién avisar cuando un browse trae el catálogo: recibe
+        # (plc_id, tags de antes, tags de ahora) y puede ser una corrutina.
+        # Lo usa PlcManager para habilitar para escritura las variables
+        # nuevas donde se pidió. Opcional, como el resto.
+        self._al_cambiar_catalogo = al_cambiar_catalogo
         self._manager = manager
         self._settings = settings
         # Función que construye el snapshot de TODOS los PLCs (la de
@@ -588,6 +594,21 @@ class SubscriptionHandler:
                 self._log(logging.WARNING,
                           "No se pudo guardar el catálogo de tags: %s", exc)
 
+    async def _avisar_catalogo(self, anteriores: List[TagInfo]) -> None:
+        """Avisa a quien lo pidió de que hay catálogo recién descubierto."""
+        if self._al_cambiar_catalogo is None:
+            return
+        try:
+            r = self._al_cambiar_catalogo(self.plc_id, anteriores, list(self._tags))
+            if asyncio.iscoroutine(r):
+                await r
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # Que falle esto no puede dejar al PLC sin conectar.
+            self._log(logging.WARNING,
+                      "No se pudo atender el catálogo nuevo: %s", exc)
+
     def catalogo(self) -> List[TagInfo]:
         """Los tags conocidos de este PLC (último browse, o el guardado)."""
         return list(self._tags)
@@ -711,8 +732,12 @@ class SubscriptionHandler:
 
         # Auto-descubrimiento de tags.
         self.fase = "descubriendo"
+        anteriores = list(self._tags)
         self._fijar_catalogo(await self._driver.browse_tags())
         self._log(logging.INFO, "Browse completo: %d tags.", len(self._tags))
+        # Antes de difundir nada: así el catálogo que reciben las vistas y la
+        # lista de escritura que piden a continuación ya cuentan lo mismo.
+        await self._avisar_catalogo(anteriores)
 
         # ── LAS VARIABLES, A LA VISTA EN CUANTO SE CONOCEN ─────────────
         #

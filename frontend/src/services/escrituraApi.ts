@@ -288,6 +288,12 @@ export interface RespuestaCandidatos {
   num_candidatos: number;
   /** `false` = el driver de ese PLC no sabe escribir. Nada de esto servirá. */
   soporta_escritura: boolean;
+  /**
+   * `true` = las variables NUEVAS de ese PLC (las que traiga un programa
+   * cargado después) quedan habilitadas solas. Un servidor anterior a la
+   * 1.6.2 no lo manda.
+   */
+  auto_nuevas?: boolean;
   candidatos: TagCandidato[];
 }
 
@@ -345,10 +351,27 @@ export async function deshabilitar(plcId: string, tag: string): Promise<any> {
   return deshabilitarLote(plcId, [tag]);
 }
 
+/**
+ * Decide si las variables nuevas de un PLC se habilitan solas.
+ * `PUT /escritura/automatico`
+ *
+ * No toca lo que ya hay en la lista: solo cambia qué pasa con lo que
+ * aparezca a partir de ahora.
+ */
+export async function fijarAutoNuevas(plcId: string, activo: boolean): Promise<boolean> {
+  const r = await fetchAuth('/escritura/automatico', {
+    method: 'PUT',
+    body: JSON.stringify({ plc_id: plcId, activo }),
+  });
+  return r?.auto_nuevas === true;
+}
+
 export interface ResultadoLoteAlta {
   habilitados: number;
   ya_estaban: number;
   omitidos: { tag: string; motivo: string }[];
+  /** Tras el lote, ¿las variables nuevas de ese PLC se habilitan solas? */
+  auto_nuevas: boolean;
 }
 
 /** «Habilitar todas»: varios tags de un PLC en una sola petición. */
@@ -362,6 +385,7 @@ export async function habilitarLote(plcId: string, tags: string[]): Promise<Resu
     habilitados: Number(r?.habilitados) || 0,
     ya_estaban: Number(r?.ya_estaban) || 0,
     omitidos: Array.isArray(r?.omitidos) ? r.omitidos : [],
+    auto_nuevas: r?.auto_nuevas === true,
   };
 }
 
