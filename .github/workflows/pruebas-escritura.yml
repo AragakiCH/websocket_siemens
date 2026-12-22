@@ -66,17 +66,10 @@ jobs:
         working-directory: frontend
         run: npm ci --no-audit --no-fund
 
-      # `vite build` no comprueba tipos. El proyecto entero todavía no pasa
-      # `tsc` limpio, así que aquí solo se exige a las piezas de escritura.
-      - name: Tipos de las piezas de escritura
+      # `vite build` no comprueba tipos: esto sí.
+      - name: Tipos
         working-directory: frontend
-        run: |
-          npx tsc --noEmit -p . > "$RUNNER_TEMP/tsc.txt" || true
-          echo "Errores de tipos en todo el proyecto: $(grep -c 'error TS' "$RUNNER_TEMP/tsc.txt" || true)"
-          if grep -E '^src/(services/escrituraApi|components/escritura/)' "$RUNNER_TEMP/tsc.txt"; then
-            echo "::error::Hay errores de tipos en las piezas de escritura."
-            exit 1
-          fi
+        run: npx tsc --noEmit -p .
 
       - name: Construir
         working-directory: frontend
