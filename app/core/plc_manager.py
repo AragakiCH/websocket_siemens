@@ -527,6 +527,27 @@ class PlcManager:
         await handler.start()
         logger.info("Variables internas registradas como PLC '%s'.", handler.plc_id)
 
+    def releer_variables(self, plc_id: str) -> dict:
+        """
+        Pide a un PLC que vuelva a descubrir sus variables (ver
+        `SubscriptionHandler.pedir_relectura`). No espera a que termine: las
+        vistas se enteran por el snapshot que se difunde al acabar.
+        """
+        handler = self._handlers.get(plc_id)
+        if handler is None:
+            return {"ok": False, "mensaje": f"No existe el PLC '{plc_id}'."}
+        pedir = getattr(handler, "pedir_relectura", None)
+        if pedir is None:
+            return {"ok": False,
+                    "mensaje": "Ese origen no tiene variables que releer."}
+        if not pedir():
+            return {"ok": True, "en_curso": True, "plc_id": plc_id,
+                    "mensaje": "El PLC ya se está conectando: sus variables "
+                               "se leen de nuevo en cuanto conecte."}
+        return {"ok": True, "en_curso": False, "plc_id": plc_id,
+                "mensaje": "Releyendo las variables del PLC. La lista se "
+                           "actualiza sola al terminar."}
+
     async def remove_plc(self, plc_id: str) -> dict:
         """Detiene y elimina un PLC gestionado."""
         # Las variables internas no son un PLC que se pueda quitar: son parte

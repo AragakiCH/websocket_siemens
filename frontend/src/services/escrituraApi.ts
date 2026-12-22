@@ -66,12 +66,20 @@ export async function escribir(
     dbRecetas?: string;
   } = {}
 ): Promise<any> {
-  return fetchAuth('/escritura', {
-    method: 'POST',
-    body: JSON.stringify(
-      opciones.dbRecetas ? { escrituras, db_recetas: opciones.dbRecetas } : { escrituras }
-    ),
-  });
+  try {
+    return await fetchAuth('/escritura', {
+      method: 'POST',
+      body: JSON.stringify(
+        opciones.dbRecetas ? { escrituras, db_recetas: opciones.dbRecetas } : { escrituras }
+      ),
+    });
+  } catch (e: any) {
+    // Un 403 puede querer decir que la lista blanca cambió y esta vista aún
+    // no lo sabe (alguien quitó el tag desde otro equipo). Se vuelve a pedir
+    // para que las marcas y los avisos digan lo mismo que el servidor.
+    if (e?.status === 403) void revalidarPermitidos();
+    throw e;
+  }
 }
 
 /**
@@ -109,23 +117,99 @@ export const unirId = (plc_id: string, tag: string) => `${plc_id}|${tag}`;
 // Aunque quedara vieja no se rompe nada: el servidor valida cada escritura por
 // su cuenta. Lo único que se perdería es el aviso anticipado.
 // =========================================================================
+//
+// LA COPIA CADUCA, Y EL SERVIDOR AVISA (1.6.1)
+// Antes esta copia se pedía una vez y duraba lo que durase la pestaña: solo
+// la tiraba `olvidarPermitidos()`, que solo se llama desde ESTA pestaña al
+// habilitar o quitar un tag. Si la lista cambiaba por cualquier otro camino
+// —otro equipo, otra ventana, importar un proyecto— aquí el tag seguía
+// saliendo como «no habilitado para escritura» hasta recargar, o hasta que
+// alguien lo quitaba y lo volvía a poner en Configuración (que era lo que
+// tiraba la copia). Ahora:
+//   · el servidor avisa por el WebSocket cada vez que la lista cambia
+//     (`config.updated` · `escritura`) y todas las vistas la vuelven a pedir;
+//   · por si ese aviso se pierde (socket caído en ese momento), la copia se
+//     contrasta con el servidor al volver a la ventana, al recuperar la
+//     conexión, y se da por vieja a los 30 s.
+// =========================================================================
 let cachePermitidos: TagPermitido[] | null = null;
+let cacheEn = 0;
 let enVuelo: Promise<TagPermitido[]> | null = null;
 
-/** La lista blanca, de la caché si está; si no, del servidor. */
-export function permitidosCacheados(): Promise<TagPermitido[]> {
-  if (cachePermitidos) return Promise.resolve(cachePermitidos);
+/** Lo que una copia tarda en darse por vieja aunque nadie haya avisado. */
+const VIGENCIA_MS = 30_000;
+/** Al volver a la ventana no se contrasta si se acaba de hacer. */
+const MIN_ENTRE_CONTRASTES_MS = 3_000;
+
+/** Lo que distingue una lista de otra: tags y límites, en orden estable. */
+function firma(l: TagPermitido[]): string {
+  return l
+    .map((x) => `${x.plc_id}|${x.tag}|${x.minimo ?? ''}|${x.maximo ?? ''}|${x.descripcion ?? ''}`)
+    .sort()
+    .join('\n');
+}
+
+function pedirLista(): Promise<TagPermitido[]> {
   if (!enVuelo) {
-    enVuelo = listarPermitidos()
+    // Con qué se compara la respuesta: si había copia y la nueva es distinta,
+    // hay vistas enseñando la vieja y se les avisa. Una vez por petición, no
+    // una por cada widget que la estuviera esperando.
+    const antes = cachePermitidos ? firma(cachePermitidos) : null;
+    const esta: Promise<TagPermitido[]> = listarPermitidos()
       .then((l) => {
-        cachePermitidos = l;
+        // Si entre tanto alguien tiró la caché, esta respuesta puede ser de
+        // ANTES del cambio: no se guarda, y quien la pidió vuelve a preguntar
+        // al recibir el aviso.
+        if (enVuelo === esta) {
+          cachePermitidos = l;
+          cacheEn = Date.now();
+          if (antes !== null && firma(l) !== antes) avisarCambio();
+        }
         return l;
       })
       .finally(() => {
-        enVuelo = null;
+        if (enVuelo === esta) enVuelo = null;
       });
+    enVuelo = esta;
   }
   return enVuelo;
+}
+
+/** La lista blanca, de la caché si está y es reciente; si no, del servidor. */
+export function permitidosCacheados(): Promise<TagPermitido[]> {
+  if (cachePermitidos && Date.now() - cacheEn < VIGENCIA_MS) {
+    return Promise.resolve(cachePermitidos);
+  }
+  const vieja = cachePermitidos;
+  return pedirLista().catch((e) => {
+    // Sin red un momento: mejor la copia vieja que quedarse sin marcas.
+    if (vieja) return vieja;
+    throw e;
+  });
+}
+
+/**
+ * Contrasta la copia con el servidor y, SOLO si cambió, avisa a quien la usa.
+ *
+ * A diferencia de `olvidarPermitidos()`, no tira la copia antes de tener la
+ * nueva: si no hay cambios no se repinta nada, y si la red falla se queda la
+ * que había.
+ */
+export async function revalidarPermitidos(): Promise<void> {
+  if (!cachePermitidos) return; // nadie la ha pedido: no hay nada que contrastar
+  try {
+    await pedirLista(); // compara y avisa ella
+  } catch {
+    /* sin red: se queda la copia que había */
+  }
+}
+
+function avisarCambio(): void {
+  try {
+    window.dispatchEvent(new CustomEvent(EVENTO_PERMITIDOS));
+  } catch {
+    /* sin `window` (pruebas, SSR) */
+  }
 }
 
 /**
@@ -144,12 +228,36 @@ export const EVENTO_PERMITIDOS = 'hmi:permitidos';
 
 export function olvidarPermitidos(): void {
   cachePermitidos = null;
+  cacheEn = 0;
   enVuelo = null;
-  try {
-    window.dispatchEvent(new CustomEvent(EVENTO_PERMITIDOS));
-  } catch {
-    /* sin `window` (pruebas, SSR): la caché ya está limpia, que es lo que importa */
-  }
+  // Sin `window` (pruebas, SSR) la caché ya está limpia, que es lo que importa.
+  avisarCambio();
+}
+
+// Quién más puede haber cambiado la lista, y cuándo conviene contrastarla.
+try {
+  // 1. El servidor lo dice: alguien habilitó o quitó tags (desde cualquier
+  //    equipo), o se importó un proyecto que traía los suyos.
+  window.addEventListener('hmi:ws', ((ev: CustomEvent) => {
+    const m = ev.detail;
+    if (m?.type === 'config.updated' && m.recurso === 'escritura') olvidarPermitidos();
+  }) as EventListener);
+
+  // 2. El socket estuvo caído y ha vuelto: los avisos de ese rato se perdieron.
+  window.addEventListener('hmi:conexion', ((ev: CustomEvent) => {
+    if (ev.detail?.vivo) void revalidarPermitidos();
+  }) as EventListener);
+
+  // 3. Se vuelve a esta ventana después de estar en otra.
+  const alVolver = () => {
+    if (document.visibilityState === 'hidden') return;
+    if (Date.now() - cacheEn < MIN_ENTRE_CONTRASTES_MS) return;
+    void revalidarPermitidos();
+  };
+  window.addEventListener('focus', alVolver);
+  document.addEventListener('visibilitychange', alVolver);
+} catch {
+  /* sin `window` (pruebas, SSR) */
 }
 
 // =========================================================================
@@ -186,6 +294,21 @@ export interface RespuestaCandidatos {
 /** Los tags de un PLC cuyo tipo admite escritura. `GET /escritura/candidatos` */
 export async function candidatos(plcId: string): Promise<RespuestaCandidatos> {
   return fetchAuth(`/escritura/candidatos?plc_id=${encodeURIComponent(plcId)}`);
+}
+
+/**
+ * Pide al servidor que vuelva a descubrir las variables de un PLC.
+ * `POST /plcs/<id>/releer`
+ *
+ * Para cuando se cargó en el PLC un programa con bloques o variables nuevas
+ * y aquí todavía no aparecen. El servidor reconecta con ese PLC —sus valores
+ * se quedan en pausa mientras tanto— y, al terminar, manda el catálogo nuevo
+ * por el WebSocket. No espera a que acabe.
+ */
+export async function releerVariables(
+  plcId: string
+): Promise<{ ok: boolean; en_curso?: boolean; mensaje?: string }> {
+  return fetchAuth(`/plcs/${encodeURIComponent(plcId)}/releer`, { method: 'POST' });
 }
 
 /**

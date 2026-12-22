@@ -1,0 +1,83 @@
+# Prueba que la lista de tags habilitados para escritura y el catálogo de
+# variables llegan AL DÍA a las vistas abiertas, sin recargar la aplicación.
+#
+# Arranca el servidor de verdad y un PLC simulado por OPC UA
+# (tools/plc_simulado.py), y recorre lo que falló en planta en la 1.6.0: un
+# tag habilitado que seguía sin dejar escribir hasta deshabilitarlo y
+# volverlo a habilitar, y variables nuevas del PLC que no aparecían. El
+# detalle está en la cabecera de tools/probar_escritura_al_dia.py.
+#
+# Se lanza al subir a Claude-op un cambio del servidor, de la vista o de las
+# herramientas, y a mano desde la pestaña Actions. No publica nada.
+
+name: Pruebas (escritura al día)
+
+on:
+  push:
+    branches: [Claude-op]
+    paths:
+      - app/**
+      - frontend/**
+      - tools/**
+      - requirements.txt
+      - .github/workflows/pruebas-escritura.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pruebas-escritura-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  servidor:
+    name: Servidor con PLC simulado
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Escritura y variables al día
+        run: python tools/probar_escritura_al_dia.py
+
+  vista:
+    name: Vista (tipos y construcción)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Dependencias
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      # `vite build` no comprueba tipos. El proyecto entero todavía no pasa
+      # `tsc` limpio, así que aquí solo se exige a las piezas de escritura.
+      - name: Tipos de las piezas de escritura
+        working-directory: frontend
+        run: |
+          npx tsc --noEmit -p . > "$RUNNER_TEMP/tsc.txt" || true
+          echo "Errores de tipos en todo el proyecto: $(grep -c 'error TS' "$RUNNER_TEMP/tsc.txt" || true)"
+          if grep -E '^src/(services/escrituraApi|components/escritura/)' "$RUNNER_TEMP/tsc.txt"; then
+            echo "::error::Hay errores de tipos en las piezas de escritura."
+            exit 1
+          fi
+
+      - name: Construir
+        working-directory: frontend
+        run: npm run build

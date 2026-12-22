@@ -158,6 +158,29 @@ def _manager(request: Request):
     return m
 
 
+async def _avisar_cambio(request: Request, sesion, accion: str) -> None:
+    """
+    Avisa a TODAS las vistas abiertas de que cambió la lista blanca.
+
+    POR QUÉ. Cada vista guarda una copia de la lista (para marcar en el
+    Diseñador qué variables admiten escritura y avisar antes de mandar). Esa
+    copia solo se renovaba en la pestaña que hacía el cambio. En cualquier
+    otra —otro equipo, otra ventana, o la misma después de importar un
+    proyecto— un tag recién habilitado seguía saliendo como «no habilitado
+    para escritura» hasta recargar o hasta que alguien lo quitaba y lo volvía
+    a poner. Con este aviso se enteran todas, al momento.
+
+    Dice QUÉ cambió, no CÓMO (ver `difundir_config`): cada vista vuelve a
+    pedir la lista. Nunca lanza: el cambio ya está guardado, y que falle un
+    aviso no puede convertirlo en un error.
+    """
+    try:
+        await request.app.state.manager.difundir_config(
+            "escritura", usuario_de(sesion), accion)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("No se pudo avisar del cambio en la lista de escritura: %s", exc)
+
+
 def _auditar(request: Request, accion: str, sesion, recurso: str,
              detalle: dict, resultado: str = "ok") -> None:
     aud = getattr(request.app.state, "auditoria", None)
@@ -382,6 +405,7 @@ async def habilitar(
     _auditar(request, "plc.escritura.habilitada", sesion, info.full_name,
              {"plc_id": cuerpo.plc_id, "minimo": cuerpo.minimo,
               "maximo": cuerpo.maximo, "data_type": info.data_type})
+    await _avisar_cambio(request, sesion, "habilitado")
     return {"ok": True, "tag": entrada.publico(),
             "mensaje": f"'{info.full_name}' habilitado para escritura."}
 
@@ -437,6 +461,7 @@ async def habilitar_lote(
         _auditar(request, "plc.escritura.habilitada_lote", sesion, cuerpo.plc_id,
                  {"plc_id": cuerpo.plc_id, "habilitados": nuevos,
                   "ya_estaban": len(entradas) - nuevos, "omitidos": len(omitidos)})
+        await _avisar_cambio(request, sesion, "habilitados")
     return {"ok": True, "habilitados": nuevos,
             "ya_estaban": len(entradas) - nuevos, "omitidos": omitidos}
 
@@ -466,6 +491,7 @@ async def deshabilitar_lote(
         else:
             _auditar(request, "plc.escritura.deshabilitada_lote", sesion,
                      cuerpo.plc_id, {"plc_id": cuerpo.plc_id, "quitados": quitados})
+        await _avisar_cambio(request, sesion, "deshabilitados")
     return {"ok": True, "quitados": quitados, "no_estaban": len(tags) - quitados}
 
 
@@ -486,6 +512,7 @@ async def deshabilitar(
     if not _permitidos(request).deshabilitar(plc_id, tag):
         raise HTTPException(404, f"'{tag}' no estaba habilitado en '{plc_id}'.")
     _auditar(request, "plc.escritura.deshabilitada", sesion, tag, {"plc_id": plc_id})
+    await _avisar_cambio(request, sesion, "deshabilitado")
     return {"ok": True, "mensaje": f"'{tag}' ya no se puede escribir."}
 
 

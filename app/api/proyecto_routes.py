@@ -748,6 +748,17 @@ async def importar_proyecto(
     )
     mapa_plc: Dict[str, str] = r_plcs.get("renombrados") or {}
 
+    # La importación acaba de habilitar tags para escritura: se avisa a las
+    # vistas abiertas, que guardan su copia de esa lista. Sin el aviso, en la
+    # misma pestaña que importó esos tags seguían saliendo como «no
+    # habilitados para escritura» hasta recargar la aplicación.
+    if r_plcs.get("escritura"):
+        try:
+            await request.app.state.manager.difundir_config(
+                "escritura", quien, "importados")
+        except Exception:  # noqa: BLE001
+            pass
+
     # ── 3c. Constantes de faceplate ─────────────────────────────────
     # También antes de las pantallas: si un id de constante ya estaba
     # ocupado aquí, nace con otro y hay que reescribir `constante|<id>`

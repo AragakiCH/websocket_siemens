@@ -252,6 +252,36 @@ async def quitar_plc(
 
 
 @router.post(
+    "/plcs/{plc_id}/releer",
+    summary="Volver a descubrir las variables de un PLC",
+    description="Reconecta con ese PLC para descubrir de nuevo sus variables: "
+                "sirve cuando se cargó un programa con bloques o variables "
+                "nuevas y todavía no aparecen. Mientras dura, sus valores en "
+                "pantalla se quedan en pausa (unos segundos; más con un "
+                "programa grande). No espera a terminar: las vistas reciben "
+                "el catálogo nuevo por el WebSocket (`type: snapshot`).",
+    responses={200: {"content": {"application/json": {"examples": {
+        "ok": {"summary": "Pedido", "value": {
+            "ok": True, "en_curso": False, "plc_id": "192.168.50.1",
+            "mensaje": "Releyendo las variables del PLC. La lista se "
+                       "actualiza sola al terminar.",
+        }},
+        "no_existe": {"summary": "Id desconocido", "value": {
+            "ok": False, "mensaje": "No existe el PLC 'foo'.",
+        }},
+    }}}}},
+)
+async def releer_variables(
+    request: Request, plc_id: str,
+    sesion: Sesion = Depends(exigir_rol("Administradores")),
+) -> dict:
+    r = request.app.state.plc_manager.releer_variables(plc_id)
+    if r.get("ok") and not r.get("en_curso"):
+        _auditar(request, "plc.releer_variables", sesion, plc_id)
+    return r
+
+
+@router.post(
     "/discover",
     summary="Escanear la red buscando PLCs",
     description="Escanea la subred configurada (PLC_DISCOVERY_SUBNET, o la "

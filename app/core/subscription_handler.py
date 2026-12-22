@@ -236,6 +236,9 @@ class SubscriptionHandler:
         # | leyendo | en_linea. Es lo que deja decir «descubriendo
         # variables…» en vez de «conectado, 0 variables».
         self.fase: str = ""
+        # Alguien pidió volver a descubrir las variables (ver
+        # `pedir_relectura`). Lo recoge el watchdog en su siguiente vuelta.
+        self._releer_pedido: bool = False
 
     # Prefijo del logger para distinguir PLCs en los logs.
     def _log(self, nivel: int, msg: str, *args) -> None:
@@ -611,6 +614,28 @@ class SubscriptionHandler:
     def is_plc_connected(self) -> bool:
         return self._driver.is_connected()
 
+    def pedir_relectura(self) -> bool:
+        """
+        Pide volver a descubrir las variables de este PLC AHORA.
+
+        POR QUÉ EXISTE. El catálogo solo se descubre al conectar. Si se carga
+        en el PLC un programa con bloques o variables nuevas y la sesión
+        sobrevive a la carga, aquí no aparecían hasta reiniciar el servicio o
+        quitar y volver a dar de alta el PLC.
+
+        CÓMO. No se inventa un segundo camino: se le pide al watchdog que
+        suelte la conexión, y el supervisor hace lo de siempre al reconectar
+        (browse, subscription, valores y aviso a las vistas). Es el mismo
+        recorrido que tras una caída de red, que es el que está probado.
+
+        Devuelve `False` si no hay nada que pedir: el handler está parado, o
+        ya está conectando — y entonces el browse va a ocurrir de todos modos.
+        """
+        if not self._running or self.estado_conexion != "conectado":
+            return False
+        self._releer_pedido = True
+        return True
+
     # ------------------------------------------------------------------ #
     # Supervisor: conexión + reconexión con backoff exponencial
     # ------------------------------------------------------------------ #
@@ -663,6 +688,8 @@ class SubscriptionHandler:
 
     async def _conectar_y_suscribir(self) -> None:
         """Secuencia completa: conectar -> browse -> subscribe -> snapshot inicial."""
+        # Lo que se hubiera pedido releer se relee con este mismo browse.
+        self._releer_pedido = False
         # Asegurar estado limpio antes de (re)conectar.
         await self._parar_sondeo()
         try:
@@ -1326,7 +1353,25 @@ class SubscriptionHandler:
         Al detectar una caída, sale del bucle para que el supervisor reconecte.
         """
         while self._running:
-            await asyncio.sleep(self._settings.healthcheck_interval)
+            # La espera va a trozos cortos para atender pronto una petición
+            # de releer las variables, en vez de hacerla esperar la vuelta
+            # entera.
+            restante = float(self._settings.healthcheck_interval)
+            while restante > 0 and not self._releer_pedido:
+                trozo = min(0.25, restante)
+                await asyncio.sleep(trozo)
+                restante -= trozo
+
+            if self._releer_pedido:
+                self._releer_pedido = False
+                self.estado_conexion = "reconectando"
+                self.fase = ""
+                self._log(logging.INFO,
+                          "Se pidió releer las variables: se reconecta con "
+                          "el PLC para descubrirlas de nuevo.")
+                self._avisado_conectado = True  # el aviso sale siempre aquí
+                await self._avisar_caida()
+                return  # sale del watchdog -> el supervisor reconecta
 
             # Si el driver expone check_alive (OPC UA), lo usamos; si no, is_connected.
             alive = True

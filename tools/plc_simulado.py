@@ -48,6 +48,9 @@ Puerto de control (el de OPC UA + 1; una orden por línea, responde JSON):
               una señal que parpadea más rápido de lo que se muestrea
     pon <node id> <valor>   escribe ese valor, como haría el programa del
               PLC (un bit de falla que se enciende, por ejemplo)
+    nuevo <DB.struct.variable>   crea esa variable con el servidor en marcha
+              (y el DB y los structs que falten), como al cargar en el PLC un
+              programa con un bloque nuevo sin que se caiga la sesión
 
 Lo usa `tools/probar_plc_grande.py`. Depende de las tripas del servidor de
 asyncua 1.1.x (la versión fijada en requirements.txt).
@@ -425,6 +428,9 @@ async def construir(server: Server, total: int):
     # nombre (separado por puntos) es un nivel del árbol.
     hechos: dict = {}        # ruta -> nodo (DBs y structs ya creados)
     dbs_proyecto: set = set()
+    # Para la orden `nuevo` del puerto de control (ver `_nueva_variable`).
+    CFG.nuevo = {"dbs": dbs, "idx": idx, "hechos": hechos, "opaco": opaco,
+                 "dt_opaco": dt_opaco}
     for nombre, es_bit, de_alarma in CFG.variables_proyecto:
         partes = nombre.split(".")
         dbs_proyecto.add(partes[0])
@@ -577,6 +583,45 @@ def _a_valor(texto: str, vt):
     return int(float(t))
 
 
+async def _nueva_variable(nombre: str) -> dict:
+    """
+    `nuevo DB.struct.variable`: crea esa variable CON EL SERVIDOR EN MARCHA,
+    y el DB y los structs que falten. Es lo que pasa al cargar en el PLC un
+    programa con un bloque nuevo sin que se caiga la sesión: el cliente
+    sigue conectado y no se entera de que hay variables que no conoce.
+
+    Mismo criterio que las variables del proyecto: un nombre con `/` es un
+    bit; el resto, una palabra (Int16). Todas escribibles.
+    """
+    n = CFG.nuevo
+    partes = nombre.split(".")
+    if len(partes) < 2 or not all(partes) or '"' in nombre:
+        return {"ok": False, "error": "hace falta DB.variable"}
+    ruta = f'"{partes[0]}"'
+    padre = n["hechos"].get(ruta)
+    if padre is None:
+        padre = n["hechos"][ruta] = await n["dbs"].add_object(
+            _nid(ruta, n["idx"]), ua.QualifiedName(partes[0], n["idx"]))
+    for tramo in partes[1:-1]:
+        ruta += f'."{tramo}"'
+        nodo = n["hechos"].get(ruta)
+        if nodo is None:
+            nodo = n["hechos"][ruta] = await padre.add_variable(
+                _nid(ruta, n["idx"]), ua.QualifiedName(tramo, n["idx"]),
+                ua.Variant(n["opaco"], ua.VariantType.ExtensionObject),
+                datatype=n["dt_opaco"].nodeid)
+        padre = nodo
+    ruta += f'."{partes[-1]}"'
+    if "/" in partes[-1]:
+        valor, vt = False, ua.VariantType.Boolean
+    else:
+        valor, vt = 0, ua.VariantType.Int16
+    v = await padre.add_variable(
+        _nid(ruta, n["idx"]), ua.QualifiedName(partes[-1], n["idx"]), valor, vt)
+    await v.set_writable()
+    return {"ok": True, "node_id": v.nodeid.to_string()}
+
+
 async def _control(reader, writer) -> None:
     try:
         while True:
@@ -594,6 +639,11 @@ async def _control(reader, writer) -> None:
             elif orden.startswith("sordo "):
                 _SORDOS.add(orden[6:].strip())
                 respuesta = {"sordos": len(_SORDOS)}
+            elif orden.startswith("nuevo "):
+                try:
+                    respuesta = await _nueva_variable(orden[6:].strip())
+                except Exception as exc:  # noqa: BLE001
+                    respuesta = {"ok": False, "error": str(exc)}
             elif orden.startswith("pon "):
                 # `pon <node id> <valor>`: el valor es lo último de la línea
                 # (un node id puede llevar espacios).

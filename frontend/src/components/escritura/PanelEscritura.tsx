@@ -50,6 +50,8 @@ import {
   deshabilitar as deshabilitarTag,
   habilitarLote,
   deshabilitarLote,
+  releerVariables,
+  EVENTO_PERMITIDOS,
   type TagCandidato } from
 '../../services/escrituraApi';
 
@@ -325,8 +327,23 @@ export function PanelEscritura({ plcs, onEstado, buscaInicial = '' }: Props) {
     if (!plcId && plcs.length) setPlcId(plcs[0].id);
   }, [plcs, plcId]);
 
-  const cargar = useCallback(async (id: string) => {
+  /**
+   * `silencioso`: la recarga la pide un aviso del servidor y no quien mira la
+   * pantalla. Entonces no se enseña el indicador de carga ni se vacía la
+   * tabla si la petición falla: lo que había sigue valiendo hasta la próxima.
+   */
+  const cargar = useCallback(async (id: string, silencioso = false) => {
     if (!id) return;
+    if (silencioso) {
+      try {
+        const d = await pedirCandidatos(id);
+        setLista(d.candidatos ?? []);
+        setSoporta(d.soporta_escritura !== false);
+      } catch {
+        /* se queda lo que había */
+      }
+      return;
+    }
     setCargando(true);
     setError('');
     setSinPermiso(false);
@@ -352,6 +369,73 @@ export function PanelEscritura({ plcs, onEstado, buscaInicial = '' }: Props) {
   useEffect(() => {
     void cargar(plcId);
   }, [plcId, cargar]);
+
+  /**
+   * LA TABLA SE PONE AL DÍA SOLA.
+   *
+   * Antes solo se leía al abrir la sección y al pulsar «Recargar». Si otra
+   * persona habilitaba un tag desde su equipo, o el PLC traía variables
+   * nuevas tras reconectar, esta pantalla seguía enseñando lo de antes sin
+   * decir que era viejo. Ahora se recarga cuando:
+   *   · cambia la lista blanca (`EVENTO_PERMITIDOS`: lo dispara el aviso del
+   *     servidor, venga de quien venga);
+   *   · llega un catálogo nuevo del PLC (`snapshot` por el WebSocket, que el
+   *     servidor manda al terminar de descubrir las variables).
+   *
+   * Mientras ESTA pantalla está guardando algo no se recarga por aviso: ya lo
+   * hace ella al terminar, y dos recargas cruzadas pintarían la intermedia.
+   * Las ráfagas (varios avisos seguidos) se juntan en una sola petición.
+   */
+  const enAccion = useRef(false);
+  useEffect(() => {
+    if (!plcId) return;
+    let reloj: number | null = null;
+    const programar = () => {
+      if (enAccion.current) return;
+      if (reloj !== null) window.clearTimeout(reloj);
+      reloj = window.setTimeout(() => {
+        reloj = null;
+        if (!enAccion.current) void cargar(plcId, true);
+      }, 400);
+    };
+    const alLlegar = ((ev: CustomEvent) => {
+      if (ev.detail?.type === 'snapshot') programar();
+    }) as EventListener;
+    window.addEventListener(EVENTO_PERMITIDOS, programar);
+    window.addEventListener('hmi:ws', alLlegar);
+    return () => {
+      if (reloj !== null) window.clearTimeout(reloj);
+      window.removeEventListener(EVENTO_PERMITIDOS, programar);
+      window.removeEventListener('hmi:ws', alLlegar);
+    };
+  }, [plcId, cargar]);
+
+  // «Buscar variables nuevas»: releer el catálogo del PLC.
+  const [releyendo, setReleyendo] = useState(false);
+  const buscarNuevas = async () => {
+    if (!plcId || releyendo) return;
+    // `confirm` y no un modal propio: mismo criterio que al escribir. Esto
+    // deja sin valores a TODAS las pantallas de ese PLC durante un rato.
+    if (
+      !window.confirm(
+        'Se va a reconectar con el PLC para leer de nuevo sus variables.\n\n' +
+          'Mientras dura, los valores de este PLC se quedan en pausa en todas ' +
+          'las pantallas (unos segundos; más con un programa grande).\n\n¿Continuar?'
+      )
+    )
+      return;
+    setReleyendo(true);
+    setErrorFila('');
+    try {
+      const r = await releerVariables(plcId);
+      if (r?.ok === false) setErrorFila(r?.mensaje ?? 'No se pudieron releer las variables.');
+      else setResultadoLote(r?.mensaje ?? 'Releyendo las variables del PLC.');
+    } catch (e: any) {
+      setErrorFila(e?.message ?? 'No se pudieron releer las variables.');
+    } finally {
+      setReleyendo(false);
+    }
+  };
 
   const habilitados = useMemo(() => lista.filter((c) => c.habilitado).length, [lista]);
 
@@ -381,6 +465,7 @@ export function PanelEscritura({ plcs, onEstado, buscaInicial = '' }: Props) {
   const plcNombre = plcs.find((p) => p.id === plcId)?.nombre ?? plcId;
 
   const aplicarLote = async (modo: 'habilitar' | 'deshabilitar') => {
+    enAccion.current = true;
     setAplicandoLote(true);
     setErrorFila('');
     setResultadoLote('');
@@ -406,6 +491,7 @@ export function PanelEscritura({ plcs, onEstado, buscaInicial = '' }: Props) {
       setErrorFila(e?.message ?? 'El servidor rechazó el cambio.');
       setConfirmarLote(null);
     } finally {
+      enAccion.current = false;
       setAplicandoLote(false);
     }
   };
@@ -422,6 +508,7 @@ export function PanelEscritura({ plcs, onEstado, buscaInicial = '' }: Props) {
   cand: TagCandidato,
   v: {minimo: number | null;maximo: number | null;descripcion: string;}) =>
   {
+    enAccion.current = true;
     setGuardando(cand.tag);
     setErrorFila('');
     try {
@@ -431,12 +518,14 @@ export function PanelEscritura({ plcs, onEstado, buscaInicial = '' }: Props) {
     } catch (e: any) {
       setErrorFila(e?.message ?? 'El servidor rechazó el alta.');
     } finally {
+      enAccion.current = false;
       setGuardando('');
     }
   };
 
   /** Baja. Un clic y fuera: quitar permisos nunca necesita confirmación. */
   const quitar = async (cand: TagCandidato) => {
+    enAccion.current = true;
     setGuardando(cand.tag);
     setErrorFila('');
     try {
@@ -446,6 +535,7 @@ export function PanelEscritura({ plcs, onEstado, buscaInicial = '' }: Props) {
     } catch (e: any) {
       setErrorFila(e?.message ?? 'No se pudo quitar de la lista.');
     } finally {
+      enAccion.current = false;
       setGuardando('');
     }
   };
@@ -541,6 +631,21 @@ export function PanelEscritura({ plcs, onEstado, buscaInicial = '' }: Props) {
           aria-label="Recargar"
           className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-siemens disabled:opacity-40 dark:hover:bg-navy-slate/40">
           <RefreshCwIcon className={`h-4 w-4 ${cargando ? 'animate-spin' : ''}`} />
+        </button>
+
+        {/* «Recargar» vuelve a leer lo que el servidor YA conoce. Esto otro
+            le pide que vuelva a mirar el PLC: es lo que hace falta cuando se
+            cargó un programa con variables nuevas y no salen en la lista. Va
+            con texto, y pregunta antes, porque pausa los valores de ese PLC
+            en todas las pantallas mientras dura. */}
+        <button
+          type="button"
+          onClick={() => void buscarNuevas()}
+          disabled={releyendo || cargando}
+          title="Reconecta con el PLC para leer de nuevo sus variables (por si se cargó un programa con variables nuevas)"
+          className="flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-semibold text-slate-500 transition hover:bg-slate-100 hover:text-siemens disabled:opacity-40 dark:text-slate-400 dark:hover:bg-navy-slate/40">
+          <SearchIcon className="h-3.5 w-3.5" />
+          Buscar variables nuevas
         </button>
       </div>
 
