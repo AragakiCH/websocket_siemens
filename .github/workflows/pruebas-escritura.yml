@@ -10,6 +10,9 @@
 # Desde la 1.6.3 corre además tools/probar_alarmas.py (el motor de alarmas
 # y el orden de la lista de pendientes).
 #
+# Desde la 1.6.5 corre además tools/probar_aviso_campo.mjs (el texto del
+# aviso de un campo de receta sin tag).
+#
 # Se lanza al subir a Claude-op un cambio del servidor, de la vista o de las
 # herramientas, y a mano desde la pestaña Actions. No publica nada.
 
@@ -81,6 +84,12 @@ jobs:
       - name: Tipos
         working-directory: frontend
         run: npx tsc --noEmit -p .
+
+      # El aviso del «Campo de receta» cuando Enter no llega al PLC, caso por
+      # caso (sin tag, con y sin «Habilitar receta»). Solo texto: no abre
+      # ninguna pantalla.
+      - name: Aviso del campo de receta
+        run: node tools/probar_aviso_campo.mjs
 
       - name: Construir
         working-directory: frontend

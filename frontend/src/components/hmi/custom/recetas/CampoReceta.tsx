@@ -28,7 +28,10 @@
 //   son dos cosas distintas, y el PLC sigue sin el valor.
 //
 //   Si el elemento no tiene tag, Enter no tiene a dónde enviar: avisa y la
-//   marca se queda. Aun así el valor se puede guardar en la receta.
+//   marca se queda. Aun así el valor se puede guardar en la receta, y el
+//   aviso lo dice. Un campo sin enlazar y con «Habilitar receta» apagado no
+//   es de ninguna receta: ahí el aviso solo dice que no tiene tag (los
+//   textos, en `avisoCampo.ts`).
 //
 //   Es el mismo `config.escritura` de «Valor con Unidad» y de los ZIP, y por
 //   defecto es sólo lectura: un diseño no se vuelve escribible solo.
@@ -55,6 +58,7 @@ import { escribir, partirId } from '../../../../services/escrituraApi';
 import {
   esEnlaceReceta,
   fichaDeEnlace,
+  leerCfgReceta,
   partirEnlaceReceta,
 } from '../../../../services/recetaEnlace';
 import {
@@ -74,6 +78,7 @@ import {
   useBorrador,
 } from '../../../../services/recetaRuntime';
 import { notificar } from './avisos';
+import { MOTIVO_SIN_TAG_ELEMENTO, MOTIVO_SIN_TAG_LIBRE, avisoNoEnviado } from './avisoCampo';
 import { baseDeRecetas } from '../../../../services/recetaEnlace';
 import { motivoSinPermiso, usePuede } from '../../../../services/permisosRuntime';
 
@@ -263,11 +268,7 @@ function CampoReceta({ widget, variable, interactivo, style }: RenderCtx) {
 
     const { plc_id, tag } = partirId(idTag);
     if (!idTag || !plc_id) {
-      return retener(
-        enlace
-          ? 'no tiene TAG, así que no hay a dónde enviarlo. Asígnale uno en la vista de Recetas'
-          : 'el campo no está enlazado a ningún tag del PLC'
-      );
+      return retener(enlace ? MOTIVO_SIN_TAG_ELEMENTO : MOTIVO_SIN_TAG_LIBRE);
     }
 
     // Primero lo que dice el propio campo (Inspector → «Tipo de valor»).
@@ -332,12 +333,16 @@ function CampoReceta({ widget, variable, interactivo, style }: RenderCtx) {
     cerrar();
     const motivo = await mandarAlPlc(t);
     if (!motivo) return;
-    const quien = enlace ? `«${ficha?.nombre || 'Este elemento'}»` : 'Este campo';
-    const sinTag = !idTag || !partirId(idTag).plc_id;
     decir(
-      sinTag
-        ? `${quien}: ${motivo}. El valor queda escrito y sí se puede guardar en la receta.`
-        : `No se envió: ${motivo}.`,
+      avisoNoEnviado({
+        motivo,
+        sinTag: !idTag || !partirId(idTag).plc_id,
+        deReceta: !!enlace,
+        nombreElemento: ficha?.nombre,
+        // «Habilitar receta» del Inspector: apagado y sin enlazar, el campo
+        // no es de ninguna receta y el aviso no habla de guardarla.
+        recetaHabilitada: leerCfgReceta(widget).habilitada,
+      }),
       /no guardó|no se pudo|rechaz/i.test(motivo) ? 'error' : 'aviso'
     );
   };
