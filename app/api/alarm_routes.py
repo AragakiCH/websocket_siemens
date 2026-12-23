@@ -72,7 +72,7 @@ from app.api.auth_routes import (
     usuario_de,
 )
 from app.api.escritura_routes import PERMISO_OPERAR
-from app.core.alarm_engine import ErrorReconocimiento, mas_grave
+from app.core.alarm_engine import MAX_PENDIENTES, ErrorReconocimiento
 from app.core.auth_manager import Sesion
 from app.core.crud_manager import ErrorCrud, ErrorPapelera
 from app.db.sql_driver import _nombre_seguro
@@ -235,36 +235,46 @@ async def _con_usuario(request: Request, db_id: Optional[str],
                 "El orden es por fecha de activación, **la más reciente "
                 "primero**, igual que el histórico. `peor` es aparte: la más "
                 "grave (1 = Critical) y, a igual gravedad, la que lleva más "
-                "tiempo esperando.",
+                "tiempo esperando.\n\n"
+                "Salen **todas** las que están sin reconocer, por antiguas "
+                "que sean (hasta la 1.6.3 solo se miraban los últimos 200 "
+                "eventos). `total`, `por_severidad` y `peor` son siempre "
+                "sobre todas; si hay más de las que caben en la lista, "
+                "`truncado` es `true` y faltan las más antiguas.",
 )
 async def pendientes(
     request: Request,
-    limite: int = Query(200, ge=1, le=500),
+    limite: Optional[int] = Query(
+        None, ge=1, le=MAX_PENDIENTES,
+        description="Cuántas como mucho, las más recientes. Sin él, todas "
+                    f"(hasta {MAX_PENDIENTES})."),
 ) -> Dict[str, Any]:
     motor = _motor(request)
     try:
-        filas = await motor.pendientes(limite=limite)
+        r = await motor.resumen_pendientes(limite)
     except ErrorCrud as exc:
         raise _error(exc)
-    filas = await _con_usuario(request, motor.db_id, filas)
+    filas = await _con_usuario(request, motor.db_id, r["alarmas"])
+    if r["peor"] is not None and "usuario" not in r["peor"]:
+        # Con la lista truncada, la peor puede no venir en ella.
+        await _con_usuario(request, motor.db_id, [r["peor"]])
     return {
         "ok": True,
         "alarmas": filas,
-        "total": len(filas),
+        # Cuántas hay SIN RECONOCER en la base, no cuántas vienen en la
+        # lista: con `limite=1` sigue siendo el número de verdad, que es lo
+        # que enseña la tarjeta de Alarmas del menú.
+        "total": r["total"],
+        # True si hay más pendientes de las que caben en la lista (faltan
+        # las más antiguas). La vista lo dice en vez de callárselo.
+        "truncado": r["truncado"],
         # El resumen evita que la vista tenga que contar: a quien solo
-        # avisa le basta saber cuántas hay y cuál es la peor.
-        "por_severidad": _resumen(filas),
+        # avisa le basta saber cuántas hay y cuál es la peor. Los dos son
+        # sobre TODAS las pendientes, vengan o no en la lista.
+        "por_severidad": r["por_severidad"],
         # No es `filas[0]`: la lista va por fecha, no por gravedad.
-        "peor": mas_grave(filas),
+        "peor": r["peor"],
     }
-
-
-def _resumen(filas: List[dict]) -> Dict[str, int]:
-    out: Dict[str, int] = {}
-    for f in filas:
-        k = str(f.get("severidad") or 3)
-        out[k] = out.get(k, 0) + 1
-    return out
 
 
 @router.get(

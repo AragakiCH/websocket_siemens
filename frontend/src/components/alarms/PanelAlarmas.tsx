@@ -80,12 +80,22 @@ import {
   reconocerTodas,
   situacion,
   tonoSeveridad,
+  unaCadaVez,
   type EstadoMotor,
   type EventoAlarma,
 } from '../../services/alarmasRuntimeApi';
 import { BotonCerrarVentana } from '../ui/Ventana';
 
 type Pestana = 'pendientes' | 'historico';
+
+/**
+ * Cuántas filas de pendientes se DIBUJAN de entrada, y cuántas más con cada
+ * «Mostrar más». La lista llega entera (todas las que están sin reconocer),
+ * pero pintar miles de filas de golpe —y repintarlas con cada alarma que
+ * salta— deja la ventana a tirones. Con menos de estas, no se nota nada: se
+ * ven todas y no hay botón.
+ */
+const TRAMO_PENDIENTES = 500;
 
 /** Alto de la barra de título cuando va dentro de la ventana, en px. */
 export const BARRA_VENTANA_ALARMAS = 52;
@@ -257,6 +267,14 @@ export function PanelAlarmas({ ventana, alVolver }: PropsPanelAlarmas) {
   const [pestana, setPestana] = useState<Pestana>('pendientes');
 
   const [pendientes, setPendientes] = useState<EventoAlarma[]>([]);
+  // Lo que dice el servidor de TODAS las pendientes: cuántas son (puede
+  // haber más de las que vienen en la lista), cuántas de cada gravedad y si
+  // la lista viene recortada. Los contadores salen de aquí, no de contar
+  // filas.
+  const [totalPend, setTotalPend] = useState(0);
+  const [porSeveridad, setPorSeveridad] = useState<Record<string, number>>({});
+  const [truncado, setTruncado] = useState(false);
+  const [aLaVista, setALaVista] = useState(TRAMO_PENDIENTES);
   const [historico, setHistorico] = useState<EventoAlarma[]>([]);
   const [totalHist, setTotalHist] = useState(0);
   const [motor, setMotor] = useState<EstadoMotor | null>(null);
@@ -269,16 +287,21 @@ export function PanelAlarmas({ ventana, alVolver }: PropsPanelAlarmas) {
   const [fEstado, setFEstado] = useState('');
 
   // ── Carga ─────────────────────────────────────────────────────
-  const cargar = useCallback(async () => {
+  const cargarAhora = useCallback(async () => {
     setCargando(true);
     try {
       const [p, e] = await Promise.all([
-        fetchPendientes(200),
+        // Sin tope: todas las que están sin reconocer, por antiguas que
+        // sean. (Antes «200», que además eran los últimos 200 eventos.)
+        fetchPendientes(),
         // El estado del motor se pide junto, para el panel de arriba. Un
         // fallo aquí no debe tumbar la lista.
         fetchEstadoMotor().catch(() => null),
       ]);
       setPendientes(p.alarmas);
+      setTotalPend(Math.max(p.total, p.alarmas.length));
+      setPorSeveridad(p.por_severidad);
+      setTruncado(p.truncado);
       setMotor(e);
       setError('');
     } catch (ex: any) {
@@ -287,6 +310,10 @@ export function PanelAlarmas({ ventana, alVolver }: PropsPanelAlarmas) {
       setCargando(false);
     }
   }, []);
+
+  // Nunca dos recargas a la vez: con una ráfaga de alarmas, cada aviso pedía
+  // la lista entera y quedaba en pantalla la respuesta que llegara última.
+  const cargar = useMemo(() => unaCadaVez(cargarAhora), [cargarAhora]);
 
   const cargarHistorico = useCallback(async () => {
     try {
@@ -359,12 +386,14 @@ export function PanelAlarmas({ ventana, alVolver }: PropsPanelAlarmas) {
   };
 
   // ── Derivados ─────────────────────────────────────────────────
-  const filas = pestana === 'pendientes' ? pendientes : historico;
+  const filas =
+    pestana === 'pendientes' ? pendientes.slice(0, aLaVista) : historico;
+  // Las que están en la lista pero aún no se han dibujado.
+  const sinDibujar = Math.max(0, pendientes.length - aLaVista);
 
-  const criticas = useMemo(
-    () => pendientes.filter((a) => a.severidad <= 2).length,
-    [pendientes]
-  );
+  // Critical y Error, de TODAS las pendientes: el servidor las cuenta aunque
+  // no quepan en la lista.
+  const criticas = (porSeveridad['1'] ?? 0) + (porSeveridad['2'] ?? 0);
 
   const campo =
     'rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none transition focus:border-siemens focus:ring-2 focus:ring-siemens/20 dark:border-navy-slate dark:bg-navy-soft dark:text-slate-100';
@@ -383,7 +412,7 @@ export function PanelAlarmas({ ventana, alVolver }: PropsPanelAlarmas) {
         <RefreshCwIcon className={`h-3.5 w-3.5 ${cargando ? 'animate-spin' : ''}`} />
         Actualizar
       </button>
-      {pendientes.length > 0 && (
+      {totalPend > 0 && (
         <button
           onClick={() => void alReconocerTodas()}
           disabled={ocupado !== null}
@@ -395,7 +424,7 @@ export function PanelAlarmas({ ventana, alVolver }: PropsPanelAlarmas) {
           ) : (
             <CheckCheckIcon className="h-3.5 w-3.5" />
           )}
-          Reconocer todas ({pendientes.length})
+          Reconocer todas ({totalPend})
         </button>
       )}
     </>
@@ -470,7 +499,7 @@ export function PanelAlarmas({ ventana, alVolver }: PropsPanelAlarmas) {
       {/* ───────────────────────────────────────── pestañas ────── */}
       <div className="flex shrink-0 items-center gap-1 border-b border-slate-200 bg-white px-5 dark:border-navy-slate dark:bg-navy-soft">
         {([
-          ['pendientes', 'Pendientes', BellIcon, pendientes.length],
+          ['pendientes', 'Pendientes', BellIcon, totalPend],
           ['historico', 'Histórico', HistoryIcon, totalHist],
         ] as const).map(([id, txt, Icono, n]) => (
           <button
@@ -700,7 +729,38 @@ export function PanelAlarmas({ ventana, alVolver }: PropsPanelAlarmas) {
               </tbody>
             </table>
           </div>
+
+          {/* Más pendientes de las que se dibujan de entrada: el resto está
+              ya en memoria, a un clic. Con pocas (lo normal) esto no sale. */}
+          {pestana === 'pendientes' && sinDibujar > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-3.5 py-2.5 text-[11.5px] text-slate-500 dark:border-navy-slate dark:text-slate-400">
+              <span>
+                Se ven las {filas.length} más recientes de {totalPend} pendientes.
+              </span>
+              <button
+                onClick={() => setALaVista((n) => n + TRAMO_PENDIENTES)}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-[11.5px] font-semibold text-slate-600 outline-none transition hover:border-siemens hover:bg-siemens/5 hover:text-siemens focus-visible:ring-2 focus-visible:ring-siemens/40 dark:border-navy-slate dark:text-slate-300"
+              >
+                Mostrar {Math.min(TRAMO_PENDIENTES, sinDibujar)} más antiguas
+              </button>
+            </div>
+          )}
         </motion.div>
+
+        {/* Miles sin reconocer: el servidor manda las más recientes y lo
+            dice. El número de arriba sigue siendo el de TODAS, y «Reconocer
+            todas» las reconoce todas, también las que no caben aquí. */}
+        {pestana === 'pendientes' && truncado && sinDibujar === 0 && (
+          <div className="mt-3 flex items-start gap-2 rounded-lg border border-state-warn/40 bg-state-warn/5 px-3.5 py-2.5 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+            <InfoIcon className="mt-px h-3.5 w-3.5 shrink-0 text-state-warn" />
+            <p>
+              Hay <strong>{totalPend}</strong> alarmas sin reconocer y aquí
+              caben las {pendientes.length} más recientes. Las más antiguas
+              irán apareciendo según se reconozcan estas; «Reconocer todas»
+              las reconoce todas, también las que no se ven.
+            </p>
+          </div>
+        )}
 
         {/* La explicación de por qué una alarma que ya pasó sigue en la
             lista. Va escrita porque es lo primero que se pregunta quien ve

@@ -153,6 +153,23 @@ INTERVALO_RECARGA_S = 60.0
 PAGINA_REGLAS = 500
 MAX_REGLAS = 20000
 
+#: Pendientes (alarmas sin reconocer) por lectura: el tope por página del
+#: CRUD. Ver `MotorAlarmas._leer_pendientes()`.
+PAGINA_PENDIENTES = 500
+
+#: Cuántas pendientes viajan como mucho en UNA lista (las más recientes).
+#:
+#: No es el límite de antes. Hasta la 1.6.3 se leían los últimos 200 EVENTOS,
+#: reconocidos o no, y de ahí se sacaban las pendientes: una alarma sin
+#: reconocer con 200 eventos más nuevos encima dejaba de verse, y nadie se
+#: enteraba. Ahora se le pide a la base lo que está sin reconocer, tenga la
+#: antigüedad que tenga, y esto es solo un tope de cordura para que una
+#: planta con decenas de miles sin reconocer no tumbe el servidor ni el
+#: navegador en cada recarga. Si se llega, la respuesta lo DICE (`truncado`),
+#: y el total, el reparto por gravedad y la peor se siguen calculando sobre
+#: todas, no sobre las que caben.
+MAX_PENDIENTES = 5000
+
 #: Lo que dura el pulso de reset si no se configura otra cosa. Un segundo:
 #: de sobra para cualquier ciclo de PLC, y lo que tarda en soltarse un
 #: pulsador de verdad.
@@ -250,6 +267,15 @@ def mas_grave(filas: List[dict]) -> Optional[dict]:
                        _instante(f.get("ts_activacion")),
                        _numero(f.get("id"), 0)),
     )
+
+
+def contar_por_severidad(filas: List[dict]) -> Dict[str, int]:
+    """Cuántas hay de cada gravedad: `{"1": 2, "3": 7}`. Sin dato cuenta como 3."""
+    out: Dict[str, int] = {}
+    for f in filas:
+        k = str(f.get("severidad") or 3)
+        out[k] = out.get(k, 0) + 1
+    return out
 
 
 # ====================================================================== #
@@ -991,10 +1017,61 @@ class MotorAlarmas:
     # ------------------------------------------------------------------ #
     # Consultas y acciones desde la API
     # ------------------------------------------------------------------ #
-    async def pendientes(self, limite: int = 200) -> List[dict]:
+    async def _leer_pendientes(
+            self, tope: Optional[int]) -> Tuple[List[dict], int]:
+        """
+        Las alarmas SIN RECONOCER, leídas de la base tramo a tramo, y cuántas
+        hay en total: `(filas, total)`. `tope` = cuántas como mucho (las más
+        recientes); `None` = todas.
+
+        El filtro va en la consulta (`ts_reconocimiento IS NULL`). Antes se
+        pedían los últimos 200 eventos de cualquier estado y se descartaban
+        aquí los reconocidos: con 200 eventos más nuevos encima, una alarma
+        que nadie había reconocido desaparecía de la lista.
+
+        Se lee por `id` hacia atrás y no por fecha con `offset`: el id no se
+        repite, así que cada tramo pide «las siguientes por debajo de la
+        última que tengo» y no importa que entre un tramo y otro salte una
+        alarma nueva o alguien reconozca otra. El id crece en el orden en
+        que se guardan los eventos, que es el de `ts_activacion` (la pone el
+        servidor al guardar); el orden definitivo lo da `ordenar_pendientes`.
+        """
+        filas: List[dict] = []
+        total = -1
+        ultimo: Optional[int] = None
+        while True:
+            cuantas = PAGINA_PENDIENTES
+            if tope is not None:
+                cuantas = min(cuantas, tope - len(filas))
+                if cuantas <= 0:
+                    break
+            datos = await self._crud.listar(
+                "alarmas", db_id=self.db_id,
+                nulos=["ts_reconocimiento"],
+                orden="id", descendente=True,
+                limite=cuantas, id_menor_que=ultimo,
+            )
+            lote = datos.get("filas", [])
+            if ultimo is None:
+                # Solo el primer tramo cuenta TODAS: los siguientes llevan
+                # el «por debajo de este id».
+                total = _numero(datos.get("total"), -1)
+            filas.extend(lote)
+            if len(lote) < cuantas or 0 <= total <= len(filas):
+                break                   # ya están todas: ni un tramo más
+            siguiente = _numero(lote[-1].get("id"), -1)
+            if siguiente < 0 or (ultimo is not None and siguiente >= ultimo):
+                break                   # sin id fiable no se puede seguir
+            ultimo = siguiente
+        # Si la cuenta falló (-1) o se quedó corta porque saltó alguna
+        # mientras se leía, lo leído manda.
+        return filas, max(total, len(filas))
+
+    async def pendientes(self, limite: Optional[int] = None) -> List[dict]:
         """
         Lo que el operador tiene que ver: sin reconocer, la más reciente
-        primero (ver `ordenar_pendientes`).
+        primero (ver `ordenar_pendientes`). TODAS, por antiguas que sean,
+        hasta `limite` (por defecto `MAX_PENDIENTES`).
 
         Es una consulta a la BASE y no al estado en memoria, y la diferencia
         es la que hace que esto funcione: en memoria solo están las alarmas
@@ -1002,13 +1079,68 @@ class MotorAlarmas:
         sola no estaría, y es exactamente la que hay que enseñarle al del
         turno de mañana.
         """
-        datos = await self._crud.listar(
-            "alarmas", db_id=self.db_id,
-            orden="ts_activacion", descendente=True, limite=limite,
+        return (await self.resumen_pendientes(limite))["alarmas"]
+
+    async def resumen_pendientes(self, limite: Optional[int] = None) -> dict:
+        """
+        Las pendientes y lo que las resume, que es lo que contesta
+        `GET /alarmas/pendientes`:
+
+          alarmas        la lista, la más reciente primero
+          total          cuántas hay sin reconocer EN LA BASE
+          truncado       True si la lista no las trae todas (hay más de
+                         `limite`); faltan las más antiguas
+          por_severidad  cuántas de cada gravedad
+          peor           la más grave y, a igual gravedad, la más antigua
+
+        `total`, `por_severidad` y `peor` hablan SIEMPRE de todas las
+        pendientes, quepan o no en la lista. El número de la campana y su
+        color salen de ahí: una crítica de hace un mes sin reconocer tiene
+        que seguir pintándola de rojo aunque haya miles más nuevas.
+        """
+        tope = MAX_PENDIENTES if limite is None else max(
+            1, min(int(limite), MAX_PENDIENTES))
+        leidas, total = await self._leer_pendientes(tope)
+        filas = ordenar_pendientes(leidas)
+        truncado = total > len(filas)
+        if not truncado:
+            por_severidad = contar_por_severidad(filas)
+            peor = mas_grave(filas)
+        else:
+            por_severidad, peor = await self._resumen_de_todas()
+        return {"alarmas": filas, "total": total, "truncado": truncado,
+                "por_severidad": por_severidad, "peor": peor}
+
+    async def _resumen_de_todas(self) -> Tuple[Dict[str, int], Optional[dict]]:
+        """
+        El reparto por gravedad y la peor, preguntados a la base: para cuando
+        hay más pendientes de las que se leen. Dos consultas pequeñas, haya
+        las que haya.
+        """
+        cuentas = await self._crud.contar_por(
+            "alarmas", "severidad", db_id=self.db_id,
+            nulos=["ts_reconocimiento"],
         )
-        filas = [f for f in datos.get("filas", [])
-                 if not f.get("ts_reconocimiento")]
-        return ordenar_pendientes(filas)
+        por_severidad: Dict[str, int] = {}
+        for clave, n in cuentas.items():
+            if n <= 0:
+                continue
+            k = str(_numero(clave, 0) or 3)
+            por_severidad[k] = por_severidad.get(k, 0) + n
+        # La más grave es el número más bajo (1 = Critical); de esa gravedad,
+        # la que lleva más tiempo esperando. Igual que `mas_grave`.
+        graves = sorted(_numero(c, 0) for c in cuentas
+                        if cuentas[c] > 0 and _numero(c, 0) > 0)
+        peor: Optional[dict] = None
+        if graves:
+            datos = await self._crud.listar(
+                "alarmas", db_id=self.db_id,
+                filtros={"severidad": graves[0]},
+                nulos=["ts_reconocimiento"],
+                orden="ts_activacion", descendente=False, limite=1,
+            )
+            peor = (datos.get("filas") or [None])[0]
+        return por_severidad, peor
 
     # ------------------------------------------------------------------ #
     # Reset al reconocer
@@ -1121,8 +1253,14 @@ class MotorAlarmas:
     # Reconocer
     # ------------------------------------------------------------------ #
     async def _marcar_reconocida(self, evento_id: int, fila: dict,
-                                 usuario_id: Optional[int]) -> str:
-        """Apunta quién y cuándo, y avisa a las vistas. Devuelve la hora."""
+                                 usuario_id: Optional[int],
+                                 avisar: bool = True) -> str:
+        """
+        Apunta quién y cuándo, y avisa a las vistas. Devuelve la hora.
+
+        `avisar=False` es para «reconocer todas», que avisa UNA vez al final
+        (ver `reconocer_todas`).
+        """
         ts = _ahora()
         # Si sigue disparada se queda en 'activa' con la marca de
         # reconocimiento: decir 'reconocida' de algo que sigue ocurriendo
@@ -1134,7 +1272,7 @@ class MotorAlarmas:
              "estado": "activa" if sigue_activa else "reconocida"},
             db_id=self.db_id, usuario_id=usuario_id,
         )
-        if self._manager is not None:
+        if avisar and self._manager is not None:
             await self._manager.broadcast({
                 "type": "alarma.reconocida",
                 "alarma": {"id": evento_id, "ts": ts,
@@ -1197,8 +1335,19 @@ class MotorAlarmas:
         veinte alarmas de la misma línea es un pulso, no veinte. Las alarmas
         cuyo reset no se pudo mandar se quedan sin reconocer, y la respuesta
         dice cuántas y por qué.
+
+        Son TODAS las pendientes, sin tope: antes se miraban los últimos 500
+        eventos, así que tras una parada larga «reconocer todas» dejaba sin
+        reconocer justo las más antiguas — las mismas que tampoco salían en
+        la lista.
+
+        A las vistas se les avisa UNA vez, al terminar, y no una por alarma:
+        cada aviso hace que todas las pantallas abiertas vuelvan a pedir la
+        lista, y con dos mil pendientes serían dos mil recargas por pantalla
+        mientras el servidor aún está escribiendo.
         """
-        filas = await self.pendientes(limite=500)
+        leidas, _ = await self._leer_pendientes(None)
+        filas = ordenar_pendientes(leidas)
 
         tags: List[str] = []
         for f in filas:
@@ -1228,12 +1377,27 @@ class MotorAlarmas:
                 sin_reconocer += 1
                 continue
             try:
-                await self._marcar_reconocida(int(f["id"]), f, usuario_id)
+                await self._marcar_reconocida(int(f["id"]), f, usuario_id,
+                                              avisar=False)
                 hechas += 1
             except Exception as exc:  # noqa: BLE001
                 sin_reconocer += 1
                 logger.warning("No se pudo reconocer la alarma %s: %s",
                                f.get("id"), exc)
+        if hechas and self._manager is not None:
+            # Un solo aviso para todas: `id` va vacío (no es una alarma, son
+            # `cuantas`) y `todas` lo dice. Las vistas recargan la lista con
+            # cualquier `alarma.reconocida`, que es lo que hace falta.
+            try:
+                await self._manager.broadcast({
+                    "type": "alarma.reconocida",
+                    "alarma": {"id": None, "ts": _ahora(),
+                               "usuario_id": usuario_id,
+                               "todas": True, "cuantas": hechas},
+                })
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("No se pudo avisar de las alarmas "
+                               "reconocidas: %s", exc)
         r: Dict[str, Any] = {"ok": True, "reconocidas": hechas,
                              "sin_reconocer": sin_reconocer}
         if enviados:

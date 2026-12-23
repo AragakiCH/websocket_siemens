@@ -39,6 +39,11 @@ Y lo que se añadió con las observaciones de planta sobre las alarmas:
  12. ORDEN.          En pendientes sale primero la más reciente, como en el
                      histórico. (Hasta la 1.6.2 salía arriba la más antigua
                      de cada gravedad: en planta, la lista entera al revés.)
+ 13. SIN LÍMITE.     Una alarma sin reconocer sale en pendientes por antigua
+                     que sea, haya los eventos que haya después. (Hasta la
+                     1.6.3 solo se miraban los últimos 200 eventos: la que
+                     quedaba más atrás desaparecía de la lista, del contador
+                     y de «reconocer todas» sin que nadie la reconociera.)
 
 POR QUÉ NO LEVANTA UVICORN
 --------------------------
@@ -85,6 +90,7 @@ from app.core.alarm_engine import (                   # noqa: E402
     ErrorReconocimiento,
     MotorAlarmas,
     _instante,
+    contar_por_severidad,
     mas_grave,
     ordenar_pendientes,
 )
@@ -852,6 +858,149 @@ async def main() -> int:
         await motor2.reconocer(ev, usuario="ana")
     ck("reconocidas, salen de la lista",
        not [f for f in await motor2.pendientes() if f["id"] in mias])
+
+    # ── 13 · PENDIENTES SIN LÍMITE ────────────────────────────────
+    # Lo que pasaba hasta la 1.6.3: «pendientes» leía los últimos 200 eventos
+    # (de cualquier estado) y de ESOS se quedaba con los que estaban sin
+    # reconocer. Una alarma sin reconocer con más de 200 eventos por delante
+    # no salía en la lista ni contaba en el número de la pestaña, en la
+    # campana ni en «reconocer todas». Pendiente es sin reconocer, tenga la
+    # antigüedad que tenga.
+    print("\n--- Pendientes: todas, por antiguas que sean ---")
+
+    async def evento_suelto(i: int, severidad: int, reconocido: bool) -> int:
+        """Un evento escrito directamente en la tabla, como los del motor."""
+        res = await crud.crear("alarmas", {
+            "mensaje": f"Relleno {i}", "severidad": severidad,
+            "estado": "normalizada", "tag": f"PLC_1|DB9.r{i}",
+            "ts_normalizacion": "2026-12-23T12:00:00+00:00"}, db_id="test")
+        if reconocido:
+            await crud.actualizar("alarmas", int(res["id"]), {
+                "ts_reconocimiento": "2026-12-23T12:00:01+00:00",
+                "estado": "reconocida"}, db_id="test")
+        return int(res["id"])
+
+    base_13 = await motor2.resumen_pendientes()
+    ev_vieja = await saltar("Límite · la antigua, crítica", "Critical",
+                            "PLC_1|DB1.v0")
+
+    # 230 eventos MÁS RECIENTES y ya reconocidos: con el límite de antes, los
+    # 200 últimos eran todos de estos y la antigua se quedaba fuera.
+    for i in range(230):
+        await evento_suelto(i, 3, True)
+    r13 = await motor2.resumen_pendientes()
+    ids13 = [f["id"] for f in r13["alarmas"]]
+    ck("con 230 eventos más recientes, la antigua sin reconocer SIGUE saliendo",
+       ev_vieja in ids13, f"pendientes: {len(ids13)}")
+    ck("...y cuenta en el total",
+       r13["total"] == base_13["total"] + 1 == len(ids13),
+       f"total {r13['total']}, en la lista {len(ids13)}, antes {base_13['total']}")
+    ck("...y es «la peor», que es lo que pinta la campana",
+       bool(r13["peor"]) and r13["peor"]["severidad"] == 1,
+       str(r13["peor"] and r13["peor"]["id"]))
+    ck("los reconocidos no se cuelan en pendientes",
+       all(not f.get("ts_reconocimiento") for f in r13["alarmas"]))
+
+    # Ahora MUCHAS pendientes: más de una página de las que lee el motor
+    # (500), todas más recientes que la antigua y ninguna crítica.
+    sueltos = [await evento_suelto(1000 + i, 2 + i % 4, False)
+               for i in range(520)]
+    todo = await motor2.resumen_pendientes()
+    ids_t = [f["id"] for f in todo["alarmas"]]
+    ck("con más de 500 pendientes salen todas",
+       len(ids_t) == todo["total"] == r13["total"] + 520 and not todo["truncado"],
+       f"en la lista {len(ids_t)}, total {todo['total']}")
+    ck("...ninguna repetida", len(set(ids_t)) == len(ids_t))
+    ck("...las recién escritas y la antigua, todas",
+       set(sueltos) <= set(ids_t) and ev_vieja in ids_t)
+    inst_t = [_instante(f["ts_activacion"]) for f in todo["alarmas"]]
+    ck("...y siguen de la más reciente a la más antigua",
+       all(a >= b for a, b in zip(inst_t, inst_t[1:])))
+    ck("el resumen por gravedad suma el total",
+       sum(todo["por_severidad"].values()) == todo["total"]
+       and todo["por_severidad"] == contar_por_severidad(todo["alarmas"]),
+       str(todo["por_severidad"]))
+    ck("`pendientes()` a secas devuelve esa misma lista",
+       [f["id"] for f in await motor2.pendientes()] == ids_t)
+
+    # Pidiendo solo unas pocas (o si algún día hay más de las que caben en
+    # una lista): vienen las más recientes, se dice que faltan, y el total,
+    # el resumen y la peor siguen siendo los de TODAS.
+    corta = await motor2.resumen_pendientes(limite=100)
+    ck("pidiendo 100 vienen las 100 más recientes",
+       [f["id"] for f in corta["alarmas"]] == ids_t[:100],
+       str(len(corta["alarmas"])))
+    ck("...se avisa de que faltan, con el total de verdad",
+       corta["truncado"] is True and corta["total"] == todo["total"],
+       f"truncado {corta['truncado']}, total {corta['total']}")
+    ck("...el resumen por gravedad es el de todas, no el de esas 100",
+       corta["por_severidad"] == todo["por_severidad"],
+       f"{corta['por_severidad']} / {todo['por_severidad']}")
+    peor_t = mas_grave(todo["alarmas"])
+    ck("...y la peor es la antigua crítica, aunque no venga entre las 100",
+       bool(corta["peor"]) and bool(peor_t)
+       and corta["peor"]["id"] == peor_t["id"]
+       and corta["peor"]["severidad"] == 1
+       and corta["peor"]["id"] not in [f["id"] for f in corta["alarmas"]],
+       f"{corta['peor'] and corta['peor']['id']} / {peor_t and peor_t['id']}")
+    una = await motor2.resumen_pendientes(limite=1)
+    ck("pidiendo una sola, el total sigue siendo el de verdad (menú principal)",
+       len(una["alarmas"]) == 1 and una["total"] == todo["total"],
+       f"total {una['total']}")
+
+    # Lo mismo por donde lo piden las pantallas: GET /alarmas/pendientes.
+    from types import SimpleNamespace  # noqa: E402
+    from app.api.alarm_routes import pendientes as ruta_pendientes  # noqa: E402
+
+    pedido = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        motor_alarmas=motor2, crud_manager=crud, auth_manager=None,
+        settings=settings)))
+    http_t = await ruta_pendientes(pedido, limite=None)
+    ck("la API devuelve todas, con su total",
+       http_t["ok"] and [f["id"] for f in http_t["alarmas"]] == ids_t
+       and http_t["total"] == todo["total"] and http_t["truncado"] is False,
+       f"en la lista {len(http_t['alarmas'])}, total {http_t['total']}")
+    http_1 = await ruta_pendientes(pedido, limite=1)
+    ck("...y con `limite=1` el total no se queda en 1",
+       len(http_1["alarmas"]) == 1 and http_1["total"] == todo["total"]
+       and http_1["truncado"] is True
+       and bool(http_1["peor"]) and http_1["peor"]["id"] == peor_t["id"]
+       and "usuario" in http_1["peor"],
+       f"total {http_1['total']}")
+
+    # Las dos piezas del CRUD en que se apoya.
+    cuentas = await crud.contar_por("alarmas", "severidad", db_id="test",
+                                    nulos=["ts_reconocimiento"])
+    ck("contar por gravedad en la base da lo mismo que contar la lista",
+       {str(k): v for k, v in cuentas.items()} == todo["por_severidad"],
+       str(cuentas))
+    try:
+        await crud.listar("alarmas", db_id="test", nulos=["no_existe"])
+        ck("pedir «sin valor» de una columna que no existe es un error", False)
+    except ErrorCrud:
+        ck("pedir «sin valor» de una columna que no existe es un error", True)
+
+    # «Reconocer todas» llega también a la antigua (antes miraba los últimos
+    # 500 eventos), y avisa a las pantallas UNA vez, no una por alarma.
+    avisos_antes = manager2.tipos().count("alarma.reconocida")
+    r = await motor2.reconocer_todas(usuario="ana")
+    ck("«reconocer todas» reconoce las más de 500, la antigua incluida",
+       r.get("reconocidas", 0) + r.get("sin_reconocer", 0) == todo["total"]
+       and bool((await evento(ev_vieja))["ts_reconocimiento"])
+       and bool((await evento(sueltos[0]))["ts_reconocimiento"]), str(r))
+    quedan = await motor2.resumen_pendientes()
+    ck("...y no deja pendiente nada de lo que dijo reconocer",
+       quedan["total"] == r.get("sin_reconocer", 0) == len(quedan["alarmas"]),
+       f"quedan {quedan['total']}, sin reconocer {r.get('sin_reconocer')}")
+    avisos = [m for m in manager2.difundido
+              if m.get("type") == "alarma.reconocida"][avisos_antes:]
+    ck("...con UN solo aviso a las pantallas, que dice cuántas fueron",
+       len(avisos) == 1 and avisos[0]["alarma"].get("todas") is True
+       and avisos[0]["alarma"].get("cuantas") == r.get("reconocidas"),
+       f"{len(avisos)} avisos")
+    # La regla de la antigua se suelta, para no dejar nada activo al apagar.
+    motor2.on_mensaje(valor("PLC_1", "DB1.v0", False))
+    await esperar_volcado(motor2)
 
     # Apagar a mitad de un pulso: no se queda a 1.
     motor2.pulso_reset_ms = 5000

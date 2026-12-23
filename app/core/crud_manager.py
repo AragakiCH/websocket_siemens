@@ -531,23 +531,36 @@ class CrudManager:
         descendente: bool = True,
         limite: int = 100,
         offset: int = 0,
+        nulos: Optional[List[str]] = None,
+        id_menor_que: Optional[int] = None,
     ) -> dict:
-        """Lista con filtros por columna declarada, rango de fechas y página."""
+        """
+        Lista con filtros por columna declarada, rango de fechas y página.
+
+        `nulos` son columnas que tienen que estar VACÍAS (`IS NULL`): es lo
+        que permite pedir «las alarmas sin reconocer» a la base, en vez de
+        traer las últimas N de cualquier estado y descartar aquí las que no
+        (que era por lo que una pendiente antigua dejaba de verse).
+
+        `id_menor_que` deja pasar solo las filas con un `id` más bajo. Sirve
+        para leer una lista larga por tramos sin `offset`: con `orden="id"`,
+        cada tramo pide «las siguientes por debajo de la última que tengo», y
+        da igual que entre un tramo y otro entren o salgan filas — con
+        `offset` se repetirían o se saltarían. Ojo: `total` cuenta entonces
+        solo lo que queda por debajo de ese id.
+        """
         recurso = self._recurso(recurso_nombre)
         driver = await self._driver(db_id)
         tabla = self._tabla(recurso)
         limite = max(1, min(int(limite), MAX_LIMITE))
         offset = max(0, int(offset))
 
-        condiciones: List[str] = []
-        parametros: Dict[str, Any] = {}
+        condiciones, parametros = self._filtrar(
+            recurso, driver.motor, filtros, nulos)
 
-        for campo, valor in (filtros or {}).items():
-            if valor is None or campo not in recurso.filtros:
-                continue                    # campo no declarado: se ignora
-            condiciones.append(f"{campo} = :f_{campo}")
-            parametros[f"f_{campo}"] = self._convertir(
-                recurso, campo, valor, driver.motor)
+        if id_menor_que is not None:
+            condiciones.append("id < :id_menor_que")
+            parametros["id_menor_que"] = int(id_menor_que)
 
         # El rango de fechas se aplica sobre la columna temporal del recurso.
         col_fecha = recurso.marca_creado or recurso.orden_defecto
@@ -586,6 +599,67 @@ class CrudManager:
                   "total": total, "limite": limite, "offset": offset}
         salida.update(resultado.to_dict())
         return salida
+
+    def _filtrar(self, recurso: Recurso, motor: str,
+                 filtros: Optional[Dict[str, Any]],
+                 nulos: Optional[List[str]] = None,
+                 ) -> Tuple[List[str], Dict[str, Any]]:
+        """
+        Las condiciones del WHERE que salen de `filtros` (columna = valor) y
+        de `nulos` (columna IS NULL), con sus parámetros.
+
+        Un filtro sobre un campo no declarado se ignora, como siempre. Una
+        columna de `nulos` que no existe NO: ignorarla devolvería la tabla
+        entera a quien pidió justo lo contrario, y eso no lo pide un cliente
+        despistado — es un error de programa.
+        """
+        condiciones: List[str] = []
+        parametros: Dict[str, Any] = {}
+        for campo, valor in (filtros or {}).items():
+            if valor is None or campo not in recurso.filtros:
+                continue                    # campo no declarado: se ignora
+            condiciones.append(f"{campo} = :f_{campo}")
+            parametros[f"f_{campo}"] = self._convertir(
+                recurso, campo, valor, motor)
+        for campo in (nulos or []):
+            if campo not in recurso.columnas:
+                raise ErrorCrud(
+                    f"'{campo}' no es una columna de {recurso.tabla}.")
+            condiciones.append(f"{campo} IS NULL")
+        return condiciones, parametros
+
+    async def contar_por(
+        self,
+        recurso_nombre: str,
+        columna: str,
+        db_id: Optional[str] = None,
+        filtros: Optional[Dict[str, Any]] = None,
+        nulos: Optional[List[str]] = None,
+    ) -> Dict[Any, int]:
+        """
+        Cuántas filas hay de cada valor de `columna`, con los mismos filtros
+        que `listar()`: `{valor: cuántas}`.
+
+        Es UNA consulta, tenga la tabla las filas que tenga. La usa el motor
+        de alarmas para decir cuántas pendientes hay de cada gravedad cuando
+        son tantas que no se leen todas.
+        """
+        recurso = self._recurso(recurso_nombre)
+        if columna not in recurso.columnas:
+            raise ErrorCrud(
+                f"'{columna}' no es una columna de {recurso.tabla}.")
+        driver = await self._driver(db_id)
+        tabla = self._tabla(recurso)
+        condiciones, parametros = self._filtrar(
+            recurso, driver.motor, filtros, nulos)
+        where = (" WHERE " + " AND ".join(condiciones)) if condiciones else ""
+        try:
+            r = await driver.query(
+                f"SELECT {columna} AS clave, COUNT(*) AS n FROM {tabla}{where} "
+                f"GROUP BY {columna}", parametros, 1000)
+        except Exception as exc:  # noqa: BLE001
+            raise self._traducir(exc, tabla)
+        return {f.get("clave"): int(f.get("n") or 0) for f in r.filas}
 
     async def _contar(self, driver, tabla: str, where: str,
                       parametros: dict) -> int:

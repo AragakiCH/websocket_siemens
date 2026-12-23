@@ -96,7 +96,7 @@ Es el equivalente a la *HMI acknowledgment tag* de TIA Portal, con el pulso hech
 
 **Detalles que se han cuidado:**
 
-- **«Reconocer todas»** manda **un** pulso por tag, aunque veinte alarmas compartan el mismo. Las alarmas cuyo reset falla se quedan pendientes y la respuesta dice cuántas y por qué; las demás se reconocen.
+- **«Reconocer todas»** manda **un** pulso por tag, aunque veinte alarmas compartan el mismo. Las alarmas cuyo reset falla se quedan pendientes y la respuesta dice cuántas y por qué; las demás se reconocen. Son **todas** las pendientes, por antiguas que sean (hasta la 1.6.3 solo llegaba a los últimos 500 eventos), y a las pantallas se les avisa una sola vez al terminar.
 - Dos personas que reconocen a la vez no cortan el pulso a medias: el segundo reconocimiento lo **alarga**.
 - Reconocer dos veces la misma alarma no manda un segundo pulso.
 - Si el servicio se detiene con un pulso a medias, el bit se baja antes de salir.
@@ -206,7 +206,7 @@ Lo mismo existe como página, en `/alarmas`, para llegar desde el menú principa
 
 Dos pestañas:
 
-- **Pendientes** — la lista de trabajo, la más reciente primero (desde la 1.6.3; antes iba por gravedad y, dentro de cada una, la más antigua arriba). La clase y el color de cada fila siguen diciendo cuál es grave.
+- **Pendientes** — la lista de trabajo, la más reciente primero (desde la 1.6.3; antes iba por gravedad y, dentro de cada una, la más antigua arriba). La clase y el color de cada fila siguen diciendo cuál es grave. Salen **todas las que están sin reconocer, por antiguas que sean** (desde la 1.6.4; antes solo se miraban los últimos 200 eventos, y una alarma sin reconocer con más de 200 eventos por delante dejaba de verse y de contarse). El número de la pestaña y el de «Reconocer todas» son el total de verdad. Con muchas pendientes la tabla pinta las 500 más recientes y, debajo, un botón **Mostrar más antiguas** trae las siguientes; así la pantalla no se vuelve lenta.
 - **Histórico** — todo, con filtros por clase y estado.
 
 Las dos con las mismas columnas:
@@ -261,7 +261,7 @@ Por eso el filtro es `ts_reconocimiento IS NULL` y no `estado != 'normalizada'`.
 python tools/probar_alarmas.py
 ```
 
-Más de cien comprobaciones contra una SQLite real: flancos, banda muerta, pendientes y su orden (la más reciente primero), reinicio sin duplicar y recarga sin cerrar en falso; cambiar la condición campo a campo, `Bit inactivo`, la papelera (eliminar, restaurar, una base antigua sin la columna), silenciar con la alarma activa y el nombre de quien reconoce; y el **reset al reconocer** contra un PLC de mentira (el pulso sube y baja, un pulso por tag en «reconocer todas», sin permiso o sin PLC la alarma se queda pendiente, reconocer dos veces no repite el pulso). No toca tu configuración.
+Más de cien comprobaciones contra una SQLite real: flancos, banda muerta, pendientes y su orden (la más reciente primero), que una pendiente antigua siga saliendo con cientos de eventos más nuevos encima (y que «reconocer todas» llegue hasta ella), reinicio sin duplicar y recarga sin cerrar en falso; cambiar la condición campo a campo, `Bit inactivo`, la papelera (eliminar, restaurar, una base antigua sin la columna), silenciar con la alarma activa y el nombre de quien reconoce; y el **reset al reconocer** contra un PLC de mentira (el pulso sube y baja, un pulso por tag en «reconocer todas», sin permiso o sin PLC la alarma se queda pendiente, reconocer dos veces no repite el pulso). No toca tu configuración.
 
 ### Con PLC
 
@@ -308,7 +308,7 @@ Al guardar en el editor se llama a `POST /alarmas/recargar`, así que un cambio 
 
 | | |
 |---|---|
-| `GET /alarmas/pendientes` | Lo que hay que atender, la más reciente primero. `peor` trae aparte la más grave |
+| `GET /alarmas/pendientes` | Lo que hay que atender, la más reciente primero: todas las que están sin reconocer. `peor` trae aparte la más grave |
 | `GET /alarmas/historico` | Todo, con filtros |
 | `GET /alarmas/estado` | Diagnóstico del motor |
 | `POST /alarmas/{id}/reconocer` | Darse por enterado — `Usuarios`. Si la alarma tiene tag de reset manda antes el pulso al PLC: `403` si la categoría no permite escribir, `409` si el reset no se pudo mandar (y la alarma sigue pendiente). La respuesta trae `reset: {tag, pulso_ms}` |
@@ -319,7 +319,9 @@ Al guardar en el editor se llama a `POST /alarmas/recargar`, así que un cambio 
 
 `/pendientes` y `/historico` devuelven en cada evento `alarma_def_id` (el número de la alarma) y `usuario` (el **nombre** de quien la reconoció, además de su `usuario_id`).
 
-Por WebSocket llegan `alarma.activada`, `alarma.normalizada` y `alarma.reconocida`, con el evento **completo** — no un «algo cambió, vuelve a preguntar». Con veinte alarmas saltando a la vez y veinte clientes, eso serían cuatrocientas consultas contra la base en un segundo.
+`/pendientes` devuelve además `total` (cuántas hay sin reconocer en la base), `por_severidad` y `peor`, los tres calculados sobre **todas** las pendientes. La lista lleva como mucho las 5000 más recientes (o las que diga `?limite=`); si hay más, `truncado` es `true` y faltan las más antiguas, pero `total`, `por_severidad` y `peor` las siguen contando. Con `?limite=1` se obtiene el número sin traer la lista, que es lo que hace la tarjeta de Alarmas del menú.
+
+Por WebSocket llegan `alarma.activada`, `alarma.normalizada` y `alarma.reconocida`, con el evento **completo** — no un «algo cambió, vuelve a preguntar». Con veinte alarmas saltando a la vez y veinte clientes, eso serían cuatrocientas consultas contra la base en un segundo. La excepción es «reconocer todas»: manda **un** `alarma.reconocida` al terminar, con `todas: true` y `cuantas`, en vez de uno por alarma.
 
 ---
 

@@ -70,10 +70,20 @@ export interface EventoAlarma {
 export interface Pendientes {
   /** La más reciente primero (desde la 1.6.3; antes, la más grave primero). */
   alarmas: EventoAlarma[];
+  /**
+   * Cuántas hay SIN RECONOCER en la base. No es `alarmas.length`: si la
+   * lista viene recortada (`truncado`, o porque se pidió con `limite`),
+   * este sigue siendo el número de verdad. Es el que va en los contadores.
+   */
   total: number;
-  /** Cuántas hay de cada severidad. Lo calcula el backend. */
+  /**
+   * `true` si hay más pendientes de las que trae `alarmas` (faltan las más
+   * antiguas). Solo pasa con miles sin reconocer; la vista lo avisa.
+   */
+  truncado: boolean;
+  /** Cuántas hay de cada severidad, sobre TODAS. Lo calcula el backend. */
   por_severidad: Record<string, number>;
-  /** La más grave y más antigua. `null` si no hay nada pendiente. */
+  /** La más grave y más antigua de TODAS. `null` si no hay nada pendiente. */
   peor: EventoAlarma | null;
 }
 
@@ -326,13 +336,68 @@ export function laMasGrave(alarmas: EventoAlarma[]): EventoAlarma | null {
   return peor;
 }
 
-export async function fetchPendientes(limite = 200): Promise<Pendientes> {
-  const d = await fetchAuth(`/alarmas/pendientes?limite=${limite}`);
+/**
+ * Las alarmas sin reconocer. Sin `limite` vienen TODAS, por antiguas que
+ * sean (el servidor pone un tope de cordura de varios miles y lo dice en
+ * `truncado`). Con `limite`, solo las N más recientes — `total`,
+ * `por_severidad` y `peor` siguen siendo sobre todas, así que quien solo
+ * quiere el número (la tarjeta del menú) pide `limite = 1`.
+ *
+ * Hasta la 1.6.3 aquí se pedían «200» y el servidor miraba los últimos 200
+ * EVENTOS, reconocidos o no: una pendiente con 200 eventos más nuevos encima
+ * no salía ni se contaba.
+ */
+export async function fetchPendientes(limite?: number): Promise<Pendientes> {
+  const d = await fetchAuth(
+    limite ? `/alarmas/pendientes?limite=${limite}` : '/alarmas/pendientes'
+  );
+  const alarmas: EventoAlarma[] = d.alarmas ?? [];
   return {
-    alarmas: d.alarmas ?? [],
-    total: d.total ?? 0,
+    alarmas,
+    total: Number(d.total ?? alarmas.length),
+    truncado: !!d.truncado,
     por_severidad: d.por_severidad ?? {},
     peor: d.peor ?? null,
+  };
+}
+
+/**
+ * Envuelve una recarga para que nunca haya DOS a la vez.
+ *
+ * Cada evento de alarma que llega por el WebSocket hace que la vista vuelva
+ * a pedir la lista. Con una ráfaga de veinte eran veinte peticiones
+ * solapadas — y la que contestaba la última, que podía ser una de las
+ * primeras en salir, era la que se quedaba en pantalla. Ahora que la lista
+ * puede traer miles de filas, además pesan.
+ *
+ * Con esto: si llega un aviso mientras hay una recarga en marcha, se apunta
+ * y, al terminar esa, se hace UNA más (no una por aviso). Lo que queda en
+ * pantalla es siempre lo último que se pidió. Quien espera el resultado
+ * (`await recargar()`) recibe datos pedidos después de su llamada.
+ */
+export function unaCadaVez(tarea: () => Promise<void>): () => Promise<void> {
+  let enCurso: Promise<void> | null = null;
+  let otraVez = false;
+  return () => {
+    if (enCurso) {
+      otraVez = true;
+      return enCurso;
+    }
+    const esta = (async () => {
+      do {
+        otraVez = false;
+        await tarea();
+      } while (otraVez);
+    })();
+    enCurso = esta;
+    // Se suelta al acabar, bien o mal, y DESPUÉS de haberla apuntado: si se
+    // soltara dentro de la propia tarea y esta fallara antes de su primer
+    // `await`, quedaría apuntada para siempre y no se recargaría nunca más.
+    const soltar = () => {
+      if (enCurso === esta) enCurso = null;
+    };
+    esta.then(soltar, soltar);
+    return esta;
   };
 }
 

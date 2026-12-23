@@ -108,6 +108,7 @@ import {
   soloFecha,
   soloHora,
   tonoSeveridad,
+  unaCadaVez,
   CLASE_DE_SEVERIDAD,
   type EventoAlarma,
   type Pendientes,
@@ -280,12 +281,14 @@ function usePendientes(): {
   const [datos, setDatos] = useState<Pendientes | null>(null);
   const [estado, setEstado] = useState<Estado>('cargando');
 
-  const refrescar = useCallback(async () => {
+  const refrescarAhora = useCallback(async () => {
     try {
-      // 200 = el tope del endpoint. Se filtra aquí, así que hay que traer
-      // todo lo pendiente: un widget que solo quiere las de "Envasado" no
-      // puede saber cuántas del principio de la lista son de otra área.
-      setDatos(await fetchPendientes(200));
+      // Sin tope: TODAS las pendientes. Se filtra aquí, así que hay que
+      // traer todo: un widget que solo quiere las de "Envasado" no puede
+      // saber cuántas del principio de la lista son de otra área. (Hasta la
+      // 1.6.3 se pedían «200», que eran los últimos 200 eventos: una
+      // pendiente más antigua ni salía ni contaba, tampoco para la campana.)
+      setDatos(await fetchPendientes());
       setEstado('ok');
     } catch {
       // No se enseña el motivo dentro del widget: el HMI es del operador, y
@@ -294,6 +297,10 @@ function usePendientes(): {
       setEstado('error');
     }
   }, []);
+
+  // Una recarga cada vez: con una ráfaga de alarmas, cada aviso pedía la
+  // lista y se quedaba la respuesta que llegara la última.
+  const refrescar = useMemo(() => unaCadaVez(refrescarAhora), [refrescarAhora]);
 
   useEffect(() => {
     void refrescar();
@@ -360,9 +367,21 @@ function WidgetAlarmas({ widget, interactivo }: RenderCtx) {
   // La lista llega por fecha (la más reciente primero), así que la peor ya
   // no es la primera: se busca. El color de la campana, el del contador y la
   // línea del resumen salen de ella.
-  const peor = laMasGrave(filtradas);
+  //
+  // Sin ningún filtro, el número y la peor son los del SERVIDOR, que los
+  // calcula sobre todas las pendientes aunque sean tantas (miles) que la
+  // lista llegue recortada. Con filtro se cuentan aquí, sobre la lista.
+  const sinFiltro =
+    cfg.severidadMaxima >= 5 && !cfg.area.trim() && !cfg.tag.trim();
+  const cuantas =
+    sinFiltro && datos
+      ? Math.max(datos.total, filtradas.length)
+      : filtradas.length;
+  const peor =
+    (sinFiltro && filtradas.length > 0 ? datos?.peor : null) ??
+    laMasGrave(filtradas);
   const visibles = filtradas.slice(0, cfg.maximo);
-  const ocultas = filtradas.length - visibles.length;
+  const ocultas = cuantas - visibles.length;
 
   // Tabla o dos líneas, según quepa. Se decide con el ancho de DISEÑO del
   // widget, que es el que manda en el lienzo: la pantalla entera se escala
@@ -432,7 +451,7 @@ function WidgetAlarmas({ widget, interactivo }: RenderCtx) {
             {conTitulo ? cfg.titulo : ''}
           </span>
           {estado === 'ok' && (
-            <Contador n={filtradas.length} severidad={peor?.severidad ?? 5} />
+            <Contador n={cuantas} severidad={peor?.severidad ?? 5} />
           )}
           {cfg.verTodas && (
             <BotonVerTodas
@@ -461,7 +480,7 @@ function WidgetAlarmas({ widget, interactivo }: RenderCtx) {
         </Centro>
       ) : cfg.modo === 'resumen' ? (
         <Resumen
-          total={filtradas.length}
+          total={cuantas}
           peor={peor!}
           alto={widget.height}
           hora={cfg.hora}
