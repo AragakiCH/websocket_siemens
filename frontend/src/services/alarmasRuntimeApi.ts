@@ -68,6 +68,7 @@ export interface EventoAlarma {
 }
 
 export interface Pendientes {
+  /** La más reciente primero (desde la 1.6.3; antes, la más grave primero). */
   alarmas: EventoAlarma[];
   total: number;
   /** Cuántas hay de cada severidad. Lo calcula el backend. */
@@ -296,6 +297,34 @@ export function partesTag(tag: string | null): { plc: string; tag: string } {
 }
 
 // ─── Lectura ─────────────────────────────────────────────────────
+
+/**
+ * La peor de una lista de pendientes: la más grave (1 = Critical) y, a igual
+ * gravedad, la que lleva más tiempo esperando.
+ *
+ * Hace falta porque la lista llega POR FECHA, la más reciente primero, y la
+ * primera fila ya no es la más grave: quien resume «cuántas hay y cuál es la
+ * peor» (el contador del widget, su color) tiene que buscarla. Va aquí y no
+ * en el widget para que todos entiendan «la peor» igual que el servidor
+ * (`mas_grave` en alarm_engine.py).
+ */
+export function laMasGrave(alarmas: EventoAlarma[]): EventoAlarma | null {
+  const instante = (a: EventoAlarma) => {
+    const t = Date.parse(a.ts_activacion);
+    return Number.isFinite(t) ? t : 0;
+  };
+  let peor: EventoAlarma | null = null;
+  for (const a of alarmas) {
+    if (
+      peor === null ||
+      a.severidad < peor.severidad ||
+      (a.severidad === peor.severidad && instante(a) < instante(peor))
+    ) {
+      peor = a;
+    }
+  }
+  return peor;
+}
 
 export async function fetchPendientes(limite = 200): Promise<Pendientes> {
   const d = await fetchAuth(`/alarmas/pendientes?limite=${limite}`);

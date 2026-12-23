@@ -99,6 +99,7 @@ import {
   colorBarra,
   colorSimbolo,
   fetchPendientes,
+  laMasGrave,
   haceCuanto,
   motivoDeRechazo,
   nombreUsuario,
@@ -356,7 +357,10 @@ function WidgetAlarmas({ widget, interactivo }: RenderCtx) {
   const tamTexto = pTexto.fontSize ?? 12;
   const tamTitulo = pTitulo.fontSize ?? Math.round(tamTexto * 1.1);
 
-  const peor = filtradas[0] ?? null;
+  // La lista llega por fecha (la más reciente primero), así que la peor ya
+  // no es la primera: se busca. El color de la campana, el del contador y la
+  // línea del resumen salen de ella.
+  const peor = laMasGrave(filtradas);
   const visibles = filtradas.slice(0, cfg.maximo);
   const ocultas = filtradas.length - visibles.length;
 

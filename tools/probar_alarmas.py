@@ -36,6 +36,9 @@ Y lo que se añadió con las observaciones de planta sobre las alarmas:
  11. RESET.          Reconocer una alarma con tag de reset manda un pulso al
                      PLC (1 y luego 0), una vez por tag; y si el reset no se
                      puede mandar, la alarma NO se reconoce.
+ 12. ORDEN.          En pendientes sale primero la más reciente, como en el
+                     histórico. (Hasta la 1.6.2 salía arriba la más antigua
+                     de cada gravedad: en planta, la lista entera al revés.)
 
 POR QUÉ NO LEVANTA UVICORN
 --------------------------
@@ -81,6 +84,9 @@ from app.config.settings import get_settings          # noqa: E402
 from app.core.alarm_engine import (                   # noqa: E402
     ErrorReconocimiento,
     MotorAlarmas,
+    _instante,
+    mas_grave,
+    ordenar_pendientes,
 )
 from app.core.crud_manager import CrudManager, ErrorCrud   # noqa: E402
 from app.core.db_manager import DbManager             # noqa: E402
@@ -245,8 +251,14 @@ async def main() -> int:
     ck("la que se normalizó sola SIGUE pendiente",
        temp["id"] in ids,
        "si falla, el turno siguiente no se entera de que hubo un problema")
-    ck("la más grave va primero",
-       bool(pend) and pend[0]["severidad"] == 1, str(pend[0]["severidad"]) if pend else "-")
+    # Las tres pendientes llevan la misma hora de PLC (la de `valor()`), así
+    # que manda el orden en que saltaron: la de temperatura fue la última.
+    ck("la última en saltar va primero, aunque haya otra más grave",
+       bool(pend) and pend[0]["id"] == temp["id"],
+       str([(f["id"], f["severidad"]) for f in pend]))
+    peor = mas_grave(pend)
+    ck("la más grave se sigue sabiendo cuál es, aunque no vaya arriba",
+       bool(peor) and peor["severidad"] == 1, str(peor["severidad"]) if peor else "-")
 
     await motor.reconocer(int(temp["id"]), usuario_id=None)
     pend2 = await motor.pendientes()
@@ -763,6 +775,83 @@ async def main() -> int:
     await asyncio.sleep(0.1)
     ck("con pulso 0 se escribe el 1 y no se devuelve a 0",
        plc.de(RESET_L4) == [True], str(plc.de(RESET_L4)))
+
+    # ── 12 · ORDEN DE LAS PENDIENTES ──────────────────────────────
+    # Lo que se vio en planta con la 1.6.2: la lista de pendientes salía con
+    # la alarma más antigua en la primera fila y las recién saltadas al
+    # fondo. Tiene que ser al revés, como el histórico.
+    print("\n--- Pendientes: la más reciente primero ---")
+
+    async def saltar(nombre, clase, tag, cuando):
+        rid = await nueva_regla(nombre=nombre, texto=nombre, clase=clase, tag=tag)
+        await motor2.recargar()
+        plc_, tag_ = tag.split("|")
+        motor2.on_mensaje({"type": "tag_update", "plc": plc_, "tag": tag_,
+                           "value": True, "source_ts": cuando})
+        await esperar_volcado(motor2)
+        return int(motor2.reglas[rid].evento_id)
+
+    # Llegan DESORDENADAS a propósito (la del día 9 entra la última), con y
+    # sin fracción de segundo, y con una Critical vieja y una Warning nueva.
+    ev_10 = await saltar("Orden · día 10", "Error", "PLC_1|DB1.o10",
+                         "2026-09-10T08:00:00+00:00")
+    ev_08 = await saltar("Orden · día 8, crítica", "Critical", "PLC_1|DB1.o08",
+                         "2026-09-08T08:00:00.500000+00:00")
+    ev_11 = await saltar("Orden · día 11, aviso", "Warning", "PLC_1|DB1.o11",
+                         "2026-09-11T08:00:00.250000+00:00")
+    ev_11b = await saltar("Orden · día 11, un cuarto de segundo antes", "Error",
+                          "PLC_1|DB1.o11b", "2026-09-11T08:00:00+00:00")
+    ev_09 = await saltar("Orden · día 9", "Error", "PLC_1|DB1.o09",
+                         "2026-09-09T08:00:00+00:00")
+    mias = [ev_11, ev_11b, ev_10, ev_09, ev_08]
+
+    pend_o = await motor2.pendientes()
+    orden_mias = [f["id"] for f in pend_o if f["id"] in mias]
+    ck("las cinco salen de la más reciente a la más antigua",
+       orden_mias == mias, f"esperado {mias}, salió {orden_mias}")
+    ck("la primera fila es la que saltó la última",
+       bool(pend_o) and pend_o[0]["id"] == ev_11,
+       str(pend_o[0]["id"]) if pend_o else "-")
+    instantes = [_instante(f["ts_activacion"]) for f in pend_o]
+    ck("ninguna fila de la lista es más reciente que la que tiene encima",
+       all(a >= b for a, b in zip(instantes, instantes[1:])),
+       str([f["ts_activacion"] for f in pend_o][:8]))
+    ck("la crítica antigua NO se cuela delante de las recientes",
+       orden_mias[-1:] == [ev_08], str(orden_mias))
+    peor_m = mas_grave([f for f in pend_o if f["id"] in mias])
+    ck("...pero sigue siendo «la peor» para el resumen",
+       bool(peor_m) and peor_m["id"] == ev_08, str(peor_m["id"]) if peor_m else "-")
+
+    hist = (await crud.listar("alarmas", db_id="test", orden="ts_activacion",
+                              descendente=True, limite=200))["filas"]
+    orden_hist = [f["id"] for f in hist if f["id"] in mias]
+    ck("el histórico las da en el mismo orden",
+       orden_hist == mias, f"esperado {mias}, salió {orden_hist}")
+
+    # Las mismas marcas escritas de las maneras en que las devuelve cada
+    # motor de base (con «Z», con espacio, sin fracción): comparadas como
+    # texto se desordenan; como instantes, no.
+    sueltas = [
+        {"id": 1, "severidad": 2, "ts_activacion": "2026-12-20T08:00:00+00:00"},
+        {"id": 2, "severidad": 1, "ts_activacion": "2026-12-21T08:00:00.250000+00:00"},
+        {"id": 3, "severidad": 2, "ts_activacion": "2026-12-23T10:59:07+00:00"},
+        {"id": 4, "severidad": 2, "ts_activacion": "2026-12-23T10:59:07.250000+00:00"},
+        {"id": 5, "severidad": 3, "ts_activacion": "2026-12-23 10:59:07.250"},
+        {"id": 6, "severidad": 1, "ts_activacion": "2026-12-22T08:00:00Z"},
+        {"id": 7, "severidad": None, "ts_activacion": None},
+    ]
+    ck("ordena igual venga la fecha como venga",
+       [f["id"] for f in ordenar_pendientes(sueltas)] == [5, 4, 3, 6, 2, 1, 7],
+       str([f["id"] for f in ordenar_pendientes(sueltas)]))
+    ck("a igual gravedad, la peor es la que lleva más tiempo esperando",
+       mas_grave(sueltas)["id"] == 2, str(mas_grave(sueltas)["id"]))
+    ck("sin pendientes no hay peor", mas_grave([]) is None)
+
+    # Se reconocen para no dejar nada colgando al apagado de más abajo.
+    for ev in mias:
+        await motor2.reconocer(ev, usuario="ana")
+    ck("reconocidas, salen de la lista",
+       not [f for f in await motor2.pendientes() if f["id"] in mias])
 
     # Apagar a mitad de un pulso: no se queda a 1.
     motor2.pulso_reset_ms = 5000

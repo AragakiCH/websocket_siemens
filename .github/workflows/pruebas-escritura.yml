@@ -7,6 +7,9 @@
 # volverlo a habilitar, y variables nuevas del PLC que no aparecían. El
 # detalle está en la cabecera de tools/probar_escritura_al_dia.py.
 #
+# Desde la 1.6.3 corre además tools/probar_alarmas.py (el motor de alarmas
+# y el orden de la lista de pendientes).
+#
 # Se lanza al subir a Claude-op un cambio del servidor, de la vista o de las
 # herramientas, y a mano desde la pestaña Actions. No publica nada.
 
@@ -50,6 +53,14 @@ jobs:
 
       - name: Escritura y variables al día
         run: python tools/probar_escritura_al_dia.py
+
+      # El motor de alarmas contra una SQLite de verdad, sin PLC. Incluye el
+      # orden de las pendientes (la más reciente primero), que en la 1.6.2
+      # salía al revés. Corre aunque falle el paso anterior: son cosas
+      # distintas y conviene ver las dos.
+      - name: Alarmas (motor y orden de las pendientes)
+        if: always()
+        run: python tools/probar_alarmas.py
 
   vista:
     name: Vista (tipos y construcción)

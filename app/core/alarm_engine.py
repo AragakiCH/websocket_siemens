@@ -180,6 +180,78 @@ def _ahora() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _instante(ts: Any) -> float:
+    """
+    Una marca de tiempo de la tabla `alarmas`, como número para ORDENAR.
+
+    No se ordena por el texto: la misma columna vuelve como
+    `2026-12-23T10:59:07+00:00` o como `2026-12-23T10:59:07.250000+00:00`
+    según tenga o no fracción de segundo (y con espacio en vez de `T` en
+    algún motor), y comparar eso letra a letra acierta solo a veces. Lo que
+    no se puede leer vale 0 y se queda al final de la lista.
+    """
+    if isinstance(ts, datetime):
+        dt = ts
+    else:
+        texto = str(ts or "").strip()
+        if not texto:
+            return 0.0
+        if texto.endswith(("Z", "z")):
+            texto = texto[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(texto)
+        except ValueError:
+            return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _numero(valor: Any, si_falta: int) -> int:
+    try:
+        return int(valor)
+    except (TypeError, ValueError):
+        return si_falta
+
+
+def ordenar_pendientes(filas: List[dict]) -> List[dict]:
+    """
+    Las pendientes en el orden en que se enseñan: LA MÁS RECIENTE PRIMERO.
+
+    Hasta la 1.6.2 iban por gravedad y, dentro de cada una, la más antigua
+    arriba. En planta casi todas las alarmas son de la misma clase, así que
+    lo que se veía era la lista entera al revés: la de hace tres días en la
+    primera fila y la que acababa de saltar al fondo, fuera de la pantalla.
+    Se pidió como en el histórico: lo último que pasó, arriba.
+
+    La gravedad no se pierde: cada fila lleva su clase y su color, y la peor
+    sigue saliendo aparte (`mas_grave`). Dos alarmas del mismo instante
+    —varias saltan con la misma lectura del PLC— se desempatan por el id del
+    evento, para que no bailen de sitio entre una recarga y la siguiente.
+    """
+    return sorted(
+        filas,
+        key=lambda f: (_instante(f.get("ts_activacion")), _numero(f.get("id"), 0)),
+        reverse=True,
+    )
+
+
+def mas_grave(filas: List[dict]) -> Optional[dict]:
+    """
+    La peor de las pendientes: la más grave y, a igual gravedad, la que lleva
+    más tiempo esperando. Es la que resume la situación en una sola línea, y
+    ya no se puede tomar la primera de la lista porque la lista va por fecha.
+    """
+    if not filas:
+        return None
+    return min(
+        filas,
+        key=lambda f: (_numero(f.get("severidad"), 9) or 9,
+                       _instante(f.get("ts_activacion")),
+                       _numero(f.get("id"), 0)),
+    )
+
+
 # ====================================================================== #
 # Una regla en memoria
 # ====================================================================== #
@@ -921,7 +993,8 @@ class MotorAlarmas:
     # ------------------------------------------------------------------ #
     async def pendientes(self, limite: int = 200) -> List[dict]:
         """
-        Lo que el operador tiene que ver: sin reconocer, lo más grave primero.
+        Lo que el operador tiene que ver: sin reconocer, la más reciente
+        primero (ver `ordenar_pendientes`).
 
         Es una consulta a la BASE y no al estado en memoria, y la diferencia
         es la que hace que esto funcione: en memoria solo están las alarmas
@@ -935,9 +1008,7 @@ class MotorAlarmas:
         )
         filas = [f for f in datos.get("filas", [])
                  if not f.get("ts_reconocimiento")]
-        filas.sort(key=lambda f: (int(f.get("severidad") or 9),
-                                  str(f.get("ts_activacion") or "")))
-        return filas
+        return ordenar_pendientes(filas)
 
     # ------------------------------------------------------------------ #
     # Reset al reconocer

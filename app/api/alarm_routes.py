@@ -72,7 +72,7 @@ from app.api.auth_routes import (
     usuario_de,
 )
 from app.api.escritura_routes import PERMISO_OPERAR
-from app.core.alarm_engine import ErrorReconocimiento
+from app.core.alarm_engine import ErrorReconocimiento, mas_grave
 from app.core.auth_manager import Sesion
 from app.core.crud_manager import ErrorCrud, ErrorPapelera
 from app.db.sql_driver import _nombre_seguro
@@ -226,15 +226,16 @@ async def _con_usuario(request: Request, db_id: Optional[str],
 # ====================================================================== #
 @router.get(
     "/pendientes",
-    summary="Alarmas sin reconocer, la más grave primero",
+    summary="Alarmas sin reconocer, la más reciente primero",
     description="Lo que debe ver el operador ahora mismo.\n\n"
                 "**Pendiente = sin reconocer**, no 'sigue activa'. Una alarma "
                 "que se normalizó sola sigue apareciendo hasta que alguien la "
                 "reconozca: si desapareciera, el turno siguiente no sabría "
                 "que hubo un problema.\n\n"
-                "El orden es por severidad (1 = Critical) y, dentro de cada "
-                "una, por antigüedad: lo más grave arriba, y a igual "
-                "gravedad, lo que lleva más tiempo esperando.",
+                "El orden es por fecha de activación, **la más reciente "
+                "primero**, igual que el histórico. `peor` es aparte: la más "
+                "grave (1 = Critical) y, a igual gravedad, la que lleva más "
+                "tiempo esperando.",
 )
 async def pendientes(
     request: Request,
@@ -253,7 +254,8 @@ async def pendientes(
         # El resumen evita que la vista tenga que contar: a quien solo
         # avisa le basta saber cuántas hay y cuál es la peor.
         "por_severidad": _resumen(filas),
-        "peor": filas[0] if filas else None,
+        # No es `filas[0]`: la lista va por fecha, no por gravedad.
+        "peor": mas_grave(filas),
     }
 
 

@@ -206,7 +206,7 @@ Lo mismo existe como página, en `/alarmas`, para llegar desde el menú principa
 
 Dos pestañas:
 
-- **Pendientes** — la lista de trabajo, la más grave primero.
+- **Pendientes** — la lista de trabajo, la más reciente primero (desde la 1.6.3; antes iba por gravedad y, dentro de cada una, la más antigua arriba). La clase y el color de cada fila siguen diciendo cuál es grave.
 - **Histórico** — todo, con filtros por clase y estado.
 
 Las dos con las mismas columnas:
@@ -308,7 +308,7 @@ Al guardar en el editor se llama a `POST /alarmas/recargar`, así que un cambio 
 
 | | |
 |---|---|
-| `GET /alarmas/pendientes` | Lo que hay que atender, la más grave primero |
+| `GET /alarmas/pendientes` | Lo que hay que atender, la más reciente primero. `peor` trae aparte la más grave |
 | `GET /alarmas/historico` | Todo, con filtros |
 | `GET /alarmas/estado` | Diagnóstico del motor |
 | `POST /alarmas/{id}/reconocer` | Darse por enterado — `Usuarios`. Si la alarma tiene tag de reset manda antes el pulso al PLC: `403` si la categoría no permite escribir, `409` si el reset no se pudo mandar (y la alarma sigue pendiente). La respuesta trae `reset: {tag, pulso_ms}` |
