@@ -261,7 +261,7 @@ Por eso el filtro es `ts_reconocimiento IS NULL` y no `estado != 'normalizada'`.
 python tools/probar_alarmas.py
 ```
 
-90 comprobaciones contra una SQLite real: flancos, banda muerta, pendientes, reinicio sin duplicar y recarga sin cerrar en falso; cambiar la condición campo a campo, `Bit inactivo`, la papelera (eliminar, restaurar, una base antigua sin la columna), silenciar con la alarma activa y el nombre de quien reconoce; y el **reset al reconocer** contra un PLC de mentira (el pulso sube y baja, un pulso por tag en «reconocer todas», sin permiso o sin PLC la alarma se queda pendiente, reconocer dos veces no repite el pulso). No toca tu configuración.
+Más de cien comprobaciones contra una SQLite real: flancos, banda muerta, pendientes y su orden (la más reciente primero), reinicio sin duplicar y recarga sin cerrar en falso; cambiar la condición campo a campo, `Bit inactivo`, la papelera (eliminar, restaurar, una base antigua sin la columna), silenciar con la alarma activa y el nombre de quien reconoce; y el **reset al reconocer** contra un PLC de mentira (el pulso sube y baja, un pulso por tag en «reconocer todas», sin permiso o sin PLC la alarma se queda pendiente, reconocer dos veces no repite el pulso). No toca tu configuración.
 
 ### Con PLC
 

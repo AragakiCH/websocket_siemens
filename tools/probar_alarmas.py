@@ -782,45 +782,42 @@ async def main() -> int:
     # fondo. Tiene que ser al revés, como el histórico.
     print("\n--- Pendientes: la más reciente primero ---")
 
-    async def saltar(nombre, clase, tag, cuando):
+    async def saltar(nombre, clase, tag):
         rid = await nueva_regla(nombre=nombre, texto=nombre, clase=clase, tag=tag)
         await motor2.recargar()
-        plc_, tag_ = tag.split("|")
-        motor2.on_mensaje({"type": "tag_update", "plc": plc_, "tag": tag_,
-                           "value": True, "source_ts": cuando})
+        motor2.on_mensaje(valor(*tag.split("|"), True))
         await esperar_volcado(motor2)
+        # La hora de activación la pone el servidor al guardar el evento:
+        # una pausa mínima para que cada una tenga la suya.
+        await asyncio.sleep(0.02)
         return int(motor2.reglas[rid].evento_id)
 
-    # Llegan DESORDENADAS a propósito (la del día 9 entra la última), con y
-    # sin fracción de segundo, y con una Critical vieja y una Warning nueva.
-    ev_10 = await saltar("Orden · día 10", "Error", "PLC_1|DB1.o10",
-                         "2026-09-10T08:00:00+00:00")
-    ev_08 = await saltar("Orden · día 8, crítica", "Critical", "PLC_1|DB1.o08",
-                         "2026-09-08T08:00:00.500000+00:00")
-    ev_11 = await saltar("Orden · día 11, aviso", "Warning", "PLC_1|DB1.o11",
-                         "2026-09-11T08:00:00.250000+00:00")
-    ev_11b = await saltar("Orden · día 11, un cuarto de segundo antes", "Error",
-                          "PLC_1|DB1.o11b", "2026-09-11T08:00:00+00:00")
-    ev_09 = await saltar("Orden · día 9", "Error", "PLC_1|DB1.o09",
-                         "2026-09-09T08:00:00+00:00")
-    mias = [ev_11, ev_11b, ev_10, ev_09, ev_08]
+    # Saltan en este orden, con la más grave la PRIMERA (la más antigua) y
+    # un aviso entre dos errores: con el orden de antes saldría arriba la
+    # crítica vieja y el resto de antigua a reciente.
+    ev_1 = await saltar("Orden · primera, crítica", "Critical", "PLC_1|DB1.o1")
+    ev_2 = await saltar("Orden · segunda", "Error", "PLC_1|DB1.o2")
+    ev_3 = await saltar("Orden · tercera, aviso", "Warning", "PLC_1|DB1.o3")
+    ev_4 = await saltar("Orden · cuarta", "Error", "PLC_1|DB1.o4")
+    ev_5 = await saltar("Orden · quinta, la última", "Error", "PLC_1|DB1.o5")
+    mias = [ev_5, ev_4, ev_3, ev_2, ev_1]
 
     pend_o = await motor2.pendientes()
     orden_mias = [f["id"] for f in pend_o if f["id"] in mias]
     ck("las cinco salen de la más reciente a la más antigua",
        orden_mias == mias, f"esperado {mias}, salió {orden_mias}")
     ck("la primera fila es la que saltó la última",
-       bool(pend_o) and pend_o[0]["id"] == ev_11,
+       bool(pend_o) and pend_o[0]["id"] == ev_5,
        str(pend_o[0]["id"]) if pend_o else "-")
     instantes = [_instante(f["ts_activacion"]) for f in pend_o]
     ck("ninguna fila de la lista es más reciente que la que tiene encima",
        all(a >= b for a, b in zip(instantes, instantes[1:])),
        str([f["ts_activacion"] for f in pend_o][:8]))
     ck("la crítica antigua NO se cuela delante de las recientes",
-       orden_mias[-1:] == [ev_08], str(orden_mias))
+       orden_mias[-1:] == [ev_1], str(orden_mias))
     peor_m = mas_grave([f for f in pend_o if f["id"] in mias])
     ck("...pero sigue siendo «la peor» para el resumen",
-       bool(peor_m) and peor_m["id"] == ev_08, str(peor_m["id"]) if peor_m else "-")
+       bool(peor_m) and peor_m["id"] == ev_1, str(peor_m["id"]) if peor_m else "-")
 
     hist = (await crud.listar("alarmas", db_id="test", orden="ts_activacion",
                               descendente=True, limite=200))["filas"]
@@ -828,8 +825,8 @@ async def main() -> int:
     ck("el histórico las da en el mismo orden",
        orden_hist == mias, f"esperado {mias}, salió {orden_hist}")
 
-    # Las mismas marcas escritas de las maneras en que las devuelve cada
-    # motor de base (con «Z», con espacio, sin fracción): comparadas como
+    # Marcas escritas de las maneras en que las devuelve cada motor de base
+    # (con «Z», con espacio, sin fracción, en otra zona): comparadas como
     # texto se desordenan; como instantes, no.
     sueltas = [
         {"id": 1, "severidad": 2, "ts_activacion": "2026-12-20T08:00:00+00:00"},
@@ -839,9 +836,12 @@ async def main() -> int:
         {"id": 5, "severidad": 3, "ts_activacion": "2026-12-23 10:59:07.250"},
         {"id": 6, "severidad": 1, "ts_activacion": "2026-12-22T08:00:00Z"},
         {"id": 7, "severidad": None, "ts_activacion": None},
+        # Como la guarda SQLite, en la hora del almacén: las 11:00 en Lima
+        # son las 16:00 UTC, más tarde que todas las de arriba.
+        {"id": 8, "severidad": 2, "ts_activacion": "2026-12-23 11:00:00.489-05:00"},
     ]
     ck("ordena igual venga la fecha como venga",
-       [f["id"] for f in ordenar_pendientes(sueltas)] == [5, 4, 3, 6, 2, 1, 7],
+       [f["id"] for f in ordenar_pendientes(sueltas)] == [8, 5, 4, 3, 6, 2, 1, 7],
        str([f["id"] for f in ordenar_pendientes(sueltas)]))
     ck("a igual gravedad, la peor es la que lleva más tiempo esperando",
        mas_grave(sueltas)["id"] == 2, str(mas_grave(sueltas)["id"]))
