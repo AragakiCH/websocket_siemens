@@ -1855,7 +1855,7 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
    * «no haría nada» en el eje. Con mín/máx fijos en el diseño, mandan ellos.
    */
   const alternarOculta = (serieId: string) => {
-    const sig = new Set(ocultasGuardadas);
+    const sig = new Set<string>(ocultasGuardadas);
     if (sig.has(serieId)) sig.delete(serieId);
     else sig.add(serieId);
     // Fuera los ids de series que ya no existen (se borraron en el diseño).
@@ -1944,9 +1944,9 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
 
     let mejor: { k: number; y: number; d: number } | null = null;
     const candidatos: { k: number; y: number; d: number }[] = [];
-    dibujables.forEach((d, k) => {
+    dibujables.forEach((dib, k) => {
       // Una variable oculta con el ojo no se ve: tampoco atrae la etiqueta.
-      if (ocultas.has(d.s.id)) return;
+      if (ocultas.has(dib.s.id)) return;
       const col = u.data[k + 1] as unknown as (number | null)[] | undefined;
       if (!col) return;
       let mn = Infinity;
