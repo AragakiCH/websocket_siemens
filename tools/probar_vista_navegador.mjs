@@ -294,8 +294,11 @@ const PULSAR_OJO_GRANDE = `(() => {
   return true;
 })()`;
 
-/** Dos variables del PLC que se mueven, una de valores mucho mayores. */
-async function parejaParaElOjo(plc) {
+/**
+ * Una variable del PLC que se mueve de verdad entre 0 y 100 (una corriente:
+ * un valor al azar cada medio segundo), para que su línea tenga altura.
+ */
+async function variableQueSeMueve(plc) {
   const leer = async () => {
     const [, d] = await api('GET', `/tags?plc=${encodeURIComponent(plc)}`);
     return new Map(((d && d.tags) || []).map((t) => [t.tag, t]));
@@ -303,26 +306,25 @@ async function parejaParaElOjo(plc) {
   const antes = await leer();
   await dormir(2600);
   const ahora = await leer();
-  const movidas = [...ahora.values()].filter((t) => {
+  return [...ahora.values()].find((t) => {
     const p = antes.get(t.tag);
-    return p && t.value !== null && t.value !== undefined && p.value !== t.value;
-  });
-  const grandes = movidas.filter((t) => t.type === 'Int16' && typeof t.value === 'number'
-    && t.value >= 800 && t.value < 29000);
-  const medianas = movidas.filter((t) => t.type === 'Float' && typeof t.value === 'number');
-  const bits = movidas.filter((t) => typeof t.value === 'boolean');
-  if (grandes.length && medianas.length) return [medianas[0], grandes[0]];
-  if (grandes.length && bits.length) return [bits[0], grandes[0]];
-  if (medianas.length && bits.length) return [bits[0], medianas[0]];
-  return null;
+    return p && t.type === 'Float' && typeof t.value === 'number'
+      && typeof p.value === 'number' && p.value !== t.value;
+  }) || null;
 }
 
 async function ojoDeTendencias(pagina, plc) {
-  const pareja = await parejaParaElOjo(plc);
-  if (!ck('hay dos variables que se mueven, una de valores mucho mayores que la otra',
-    !!pareja)) return;
-  const [pequena, grande] = pareja;
-  info(`pequeña: ${pequena.tag} (${pequena.value}) · grande: ${grande.tag} (${grande.value})`);
+  const pequena = await variableQueSeMueve(plc);
+  if (!ck('hay una variable del PLC que se mueve entre 0 y 100', !!pequena)) return;
+  // La «grande» es una variable interna fija en 5000: como el motor a
+  // -32768 de la foto de planta, deja a la otra aplastada contra el eje.
+  const GRANDE = 'prueba_ojo_grande';
+  const [si, ri] = await api('POST', '/internas', { nombre: GRANDE, tipo: 'double',
+    valor_inicial: 5000, retentiva: false, descripcion: 'Prueba del ojo de Tendencias' });
+  if (!ck('se crea una variable interna que vale 5000', si === 200 || si === 201 || si === 409,
+    `${si} ${JSON.stringify(ri).slice(0, 200)}`)) return;
+  const idGrande = `interno|${GRANDE}`;
+  info(`pequeña: ${pequena.tag} (${pequena.value}) · grande: ${idGrande} (5000)`);
 
   // La tendencia va a la primera pantalla del proyecto en marcha, que es la
   // que abre la Vista previa.
@@ -351,7 +353,7 @@ async function ojoDeTendencias(pagina, plc) {
       config: { ventanaSeg: 60, series: [
         { id: 'ojo_a', variableId: `${plc}|${pequena.tag}`, etiqueta: 'Pequeña',
           color: COLOR_PEQUENA, grosor: 2 },
-        { id: 'ojo_b', variableId: `${plc}|${grande.tag}`, etiqueta: 'Grande',
+        { id: 'ojo_b', variableId: idGrande, etiqueta: 'Grande',
           color: COLOR_GRANDE, grosor: 2 },
       ] },
     };
