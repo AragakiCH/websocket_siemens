@@ -385,9 +385,6 @@ async function pruebas() {
     ck(`«${boton}» termina en menos de 2 s (antes, un guardado por variable)`,
       !!hecho && ms < 2000, `${ms} ms · bloqueo más largo ${b.peor} ms`);
   }
-  const [, salud] = await api('GET', '/health');
-  const usoServidor = (((salud && salud.plcs) || [])[0] || {}).en_uso;
-  info(`el servidor cuenta ${usoServidor} variables en uso`);
   if (await pagina.ev(pulsar('Mostrar más'))) {
     await dormir(800);
     const mas = await pagina.ev(FILAS);

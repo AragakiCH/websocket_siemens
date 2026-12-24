@@ -17,7 +17,7 @@
 // La barrera de verdad sigue estando en el servidor: esto es comodidad, no
 // seguridad. Quien llame al endpoint a mano se topa con lo mismo.
 // =========================================================================
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { InspectorCtx } from '../custom/types';
 import {
   leerAccion,

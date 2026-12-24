@@ -20,8 +20,11 @@
 #
 #   gh api -X POST repos/AragakiCH/websocket_siemens/actions/workflows/pruebas-carga.yml/dispatches -f ref=Claude-op
 #
-# A mano se puede subir la carga: más variables, más vistas, más cierres.
-# No publica nada ni toca ninguna instalación.
+# A mano se puede subir la carga: más variables, más cambios por segundo,
+# más vistas, más cierres. Y se puede comparar con una versión anterior
+# (`version_anterior`: un commit o una etiqueta): las mismas pruebas corren
+# contra el servidor y la vista de ESA versión, para ver en números lo que
+# había antes de un arreglo. No publica nada ni toca ninguna instalación.
 
 name: Pruebas de carga (planta grande)
 
@@ -48,12 +51,18 @@ on:
       saltos:
         description: Saltos de pantalla seguidos en el navegador
         default: "40"
+      actividad:
+        description: Valores que el PLC cambia cada medio segundo
+        default: "400"
+      version_anterior:
+        description: Comparar con el servidor y la vista de otra versión (commit o etiqueta)
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: pruebas-carga-${{ github.ref }}
+  group: pruebas-carga-${{ github.ref }}-${{ inputs.version_anterior || 'actual' }}
   cancel-in-progress: true
 
 jobs:
@@ -63,6 +72,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Servidor de la versión anterior (solo para comparar)
+        if: inputs.version_anterior != ''
+        env:
+          ANTERIOR: ${{ inputs.version_anterior }}
+        run: git checkout "$ANTERIOR" -- app
 
       - uses: actions/setup-python@v5
         with:
@@ -80,6 +97,7 @@ jobs:
           --tags ${{ inputs.tags || '8319' }}
           --vistas ${{ inputs.vistas || '25' }}
           --ciclos ${{ inputs.ciclos || '3' }}
+          --actividad ${{ inputs.actividad || '400' }}
 
   navegador:
     name: La aplicación en un navegador, con el PLC mandando datos
@@ -87,6 +105,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Vista de la versión anterior (solo para comparar)
+        if: inputs.version_anterior != ''
+        env:
+          ANTERIOR: ${{ inputs.version_anterior }}
+        run: git checkout "$ANTERIOR" -- frontend/src
 
       - uses: actions/setup-python@v5
         with:
@@ -111,6 +137,7 @@ jobs:
         run: npm run build
 
       - name: Lógica de la vista hasta 50.000 variables
+        if: inputs.version_anterior == ''
         run: node tools/probar_vista_grande.mjs
 
       - name: Menús, buscadores, saltos y recargas en Chrome
@@ -119,9 +146,11 @@ jobs:
           node tools/probar_vista_navegador.mjs
           --tags ${{ inputs.tags || '8319' }}
           --saltos ${{ inputs.saltos || '40' }}
+          --actividad ${{ inputs.actividad || '400' }}
 
   driver:
     name: Driver OPC UA con CPUs grandes y difíciles
+    if: inputs.version_anterior == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

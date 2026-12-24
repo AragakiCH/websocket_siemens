@@ -342,8 +342,9 @@ def pruebas(a: argparse.Namespace) -> None:
     DB = "VARIABLES_LIBRES_MOTOR"
     VEL, ARM, CAM, BIT = (f"{DB}.velocidad  de motor in", f"{DB}.corriente armadura in",
                           f"{DB}.corriente campo in", f"{DB}.marcha/paro")
+    TEN = f"{DB}.tension de linea in"       # este va solo en el grupo por cambios
     nodo: Dict[str, str] = {}
-    for nombre in (VEL, ARM, CAM, BIT):
+    for nombre in (VEL, ARM, CAM, BIT, TEN):
         r = ctl("nuevo " + nombre)
         nodo[nombre] = r.get("node_id", "")
     ck("los tags con espacios en el nombre existen en el PLC",
@@ -433,9 +434,9 @@ def pruebas(a: argparse.Namespace) -> None:
     titulo("2 · Histórico: tags escritos distinto a como los publica el PLC")
     s, r = llamar("GET", "/tags?plc=" + urllib.parse.quote(plc), espera=120)
     cat = {t["tag"]: t for t in (r.get("tags") or [])} if s == 200 else {}
-    ck("el catálogo trae los cuatro tags tal como están en el PLC",
-       all(x in cat for x in (VEL, ARM, CAM, BIT)),
-       [x for x in (VEL, ARM, CAM, BIT) if x not in cat])
+    ck("el catálogo trae los cinco tags tal como están en el PLC",
+       all(x in cat for x in (VEL, ARM, CAM, BIT, TEN)),
+       [x for x in (VEL, ARM, CAM, BIT, TEN) if x not in cat])
     exacto = next((t for t in cat if t.endswith(".Velocidad")), "")
 
     mal_vel = f"{plc}|{DB}.velocidad de motor in"            # un espacio de menos
@@ -460,6 +461,10 @@ def pruebas(a: argparse.Namespace) -> None:
     ck("el que estaba bien escrito se guarda igual que siempre", exacto in vistos)
     ck("no queda ninguna fila con un nombre mal escrito ni inventado",
        vistos <= set(cat), sorted(vistos - set(cat)))
+    pedida = filas("motor", mal_vel.split("|", 1)[1], 50)
+    ck("quien pide el tag como lo tenía escrito recibe sus filas, con ese nombre",
+       bool(pedida) and {f.get("tag") for f in pedida} == {mal_vel.split("|", 1)[1]},
+       sorted({str(f.get("tag")) for f in pedida}))
     ck("el valor guardado es el del PLC (velocidad = 1234)",
        bool(esperar(lambda: any(f.get("valor_num") == 1234
                                 for f in filas("motor", VEL, 500)), 30, 1.0)))
@@ -473,16 +478,25 @@ def pruebas(a: argparse.Namespace) -> None:
        g.get("tags_sin_publicar") == [no_hay] and g.get("num_sin_publicar") == 1,
        (g.get("tags_sin_publicar"), g.get("num_sin_publicar")))
 
+    # Mismo destino que el otro grupo (comparten tabla, como en planta), con
+    # un tag que solo está en este: lo que aparezca de él lo guardó este.
+    mal_ten = f'{plc}|{DB}.Tension  de Linea IN'
     s, r = llamar("POST", "/historian", {
-        "grupo_id": "motor_cambios", "db_id": "local", "tabla": "plc_cambios",
-        "tags": [mal_cam, f"{plc}|{BIT}"], "modo": "cambios", "activo": True})
+        "grupo_id": "motor_cambios", "db_id": "local", "tabla": "plc_prg",
+        "tags": [mal_ten, f"{plc}|{BIT}"], "modo": "cambios", "activo": True})
     ck("alta de un grupo en modo cambios con el tag mal escrito", s == 200, (s, str(r)[:200]))
-    time.sleep(1.0)
-    ctl(f"pon {nodo[CAM]} 56")
+    time.sleep(6.0)          # el servidor empieza a leer esos dos tags
+    ctl(f"pon {nodo[TEN]} 56")
     ck("en modo cambios también se guarda, con el nombre del PLC",
        bool(esperar(lambda: any(f.get("valor_num") == 56
-                                for f in filas("motor_cambios", CAM, 500)), 40, 1.0)),
-       sorted({f.get("tag") for f in filas("motor_cambios")}))
+                                for f in filas("motor_cambios", TEN, 500)), 40, 1.0)),
+       (sorted({str(f.get("tag")) for f in filas("motor_cambios")}),
+        grupo_remoto("motor_cambios").get("ultimo_error")))
+    gc = grupo_remoto("motor_cambios")
+    ck("y el grupo por cambios lo cuenta: filas escritas, sin errores, un tag corregido",
+       int(gc.get("filas_escritas", 0)) > 0 and not gc.get("ultimo_error")
+       and [c.get("real") for c in gc.get("tags_corregidos") or []] == [f"{plc}|{TEN}"],
+       (gc.get("filas_escritas"), gc.get("ultimo_error"), gc.get("tags_corregidos")))
 
     # ── 3. Bools ───────────────────────────────────────────────────────
     titulo("3 · Un bool se guarda como 0 o 1 y la tendencia lo devuelve así")

@@ -389,6 +389,7 @@ class GrupoHistorizacion:
         # configurada -> clave que el PLC publica. Y las que no existen de
         # ninguna forma. Lo rellena `Historizador._resolver`; ver ahí.
         self._alias: Dict[str, str] = {}
+        self._alias_tags: Dict[str, str] = {}
         self._sin_catalogo: List[str] = []
         # (lista, largo, cuándo) de la última resolución.
         self._resuelto: Optional[tuple] = None
@@ -452,6 +453,7 @@ class GrupoHistorizacion:
             cache = (tags, len(tags), frozenset(tags), tags)
             self._tags_cache = cache
             self._alias = {}
+            self._alias_tags = {}
             self._sin_catalogo = []
             self._resuelto = None
         return cache
@@ -462,6 +464,17 @@ class GrupoHistorizacion:
         con las mal escritas sustituidas por la que el PLC publica de verdad.
         """
         return self._cache()[3]
+
+    def nombre_guardado(self, tag: str) -> str:
+        """
+        El nombre con el que se GUARDAN las filas de `tag` (sin el prefijo
+        del PLC): el mismo, salvo que esté configurado con una escritura que
+        el PLC no publica; entonces, el que publica de verdad. Lo usan las
+        lecturas: quien pide el tag como lo tiene configurado encuentra sus
+        filas, que están con el nombre real.
+        """
+        self._cache()
+        return self._alias_tags.get(tag, tag)
 
     def resolucion_vigente(self, ahora: float, cada_s: float) -> bool:
         r = self._resuelto
@@ -483,6 +496,9 @@ class GrupoHistorizacion:
         lectura = [alias.get(c, c) for c in tags] if alias else tags
         self._tags_cache = (tags, len(tags), frozenset(lectura), lectura)
         self._alias = alias
+        self._alias_tags = {
+            c.split("|", 1)[1]: r.split("|", 1)[1]
+            for c, r in alias.items() if "|" in c and "|" in r}
         self._sin_catalogo = sin
         self._resuelto = (tags, len(tags), ahora)
 
@@ -1279,13 +1295,27 @@ class Historizador:
             # obliga al motor a ordenarla completa por fecha: con cientos de
             # millones de filas no vuelve. Con los tags del grupo, cada uno
             # se lee por su índice.
-            pedidos = [c.split("|", 1)[1] if "|" in c else c for c in grupo.tags]
+            # Con el nombre que PUBLICA el PLC, que es con el que están
+            # guardadas las filas (ver `_resolver`).
+            self._resolver(grupo)
+            pedidos = [c.split("|", 1)[1] if "|" in c else c
+                       for c in grupo.claves_de_lectura()]
+        elif pedidos:
+            self._resolver(grupo)
         vistos = set()
         filtro: List[str] = []
+        # Quien pide un tag tal como lo tiene configurado (con otro espacio,
+        # otras mayúsculas…) recibe sus filas, y con el nombre que pidió.
+        como_se_pidio: Dict[str, str] = {}
         for t in pedidos:
-            if t not in vistos:
-                vistos.add(t)
-                filtro.append(t)
+            real = grupo.nombre_guardado(t)
+            if real != t:
+                como_se_pidio.setdefault(real, t)
+            if real not in vistos:
+                vistos.add(real)
+                filtro.append(real)
+        if not tag and not tags:
+            como_se_pidio = {}
         recortado = len(filtro) > MAX_TAGS_FILTRO
         filtro = filtro[:MAX_TAGS_FILTRO]
 
@@ -1406,6 +1436,12 @@ class Historizador:
                 f"Se pidieron más de {MAX_TAGS_FILTRO} variables; se usaron "
                 f"las {MAX_TAGS_FILTRO} primeras.")
         salida.update(resultado)
+        if como_se_pidio:
+            for fila in salida.get("filas") or []:
+                if isinstance(fila, dict):
+                    pedido = como_se_pidio.get(fila.get("tag"))
+                    if pedido is not None:
+                        fila["tag"] = pedido
         self._añadir_hora_local(salida)
         return salida
 
@@ -1538,18 +1574,27 @@ class Historizador:
             int(st.tendencia_filas_exactas))
         turno = asyncio.Semaphore(LECTURAS_A_LA_VEZ)
 
-        async def una(nombre: str) -> dict:
+        # Las filas están con el nombre que publica el PLC; la serie vuelve
+        # con el nombre que se pidió, que es por el que la busca el gráfico.
+        self._resolver(grupo)
+        reales = [grupo.nombre_guardado(t) for t in pedidos]
+
+        async def una(nombre: str, real: str) -> dict:
             async with turno:
-                return await lector.serie(nombre)
+                serie = await lector.serie(real)
+            if real != nombre and isinstance(serie, dict):
+                serie = {**serie, "tag": nombre}
+            return serie
 
         try:
-            series = list(await asyncio.gather(*[una(t) for t in pedidos]))
+            series = list(await asyncio.gather(
+                *[una(t, r) for t, r in zip(pedidos, reales)]))
             # NADA EN TODO EL RANGO: se dice dónde SÍ hay datos de cada
             # variable (su último registro), que es lo que distingue «el
             # historizador no la guarda» de «está guardada en otra fecha».
             if not any(s["t"] for s in series):
                 ultimos = await asyncio.gather(
-                    *[lector.ultimo(t) for t in pedidos])
+                    *[lector.ultimo(r) for r in reales])
                 for s, u in zip(series, ultimos):
                     s["ultimo"] = u
         except Exception as exc:  # noqa: BLE001
