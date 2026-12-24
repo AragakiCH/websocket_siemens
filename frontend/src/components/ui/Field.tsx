@@ -1,4 +1,13 @@
 import React from 'react';
+import {
+  avisoOcultas,
+  filtrarGrupos,
+  mismoCatalogo,
+  UMBRAL_BUSCADOR,
+  type FichaVariable,
+  type GrupoOpciones,
+  type ResultadoFiltro } from
+'./opciones';
 // Compact labeled control row used across the app (inspector, config, login).
 const inputBase =
 'w-full rounded-lg border border-slate-200 bg-white text-navy outline-none transition focus:border-siemens focus:ring-2 focus:ring-siemens/20 dark:border-navy-slate dark:bg-navy dark:text-slate-100 dark:placeholder-slate-500';
@@ -101,48 +110,74 @@ export function SelectField<T extends string | number>({
 
 // ─── Buscar dentro de un desplegable ─────────────────────────────
 
-type GrupoOpciones = {label: string;options: {label: string;value: string;}[];};
+// Buscar en las opciones y decidir cuántas se pintan vive en `opciones.ts`
+// (sin React, para poder probarlo solo). Aquí se reexporta lo que ya se
+// importaba desde este archivo.
+export { normalizarBusqueda, filtrarGrupos } from './opciones';
 
-/** Minúsculas y sin tildes: «valvula» encuentra «Válvula». */
-export function normalizarBusqueda(texto: string): string {
-  return (texto ?? '').
-  normalize('NFD').
-  replace(/[\u0300-\u036f]/g, '').
-  toLowerCase().
-  trim();
+/**
+ * Lo que se pinta de un desplegable de variables para lo escrito en su
+ * buscador.
+ *
+ * El texto se aplica con prioridad BAJA (`useDeferredValue`): cada tecla se
+ * ve al instante en el campo, y la lista se rehace cuando el navegador tiene
+ * un hueco. Con miles de variables, rehacerla en cada pulsación dejaba el
+ * cuadro de texto a trompicones.
+ */
+export function useFiltroOpciones(
+  grupos: GrupoOpciones[],
+  busca: string,
+  valorActual: string,
+): ResultadoFiltro {
+  const texto = React.useDeferredValue(busca);
+  return React.useMemo(
+    () => filtrarGrupos(grupos, texto, valorActual),
+    [grupos, texto, valorActual],
+  );
 }
 
 /**
- * Los grupos de un desplegable, quedándose con lo que coincide.
- *
- * DOS OPCIONES NO SE FILTRAN NUNCA:
- *   * la de valor vacío («Ninguna»): tiene que poder elegirse siempre;
- *   * la que está PUESTA ahora: un <select> cuyo valor no está entre sus
- *     opciones enseña la primera, y parecería que el enlace se perdió por
- *     haber escrito en el buscador.
- *
- * Se puede escribir más de una palabra: «bvar 192» pide las dos.
+ * La lista con las mismas variables que la de la lectura anterior mientras
+ * no cambie el catálogo (ids, nombres, tipos). Sirve de dependencia para
+ * todo lo que solo depende de QUÉ variables hay y no de cuánto valen.
  */
-export function filtrarGrupos(
-grupos: GrupoOpciones[],
-texto: string,
-valorActual: string)
-: {grupos: GrupoOpciones[];coinciden: number;total: number;} {
-  const palabras = normalizarBusqueda(texto).split(/\s+/).filter(Boolean);
-  let coinciden = 0;
-  let total = 0;
-  const filtrados = grupos.map((g) => ({
-    ...g,
-    options: g.options.filter((o) => {
-      if (o.value === '') return true;
-      total += 1;
-      const etiqueta = normalizarBusqueda(o.label);
-      const casa = palabras.every((w) => etiqueta.includes(w));
-      if (casa) coinciden += 1;
-      return casa || o.value === valorActual;
-    })
-  }));
-  return { grupos: palabras.length === 0 ? grupos : filtrados, coinciden, total };
+export function useCatalogoEstable<T extends FichaVariable>(lista: T[]): T[] {
+  const ref = React.useRef(lista);
+  if (ref.current !== lista && !mismoCatalogo(ref.current, lista)) {
+    ref.current = lista;
+  }
+  return ref.current;
+}
+
+/** Las <option> de unos grupos ya filtrados, con el aviso de las que faltan. */
+export function OpcionesDeGrupos({
+  grupos,
+  ocultas,
+}: {grupos: GrupoOpciones[];ocultas: number;}) {
+  return (
+    <>
+      {grupos.map((g, i) => {
+        if (g.options.length === 0) return null;
+        const opciones = g.options.map((o) =>
+        <option key={o.value} value={o.value}>
+            {o.label}
+          </option>
+        );
+        // Grupo sin título: opciones sueltas arriba de todo (el "Ninguna").
+        if (!g.label) return <React.Fragment key={`_sueltas${i}`}>{opciones}</React.Fragment>;
+        return (
+          <optgroup key={g.label} label={g.label}>
+            {opciones}
+          </optgroup>);
+
+      })}
+      {ocultas > 0 &&
+      <option disabled value="__ocultas__">
+          {avisoOcultas(ocultas)}
+        </option>
+      }
+    </>);
+
 }
 
 /**
@@ -237,7 +272,10 @@ export function SelectGroupField({
 
 }: {label: string;value: string;groups: GrupoOpciones[];onChange: (v: string) => void;buscable?: boolean;}) {
   const [busca, setBusca] = React.useState('');
-  const filtro = filtrarGrupos(groups, buscable ? busca : '', value);
+  const filtro = useFiltroOpciones(groups, busca, value);
+  // Un desplegable con cientos de opciones lleva buscador aunque no lo pida:
+  // sin él no habría forma de llegar a las que el tope deja sin pintar.
+  const conBuscador = buscable || filtro.total > UMBRAL_BUSCADOR;
 
   const desplegable =
   <select
@@ -245,25 +283,11 @@ export function SelectGroupField({
     onChange={(e) => onChange(e.target.value)}
     className={`${inputBase} px-3 py-2 text-sm`}>
 
-      {filtro.grupos.map((g) => {
-      if (g.options.length === 0) return null;
-      const opciones = g.options.map((o) =>
-      <option key={o.value} value={o.value}>
-            {o.label}
-          </option>
-      );
-      // Grupo sin título: opciones sueltas arriba de todo (el "Ninguna").
-      if (!g.label) return <React.Fragment key="_sueltas">{opciones}</React.Fragment>;
-      return (
-        <optgroup key={g.label} label={g.label}>
-            {opciones}
-          </optgroup>);
-
-    })}
+      <OpcionesDeGrupos grupos={filtro.grupos} ocultas={filtro.ocultas} />
     </select>;
 
 
-  if (!buscable) {
+  if (!conBuscador) {
     return (
       <label className="block">
         <span className={labelBase}>{label}</span>
@@ -356,6 +380,52 @@ export function SliderField({
 
 
 }: {label: string;value: number;min: number;max: number;step?: number;onChange: (v: number) => void;suffix?: string;}) {
+  // MIENTRAS SE ARRASTRA, el valor que se ve es uno local.
+  //
+  // Antes cada paso del deslizador llamaba a `onChange`, que cambia el
+  // diseño y obliga a repintar el lienzo entero y el Inspector ANTES de que
+  // el tirador pudiera moverse otra vez: con un proyecto grande el tirador
+  // iba a saltos detrás del ratón. Ahora el tirador y el número se mueven al
+  // instante con el valor local, y el cambio al diseño se pide como
+  // TRANSICIÓN (prioridad baja, y como mucho uno por fotograma): React lo
+  // pinta en los huecos y descarta los pasos intermedios que ya no hacen
+  // falta. Al soltar, el valor final se aplica siempre.
+  const [local, setLocal] = React.useState<number | null>(null);
+  const ultimo = React.useRef<number | null>(null);
+  const cuadro = React.useRef(0);
+  const alCambiar = React.useRef(onChange);
+  alCambiar.current = onChange;
+
+  const aplicar = () => {
+    cuadro.current = 0;
+    const v = ultimo.current;
+    if (v !== null) React.startTransition(() => alCambiar.current(v));
+  };
+  const pedir = (v: number) => {
+    ultimo.current = v;
+    if (!cuadro.current) cuadro.current = requestAnimationFrame(aplicar);
+  };
+  // Al soltar (ratón, tecla o foco) el valor final se aplica YA, no como
+  // transición: así el diseño y el tirador quedan iguales en el mismo
+  // pintado y el tirador no rebota al valor de antes.
+  const soltar = () => {
+    const v = ultimo.current;
+    if (v === null) return;
+    if (cuadro.current) cancelAnimationFrame(cuadro.current);
+    cuadro.current = 0;
+    ultimo.current = null;
+    alCambiar.current(v);
+    setLocal(null);
+  };
+  React.useEffect(() => () => {
+    // Si el Inspector se cierra a medio arrastre, lo último no se pierde.
+    if (cuadro.current) cancelAnimationFrame(cuadro.current);
+    const v = ultimo.current;
+    ultimo.current = null;
+    if (v !== null) alCambiar.current(v);
+  }, []);
+
+  const visto = local ?? value;
   return (
     <label className="block">
       <div className="mb-1 flex items-center justify-between">
@@ -363,7 +433,7 @@ export function SliderField({
           {label}
         </span>
         <span className="text-[11px] font-semibold text-navy dark:text-slate-100">
-          {value}
+          {visto}
           {suffix}
         </span>
       </div>
@@ -372,8 +442,15 @@ export function SliderField({
         min={min}
         max={max}
         step={step}
-        value={value}
-        onChange={(e) => onChange(Number(e.target.value))}
+        value={visto}
+        onChange={(e) => {
+          const v = Number(e.target.value);
+          setLocal(v);
+          pedir(v);
+        }}
+        onPointerUp={soltar}
+        onKeyUp={soltar}
+        onBlur={soltar}
         className="w-full accent-siemens" />
       
     </label>);

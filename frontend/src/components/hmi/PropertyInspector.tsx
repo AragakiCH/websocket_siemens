@@ -89,7 +89,9 @@ import {
   SelectField,
   SelectGroupField,
   BuscadorOpciones,
-  filtrarGrupos } from
+  OpcionesDeGrupos,
+  useCatalogoEstable,
+  useFiltroOpciones } from
 '../ui/Field';
 interface Props {
   widget: HmiWidget | null;
@@ -255,7 +257,7 @@ function FilaEnlace({
   const [error, setError] = useState('');
   // El buscador de ESTA fila: filtra su desplegable de variables.
   const [busca, setBusca] = useState('');
-  const filtro = filtrarGrupos(grupos, busca, variableId);
+  const filtro = useFiltroOpciones(grupos, busca, variableId);
 
   // Al saltar de un widget a otro, la fila se reutiliza con otro nombre.
   useEffect(() => {
@@ -324,24 +326,7 @@ function FilaEnlace({
         onChange={(e) => onVariable(e.target.value)}
         className="w-full cursor-pointer rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-navy outline-none transition focus:border-siemens focus:ring-2 focus:ring-siemens/20 dark:border-navy-slate dark:bg-navy dark:text-slate-100">
 
-        {filtro.grupos.map((g) =>
-        g.options.length === 0 ?
-        null :
-        g.label ?
-        <optgroup key={g.label} label={g.label}>
-              {g.options.map((o) =>
-          <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-          )}
-            </optgroup> :
-
-        g.options.map((o) =>
-        <option key={o.value} value={o.value}>
-              {o.label}
-            </option>
-        )
-        )}
+        <OpcionesDeGrupos grupos={filtro.grupos} ocultas={filtro.ocultas} />
       </select>
 
       {(error || ayuda) &&
@@ -595,6 +580,40 @@ export function PropertyInspector({
     () => partesDe(widget?.kind ?? ''),
     [widget?.kind]
   );
+
+  // ── LAS OPCIONES DE LOS DESPLEGABLES, UNA VEZ POR CATÁLOGO ──
+  //
+  // `selectedVariables` llega nueva con CADA lectura del PLC (cambian los
+  // valores), y el Inspector se repinta con ella. Hasta la 1.6.5 cada
+  // desplegable reconstruía entonces sus opciones —una por variable— y React
+  // comparaba una <option> por cada una: con 8.000 variables y varios
+  // desplegables, decenas de miles de nodos varias veces por segundo. Eso, y
+  // no el PLC, era lo que dejaba lentos el Inspector, sus buscadores y sus
+  // deslizadores con un programa grande.
+  //
+  // Lo que un desplegable enseña (id, nombre, tipo, marca del PLC, lapicero)
+  // no depende de los valores. Así que las opciones se construyen una vez por
+  // catálogo y por tipo admitido, y se guardan aquí hasta que el catálogo, la
+  // lista de escribibles o la ficha de algún PLC cambien.
+  const catalogo = useCatalogoEstable(selectedVariables);
+  const firmaPlcs = Object.keys(plcs)
+    .map((id) => {
+      const p = plcs[id];
+      return `${id}:${p?.vendor ?? ''}:${p?.conectado === false ? 0 : 1}:${p?.interno ? 1 : 0}`;
+    })
+    .join('|');
+  type Opc = { label: string; value: string };
+  const cacheOpciones = useMemo(
+    () => new Map<string, { compatibles: Opc[]; otras: Opc[] }>(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [catalogo, escribibles, firmaPlcs]
+  );
+  // Posición de cada variable en la lista, para encontrarla sin recorrerla.
+  // El catálogo estable y la lista de ahora llevan el mismo orden.
+  const posicionPorId = useMemo(
+    () => new Map(catalogo.map((v, i) => [v.id, i] as const)),
+    [catalogo]
+  );
   useEffect(() => {
     if (!partes.some((p) => p.id === parteSel)) setParteSel(partes[0].id);
   }, [partes, parteSel]);
@@ -690,7 +709,6 @@ export function PropertyInspector({
 
   const acepta = catalogByKind(widget.kind)?.accepts;
   const leeVariables = usaVariable(acepta);
-  const { compatibles, otras } = repartirPorCompatibilidad(selectedVariables, acepta);
 
   // ── DE QUÉ AUTÓMATA SALE CADA VARIABLE ──
   //
@@ -737,6 +755,9 @@ export function PropertyInspector({
   ) => {
     const id = asignada ?? '';
     if (!id || id.startsWith('param:')) return grupos;
+    // Una variable del catálogo está seguro entre las opciones (compatibles
+    // u otras): no hace falta recorrer miles para comprobarlo.
+    if (posicionPorId.has(id)) return grupos;
     if (grupos.some((g) => g.options.some((o) => o.value === id))) return grupos;
     if (esEnlaceReceta(id)) {
       // Elemento de una receta que ahora no se ofrece («Habilitar receta»
@@ -770,6 +791,22 @@ export function PropertyInspector({
       `${escribibles.has(v.id) ? '  \u270E' : ''}`,
     value: v.id
   });
+
+  /** Las opciones de las variables, repartidas para un tipo admitido. */
+  const opcionesPara = (admite: DataType[] | undefined) => {
+    const clave = admite === undefined ? '*' : admite.join(',');
+    let r = cacheOpciones.get(clave);
+    if (!r) {
+      const reparto = repartirPorCompatibilidad(catalogo, admite);
+      r = {
+        compatibles: reparto.compatibles.map(opcion),
+        otras: reparto.otras.map(opcion)
+      };
+      cacheOpciones.set(clave, r);
+    }
+    return r;
+  };
+  const { compatibles, otras } = opcionesPara(acepta);
 
   // ── LOS ELEMENTOS DE LA RECETA, COMO UN GRUPO MÁS DEL DESPLEGABLE ──
   //
@@ -808,7 +845,7 @@ export function PropertyInspector({
    * admite tipos distintos.
    */
   const gruposDe = (admite: DataType[] | undefined, asignada?: string) => {
-    const reparto = repartirPorCompatibilidad(selectedVariables, admite);
+    const reparto = opcionesPara(admite);
     // Los parámetros del faceplate, filtrados por tipo cuando el enlace dice
     // cuál quiere: ofrecer un parámetro booleano para una velocidad es
     // ofrecer un enlace que no va a funcionar.
@@ -827,8 +864,8 @@ export function PropertyInspector({
       }))
     }] :
     []),
-    { label: t('insp.varsCompatible'), options: reparto.compatibles.map(opcion) },
-    { label: t('insp.varsOther'), options: reparto.otras.map(opcion) }],
+    { label: t('insp.varsCompatible'), options: reparto.compatibles },
+    { label: t('insp.varsOther'), options: reparto.otras }],
     asignada);
 
   };
@@ -854,10 +891,14 @@ export function PropertyInspector({
   const variablePorId = (id0: string) => {
     // `salida:x` (otra variable de este widget): la del tag al que lleva.
     const id = id0.startsWith(PREFIJO_SALIDA) ? idFinalDeSalida(widget, id0) ?? '' : id0;
-    return id && !id.startsWith('param:') ?
+    if (!id || id.startsWith('param:')) return undefined;
     // Un elemento de receta se busca por el tag que tiene puesto.
-    selectedVariables.find((v) => v.id === idRealDeEnlace(id)) :
-    undefined;
+    const real = idRealDeEnlace(id);
+    const i = posicionPorId.get(real ?? '');
+    if (i === undefined) return undefined;
+    const v = selectedVariables[i];
+    // Si la lista cambió justo en este pintado, se busca a la antigua.
+    return v && v.id === real ? v : selectedVariables.find((x) => x.id === real);
   };
 
   /**
@@ -957,8 +998,8 @@ export function PropertyInspector({
         })),
       }]
     : []),
-  { label: t('insp.varsCompatible'), options: compatibles.map(opcion) },
-  { label: t('insp.varsOther'), options: otras.map(opcion) }],
+  { label: t('insp.varsCompatible'), options: compatibles },
+  { label: t('insp.varsOther'), options: otras }],
   widget.variableId);
   // Las variables con nombre de este widget, para la principal.
   const varGroupsConWidget = conGrupoWidget(varGroups, SALIDA_PRINCIPAL, widget.variableId);
@@ -1373,10 +1414,10 @@ export function PropertyInspector({
           paramsPantalla={paramsFaceplate}
           variablesWidget={grupoWidget('')[0]?.options ?? []}
           gruposTags={(tipo) => {
-            const r = repartirPorCompatibilidad(selectedVariables, [tipo as DataType]);
+            const r = opcionesPara([tipo as DataType]);
             return [
-            { label: t('insp.varsCompatible'), options: r.compatibles.map(opcion) },
-            { label: t('insp.varsOther'), options: r.otras.map(opcion) }];
+            { label: t('insp.varsCompatible'), options: r.compatibles },
+            { label: t('insp.varsOther'), options: r.otras }];
 
           }}
           /* MEZCLA, no reemplaza.

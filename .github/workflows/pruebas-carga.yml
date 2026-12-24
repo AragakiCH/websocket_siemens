@@ -1,0 +1,141 @@
+# PSI Core llevado al límite: un PLC de miles de variables, un flujo grande
+# de datos, vistas que abren y cierran sin parar, el servidor cerrado y
+# abierto varias veces y la aplicación manejada en un navegador de verdad.
+#
+# Son las pruebas de lo que falló en planta con la 1.6.5 (un S7-1500 de
+# 8.319 variables): el PLC tardaba en pasar a «listo», un tag del histórico
+# con espacios en el nombre no se guardaba, las gráficas no admitían bools y
+# los menús y buscadores de tags se volvían lentos. El detalle de cada una
+# está en la cabecera de su archivo:
+#
+#   tools/probar_planta_grande.py      servidor + PLC simulado + SQLite
+#   tools/probar_vista_navegador.mjs   la aplicación en Chrome, midiendo
+#                                      cuánto se queda sin responder
+#   tools/probar_vista_grande.mjs      la lógica de la vista, hasta 50.000
+#                                      variables
+#   tools/probar_plc_grande.py         el driver OPC UA con CPUs difíciles
+#
+# Se lanza al subir a Claude-op un cambio del servidor, de la vista o de las
+# herramientas, y a mano (o desde fuera, cada hora) con:
+#
+#   gh api -X POST repos/AragakiCH/websocket_siemens/actions/workflows/pruebas-carga.yml/dispatches -f ref=Claude-op
+#
+# A mano se puede subir la carga: más variables, más vistas, más cierres.
+# No publica nada ni toca ninguna instalación.
+
+name: Pruebas de carga (planta grande)
+
+on:
+  push:
+    branches: [Claude-op]
+    paths:
+      - app/**
+      - frontend/**
+      - tools/**
+      - requirements.txt
+      - .github/workflows/pruebas-carga.yml
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: Variables del PLC simulado
+        default: "8319"
+      vistas:
+        description: Vistas que abren y cierran (seguidas y a la vez)
+        default: "25"
+      ciclos:
+        description: Veces que se cierra y se abre el servidor
+        default: "3"
+      saltos:
+        description: Saltos de pantalla seguidos en el navegador
+        default: "40"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pruebas-carga-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  servidor:
+    name: Servidor con una planta de miles de variables
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Listo al conectar, histórico, bools, vistas y cierres
+        run: >
+          python tools/probar_planta_grande.py
+          --tags ${{ inputs.tags || '8319' }}
+          --vistas ${{ inputs.vistas || '25' }}
+          --ciclos ${{ inputs.ciclos || '3' }}
+
+  navegador:
+    name: La aplicación en un navegador, con el PLC mandando datos
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Dependencias del servidor
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Dependencias de la vista
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: Construir la vista
+        working-directory: frontend
+        run: npm run build
+
+      - name: Lógica de la vista hasta 50.000 variables
+        run: node tools/probar_vista_grande.mjs
+
+      - name: Menús, buscadores, saltos y recargas en Chrome
+        if: always()
+        run: >
+          node tools/probar_vista_navegador.mjs
+          --tags ${{ inputs.tags || '8319' }}
+          --saltos ${{ inputs.saltos || '40' }}
+
+  driver:
+    name: Driver OPC UA con CPUs grandes y difíciles
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Descubrimiento, reparto, lectura por turnos y escritura
+        run: python tools/probar_plc_grande.py

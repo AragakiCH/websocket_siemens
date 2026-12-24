@@ -233,6 +233,29 @@ export function GrupoAccionForm({ accion, config, historianNodes, onChange }: Pr
             etiqueta="Tags"
             valor={datos.todos_los_tags ? 'todos los tags' : `${fmt(datos.num_tags)} seleccionado(s)`}
           />
+          {(datos.num_sin_publicar ?? 0) > 0 && (
+            <Dato
+              etiqueta="No existen en el PLC"
+              valor={`${fmt(datos.num_sin_publicar ?? 0)} tag(s)`}
+              alerta
+            />
+          )}
+          {(datos.num_sin_valor ?? 0) > 0 && (
+            <Dato
+              etiqueta="Sin lectura ahora"
+              valor={`${fmt(datos.num_sin_valor ?? 0)} tag(s)`}
+              alerta
+            />
+          )}
+          {(datos.tags_sin_publicar ?? []).length > 0 && (
+            <p
+              className="break-all font-mono text-[10px] text-amber-600 dark:text-amber-400"
+              title="Ningún PLC tiene un tag con este nombre: de estos no se guarda nada."
+            >
+              {(datos.tags_sin_publicar ?? []).slice(0, 5).join(' · ')}
+              {(datos.num_sin_publicar ?? 0) > 5 ? ' …' : ''}
+            </p>
+          )}
           <Dato etiqueta="Filas escritas" valor={fmt(datos.filas_escritas)} />
           <Dato
             etiqueta="En buffer"

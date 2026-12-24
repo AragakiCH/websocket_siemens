@@ -164,7 +164,7 @@ async def lifespan(app: FastAPI):
     # variables a todas horas, no solo cuando alguien las mira.
     tags_en_uso.agregar_fuente("historico", lambda: [
         clave for grupo in historizador.grupos.values() if grupo.activo
-        for clave in grupo.tags], permanente=True)
+        for clave in grupo.claves_de_lectura()], permanente=True)
     tags_en_uso.agregar_fuente("grabaciones", lambda: [
         clave for g in grabador.grabaciones.values() if not g.terminada
         for clave in g.tags], permanente=True)

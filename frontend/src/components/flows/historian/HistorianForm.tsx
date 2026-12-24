@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
   RefreshCwIcon,
   SearchIcon,
@@ -18,6 +18,12 @@ import {
   claveTag,
 } from '../api';
 import { etiquetaVendor } from '../../../models/plc';
+import {
+  clavesDeTexto,
+  crearIndiceClaves,
+  revisarClaves,
+  type RevisionClaves,
+} from '../../../utils/claves';
 
 interface Props {
   config: Record<string, any>;
@@ -26,6 +32,11 @@ interface Props {
 }
 
 type ModoTags = 'todos' | 'seleccion';
+
+/** Casillas de tag que se pintan como mucho en la lista (el filtro da el resto). */
+const MAX_FILAS_LISTA = 300;
+/** Avisos de tag con problema que se listan como mucho. */
+const MAX_AVISOS = 50;
 
 /** Una conexión ofrecible en el select, venga de donde venga. */
 interface OpcionConexion {
@@ -143,6 +154,15 @@ export function HistorianForm({ config, connectionNodes, onChange }: Props) {
   const [yaCargado, setYaCargado] = useState(false);
   const [filtro, setFiltro] = useState('');
   const [manual, setManual] = useState(false);
+  // Lo que hay ESCRITO en la caja manual, mientras se escribe. La lista de
+  // claves se saca de aquí quitando las líneas en blanco; si la caja mostrara
+  // esa lista ya limpia, el salto de línea recién tecleado desaparecería en
+  // la misma pulsación y no habría forma de empezar otra línea con Enter
+  // (solo se podía pegar, que es justo por donde entran los espacios raros).
+  const [textoManual, setTextoManual] = useState<string | null>(null);
+  // El filtro se aplica con prioridad baja: con miles de tags, rehacer la
+  // lista en cada tecla dejaba el cuadro de texto a trompicones.
+  const filtroDiferido = useDeferredValue(filtro);
 
   // Quién es cada PLC, para poder poner la MARCA en la cabecera de su grupo.
   //
@@ -189,12 +209,28 @@ export function HistorianForm({ config, connectionNodes, onChange }: Props) {
     const nueva = seleccionSet.has(clave)
       ? seleccion.filter((c) => c !== clave)
       : [...seleccion, clave];
+    setTextoManual(null);
+    onChange({ tags: nueva });
+  };
+
+  /** Cambia claves mal escritas por la que el PLC publica de verdad. */
+  const corregir = (cambios: { configurada: string; real: string }[]) => {
+    const mapa = new Map(cambios.map((c) => [c.configurada, c.real]));
+    const nueva: string[] = [];
+    const vistas = new Set<string>();
+    for (const c of seleccion) {
+      const real = mapa.get(c) ?? c;
+      if (vistas.has(real)) continue; // ya estaba también bien escrita
+      vistas.add(real);
+      nueva.push(real);
+    }
+    setTextoManual(null);
     onChange({ tags: nueva });
   };
 
   // ── Agrupación por PLC + filtro ───────────────────────────────
   const grupos = useMemo(() => {
-    const texto = filtro.trim().toLowerCase();
+    const texto = filtroDiferido.trim().toLowerCase();
     const porPlc = new Map<string, TagRemoto[]>();
     for (const t of disponibles) {
       if (texto && !`${t.plc} ${t.tag}`.toLowerCase().includes(texto)) continue;
@@ -203,22 +239,36 @@ export function HistorianForm({ config, connectionNodes, onChange }: Props) {
       else porPlc.set(t.plc, [t]);
     }
     return Array.from(porPlc.entries());
-  }, [disponibles, filtro]);
+  }, [disponibles, filtroDiferido]);
 
-  // Tags guardados que YA no existen en ningún PLC: o el PLC está caído, o hay
-  // un typo. El backend no avisa de esto (`interesa()` simplemente no matchea
-  // y el grupo guarda cero filas), así que hay que decirlo acá.
-  const huerfanos = useMemo(() => {
-    if (!yaCargado || disponibles.length === 0) return [];
-    const existentes = new Set(disponibles.map(claveTag));
-    return seleccion.filter((c) => !existentes.has(c));
+  // Con un programa de miles de variables, pintar una casilla por tag (8.000
+  // filas) dejaba el panel entero lento. Se pintan las primeras de cada PLC
+  // y el resto se alcanza con el filtro; «todos» sigue marcando el PLC
+  // entero, se vean o no.
+  const filasPorPlc = Math.max(
+    20, Math.floor(MAX_FILAS_LISTA / Math.max(1, grupos.length)),
+  );
+
+  // Tags elegidos que no coinciden TAL CUAL con ninguno del catálogo. Se
+  // separan en dos, porque no son el mismo problema:
+  //   · corregibles: existen, pero escritos distinto (un espacio de más, un
+  //     espacio duro pegado desde otra aplicación, otras mayúsculas, las
+  //     comillas de TIA Portal). El servidor los guarda igual, con el nombre
+  //     real; aquí se ofrece dejarlos bien escritos;
+  //   · huérfanas: no hay ningún tag así. De esas no se guarda nada.
+  const revision = useMemo((): RevisionClaves => {
+    if (!yaCargado || disponibles.length === 0) {
+      return { corregibles: [], huerfanas: [] };
+    }
+    return revisarClaves(seleccion, crearIndiceClaves(disponibles.map(claveTag)));
   }, [seleccion, disponibles, yaCargado]);
 
   const seleccionarGrupo = (tags: TagRemoto[], marcar: boolean) => {
-    const claves = tags.map(claveTag);
+    const claves = new Set(tags.map(claveTag));
     const nueva = marcar
       ? Array.from(new Set([...seleccion, ...claves]))
-      : seleccion.filter((c) => !claves.includes(c));
+      : seleccion.filter((c) => !claves.has(c));
+    setTextoManual(null);
     onChange({ tags: nueva });
   };
 
@@ -417,10 +467,12 @@ export function HistorianForm({ config, connectionNodes, onChange }: Props) {
           {manual ? (
             <>
               <textarea
-                value={seleccion.join('\n')}
-                onChange={(e) =>
-                  onChange({ tags: e.target.value.split('\n').filter((l) => l.trim()) })
-                }
+                value={textoManual ?? seleccion.join('\n')}
+                onChange={(e) => {
+                  setTextoManual(e.target.value);
+                  onChange({ tags: clavesDeTexto(e.target.value) });
+                }}
+                onBlur={() => setTextoManual(null)}
                 placeholder={'192.168.50.1|DB_snap7.temperatura\n192.168.100.31|PLC_PRG.AI_Sensor_mA'}
                 rows={5}
                 className="input-field resize-none font-mono text-[11px]"
@@ -461,6 +513,7 @@ export function HistorianForm({ config, connectionNodes, onChange }: Props) {
                   {grupos.map(([plc, tags]) => {
                     const marcados = tags.filter((t) => seleccionSet.has(claveTag(t))).length;
                     const todos = marcados === tags.length;
+                    const visibles = tags.length > filasPorPlc ? tags.slice(0, filasPorPlc) : tags;
                     return (
                       <div key={plc}>
                         <div className="mb-1 flex items-center justify-between gap-2">
@@ -484,7 +537,7 @@ export function HistorianForm({ config, connectionNodes, onChange }: Props) {
                             {todos ? 'ninguno' : 'todos'} ({marcados}/{tags.length})
                           </button>
                         </div>
-                        {tags.map((t) => {
+                        {visibles.map((t) => {
                           const clave = claveTag(t);
                           return (
                             <label
@@ -509,6 +562,12 @@ export function HistorianForm({ config, connectionNodes, onChange }: Props) {
                             </label>
                           );
                         })}
+                        {visibles.length < tags.length && (
+                          <p className="px-1 py-1 text-[10px] text-slate-400">
+                            Se muestran {visibles.length} de {tags.length.toLocaleString('es-PE')}.
+                            Escribe en el filtro para encontrar los demás.
+                          </p>
+                        )}
                       </div>
                     );
                   })}
@@ -523,29 +582,86 @@ export function HistorianForm({ config, connectionNodes, onChange }: Props) {
             </>
           )}
 
-          {/* Tags seleccionados que ya no existen */}
-          {huerfanos.length > 0 && (
-            <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-700 dark:border-amber-500/20 dark:bg-amber-500/5 dark:text-amber-400">
-              <p className="font-semibold">
-                {huerfanos.length} tag(s) que ningún PLC publica:
-              </p>
+          {/* Tags escritos distinto a como los publica el PLC */}
+          {revision.corregibles.length > 0 && (
+            <div className="rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] text-sky-700 dark:border-sky-500/20 dark:bg-sky-500/5 dark:text-sky-300">
+              <div className="flex items-center justify-between gap-2">
+                <p className="font-semibold">
+                  {revision.corregibles.length} tag(s) escritos distinto a como los publica el PLC:
+                </p>
+                {revision.corregibles.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => corregir(revision.corregibles)}
+                    className="shrink-0 text-[10px] font-medium hover:underline"
+                  >
+                    corregir todos
+                  </button>
+                )}
+              </div>
               <ul className="mt-1 space-y-0.5">
-                {huerfanos.map((c) => (
-                  <li key={c} className="flex items-center justify-between gap-2">
-                    <span className="min-w-0 truncate font-mono text-[10px]">{c}</span>
+                {revision.corregibles.slice(0, MAX_AVISOS).map((c) => (
+                  <li key={c.configurada} className="flex items-center justify-between gap-2">
+                    <span className="min-w-0 truncate font-mono text-[10px]" title={`${c.configurada}\n→ ${c.real}`}>
+                      {c.real}
+                    </span>
                     <button
                       type="button"
-                      onClick={() => alternarTag(c)}
+                      onClick={() => corregir([c])}
                       className="shrink-0 text-[10px] font-medium hover:underline"
                     >
-                      quitar
+                      corregir
                     </button>
                   </li>
                 ))}
               </ul>
               <p className="mt-1">
-                O el PLC está desconectado, o hay un typo. El backend no avisa:
-                simplemente nunca coinciden y no se guarda nada.
+                La diferencia está en espacios, mayúsculas o comillas, que no se
+                ven en pantalla. Se guardan igual, con el nombre del PLC;
+                «corregir» deja la lista escrita como en el PLC.
+              </p>
+            </div>
+          )}
+
+          {/* Tags seleccionados que no existen en ningún catálogo */}
+          {revision.huerfanas.length > 0 && (
+            <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-700 dark:border-amber-500/20 dark:bg-amber-500/5 dark:text-amber-400">
+              <p className="font-semibold">
+                {revision.huerfanas.length} tag(s) que ningún PLC publica:
+              </p>
+              <ul className="mt-1 space-y-1">
+                {revision.huerfanas.slice(0, MAX_AVISOS).map((h) => (
+                  <li key={h.clave}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="min-w-0 break-all font-mono text-[10px]" title={h.clave}>{h.clave}</span>
+                      <button
+                        type="button"
+                        onClick={() => alternarTag(h.clave)}
+                        className="shrink-0 text-[10px] font-medium hover:underline"
+                      >
+                        quitar
+                      </button>
+                    </div>
+                    {h.parecidas.map((real) => (
+                      <button
+                        key={real}
+                        type="button"
+                        onClick={() => corregir([{ configurada: h.clave, real }])}
+                        title={`Cambiar por ${real}`}
+                        className="mt-0.5 block w-full truncate text-left font-mono text-[10px] underline decoration-dotted hover:decoration-solid"
+                      >
+                        ¿es {real}?
+                      </button>
+                    ))}
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-1">
+                En el catálogo de los PLC no hay ningún tag con ese nombre, ni
+                siquiera cambiando espacios o mayúsculas, así que de esos no se
+                guarda nada. Búscalo con el filtro de la lista y márcalo ahí
+                (el botón del lápiz vuelve a la lista), o recarga si el PLC
+                acaba de conectar.
               </p>
             </div>
           )}

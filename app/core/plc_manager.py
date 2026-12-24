@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 from app.config.settings import Settings
+from app.core.claves import IndiceNombres, forma_canonica
 from app.core.connection_manager import ConnectionManager
 from app.core.plc_discovery import EndpointPlc, descubrir_plcs
 from app.drivers.escritura import convertir
@@ -822,6 +823,102 @@ class PlcManager:
                 if entrada is not None:
                     salida[f"{plc_id}|{tag}"] = entrada
         return salida
+
+    def resolver_claves(self, claves) -> Dict[str, Optional[str]]:
+        """
+        Para cada clave `<plc>|<tag>` CONFIGURADA (posiblemente escrita a
+        mano), la clave con la que ese tag se publica de verdad, o None si
+        ningún catálogo la tiene.
+
+        Una clave que existe tal cual se devuelve igual. Si no existe, se
+        acepta el ÚNICO tag que solo difiere en lo que no se ve en pantalla
+        (espacios dobles o duros, mayúsculas, comillas de TIA Portal); ver
+        `app/core/claves.py`. Lo usa el histórico: con la búsqueda exacta,
+        una clave así no guardaba ni una fila y no daba ningún error.
+        """
+        salida: Dict[str, Optional[str]] = {}
+        indices: Dict[str, Optional[IndiceNombres]] = {}
+        ids_canonicos: Optional[Dict[str, Optional[str]]] = None
+        for clave in claves:
+            clave = str(clave)
+            if clave in salida:
+                continue
+            plc_id, sep, tag = clave.partition("|")
+            if not sep:
+                salida[clave] = None
+                continue
+            real_plc = plc_id
+            if not self._existe_origen(plc_id):
+                # El id del PLC también pudo escribirse con un espacio o
+                # con otras mayúsculas.
+                if ids_canonicos is None:
+                    ids_canonicos = {}
+                    for pid in self._ids_de_origen():
+                        c = forma_canonica(pid)
+                        ids_canonicos[c] = None if c in ids_canonicos else pid
+                real_plc = ids_canonicos.get(forma_canonica(plc_id))
+                if real_plc is None:
+                    salida[clave] = None
+                    continue
+            h = self._handlers.get(real_plc)
+            directo = getattr(h, "nombre_real", None) if h is not None else None
+            vacio = getattr(h, "sin_catalogo", None) if h is not None else None
+            if callable(vacio) and vacio():
+                # El PLC todavía no ha dicho qué variables tiene (acaba de
+                # arrancar o nunca ha conectado): no se puede afirmar que el
+                # tag «no existe». Se deja como está y se vuelve a mirar.
+                salida[clave] = f"{real_plc}|{tag}"
+                continue
+            if callable(directo):
+                real_tag = directo(tag)
+            else:
+                if real_plc not in indices:
+                    indices[real_plc] = self._indice_de_origen(real_plc)
+                indice = indices[real_plc]
+                real_tag = indice.resolver(tag) if indice is not None else None
+            salida[clave] = (f"{real_plc}|{real_tag}"
+                             if real_tag is not None else None)
+        return salida
+
+    def _ids_de_origen(self) -> List[str]:
+        ids = list(self._handlers.keys())
+        if self._internas is not None and "interno" not in ids:
+            ids.append("interno")
+        if getattr(self, "_constantes", None) is not None \
+                and "constante" not in ids:
+            ids.append("constante")
+        return ids
+
+    def _existe_origen(self, plc_id: str) -> bool:
+        return (plc_id in self._handlers
+                or (plc_id == "interno" and self._internas is not None)
+                or (plc_id == "constante"
+                    and getattr(self, "_constantes", None) is not None))
+
+    def _indice_de_origen(self, plc_id: str) -> Optional[IndiceNombres]:
+        """Índice de nombres de un origen SIN `nombre_real` propio."""
+        try:
+            h = self._handlers.get(plc_id)
+            if h is not None:
+                catalogo = getattr(h, "catalogo", None)
+                if callable(catalogo):
+                    return IndiceNombres(t.full_name for t in catalogo())
+                origen = h.snapshot_entries()
+            elif plc_id == "interno" and self._internas is not None:
+                origen = self._internas.snapshot_entries()
+            elif (plc_id == "constante"
+                    and getattr(self, "_constantes", None) is not None):
+                origen = self._constantes.snapshot_entries()
+            else:
+                return None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No se pudo leer el catálogo de '%s': %s",
+                           plc_id, exc)
+            return None
+        prefijo = f"{plc_id}|"
+        return IndiceNombres(
+            k[len(prefijo):] if k.startswith(prefijo) else k
+            for k in (origen or {}))
 
     def build_snapshot_message(self, plc: Optional[str] = None) -> dict:
         """

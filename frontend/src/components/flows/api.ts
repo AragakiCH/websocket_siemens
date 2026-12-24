@@ -433,6 +433,16 @@ export interface GrupoRemoto {
   ultima_escritura: string;
   ultimo_error: string;
   en_buffer: number;
+  /**
+   * Qué tags del grupo NO se están guardando ahora y por qué (desde 1.6.6):
+   * escritos distinto a como los publica el PLC (se guardan con el nombre
+   * real), inexistentes en todos los catálogos, o sin lectura ahora mismo.
+   */
+  tags_corregidos?: { configurado: string; real: string }[];
+  tags_sin_publicar?: string[];
+  num_sin_publicar?: number;
+  tags_sin_valor?: string[];
+  num_sin_valor?: number;
 }
 
 /** Grupos configurados en el historizador, con sus contadores en vivo. */

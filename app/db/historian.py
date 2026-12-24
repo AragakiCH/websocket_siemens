@@ -95,6 +95,14 @@ MODO_CAMBIOS = "cambios"
 # publica más deprisa (publishing interval del servidor OPC UA), así que
 # solo saldrían filas repetidas con la misma lectura.
 PERIODO_MS_DEFECTO = 1000
+
+# Cada cuánto se vuelve a comprobar que las claves de un grupo existen en el
+# catálogo (el PLC puede conectar, o cambiar de programa, en cualquier momento).
+RESOLVER_CADA_S = 5.0
+# Cuántos tags con problema se listan como mucho en el estado de un grupo, y
+# hasta qué tamaño de grupo se mira además si cada tag tiene valor ahora.
+TOPE_DIAGNOSTICO = 200
+TOPE_DIAGNOSTICO_VALORES = 20_000
 PERIODO_MS_MINIMO = 100
 
 
@@ -374,8 +382,16 @@ class GrupoHistorizacion:
         self.db_id = db_id
         # Claves "plc|tag" (el mismo formato que usa el WebSocket).
         self.tags = list(tags)
-        # (lista, largo, conjunto) para `interesa`; ver ahí.
+        # (lista, largo, conjunto, claves de lectura) para `interesa`; ver ahí.
         self._tags_cache: Optional[tuple] = None
+        # Claves CONFIGURADAS que no existen tal cual pero sí con otra
+        # escritura (espacios dobles o duros, mayúsculas, comillas): clave
+        # configurada -> clave que el PLC publica. Y las que no existen de
+        # ninguna forma. Lo rellena `Historizador._resolver`; ver ahí.
+        self._alias: Dict[str, str] = {}
+        self._sin_catalogo: List[str] = []
+        # (lista, largo, cuándo) de la última resolución.
+        self._resuelto: Optional[tuple] = None
         self.tabla = tabla
         self.nombre = nombre or grupo_id
         self.activo = activo
@@ -426,11 +442,49 @@ class GrupoHistorizacion:
         # Esto se pregunta por CADA cambio de CADA tag de la planta, así que
         # buscar en la lista (cientos de comparaciones de texto) pesaba. El
         # conjunto se rehace solo si alguien cambió o reemplazó la lista.
+        return clave in self._cache()[2]
+
+    def _cache(self) -> tuple:
+        tags = self.tags
         cache = self._tags_cache
         if cache is None or cache[0] is not tags or cache[1] != len(tags):
-            cache = (tags, len(tags), frozenset(tags))
+            # La lista cambió: lo resuelto para la anterior ya no vale.
+            cache = (tags, len(tags), frozenset(tags), tags)
             self._tags_cache = cache
-        return clave in cache[2]
+            self._alias = {}
+            self._sin_catalogo = []
+            self._resuelto = None
+        return cache
+
+    def claves_de_lectura(self) -> List[str]:
+        """
+        Las claves con las que hay que PEDIR los valores: las configuradas,
+        con las mal escritas sustituidas por la que el PLC publica de verdad.
+        """
+        return self._cache()[3]
+
+    def resolucion_vigente(self, ahora: float, cada_s: float) -> bool:
+        r = self._resuelto
+        return (r is not None and r[0] is self.tags and r[1] == len(self.tags)
+                and ahora - r[2] < cada_s)
+
+    def fijar_resolucion(self, mapa: Dict[str, Optional[str]],
+                         ahora: float) -> None:
+        """Adopta el resultado de `PlcManager.resolver_claves(self.tags)`."""
+        tags = self.tags
+        alias: Dict[str, str] = {}
+        sin: List[str] = []
+        for clave in tags:
+            real = mapa.get(clave)
+            if real is None:
+                sin.append(clave)
+            elif real != clave:
+                alias[clave] = real
+        lectura = [alias.get(c, c) for c in tags] if alias else tags
+        self._tags_cache = (tags, len(tags), frozenset(lectura), lectura)
+        self._alias = alias
+        self._sin_catalogo = sin
+        self._resuelto = (tags, len(tags), ahora)
 
     def debe_guardar(self, clave: str, valor: Any, ahora: float) -> bool:
         """
@@ -661,7 +715,10 @@ class Historizador:
         # Sin lista ("todos los tags") no queda otra que el snapshot entero.
         directo = getattr(self._plc, "entradas_de", None)
         if grupo.tags and callable(directo):
-            entradas = directo(grupo.tags)
+            # Una clave escrita a mano con un espacio de más no coincide con
+            # ningún tag y, sin esto, no guardaba ni una fila sin dar error.
+            self._resolver(grupo)
+            entradas = directo(grupo.claves_de_lectura())
         else:
             entradas = self._plc.build_snapshot_message().get("tags") or {}
         ts = _ahora_iso()
@@ -679,6 +736,79 @@ class Historizador:
             self._encolar(grupo, fila)
             n += 1
         return n
+
+    def _resolver(self, grupo: GrupoHistorizacion, forzar: bool = False) -> None:
+        """
+        Busca, para las claves del grupo que no existen tal cual, el tag que
+        el PLC publica de verdad (ver `app/core/claves.py`).
+
+        Se repite cada `RESOLVER_CADA_S` y no una sola vez: el catálogo llega
+        cuando el PLC conecta, que puede ser mucho después de arrancar, y
+        cambia cuando se carga un programa nuevo. Con las claves bien
+        escritas (lo normal) es una búsqueda directa por clave.
+        """
+        if self._plc is None or not grupo.tags:
+            return
+        resolver = getattr(self._plc, "resolver_claves", None)
+        if not callable(resolver):
+            return
+        ahora = time.monotonic()
+        if not forzar and grupo.resolucion_vigente(ahora, RESOLVER_CADA_S):
+            return
+        try:
+            mapa = resolver(grupo.tags)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Grupo '%s': no se pudieron comprobar los tags: %s",
+                           grupo.grupo_id, exc)
+            return
+        antes = grupo._alias
+        grupo.fijar_resolucion(mapa, ahora)
+        for clave, real in grupo._alias.items():
+            if antes.get(clave) != real:
+                logger.info(
+                    "Grupo '%s': el tag configurado %r no existe con esa "
+                    "escritura; se guarda %r, que es como lo publica el PLC.",
+                    grupo.grupo_id, clave, real)
+
+    def diagnostico_tags(self, grupo: GrupoHistorizacion) -> dict:
+        """
+        Qué tags del grupo NO se están guardando y por qué, para la vista.
+
+          * `tags_corregidos`: escritos distinto a como los publica el PLC
+            (se guardan igual, con el nombre real);
+          * `tags_sin_publicar`: ningún PLC tiene un tag así;
+          * `tags_sin_valor`: existen, pero ahora mismo no hay lectura (PLC
+            desconectado o tag que todavía no se ha leído).
+        """
+        if not grupo.tags:
+            return {"tags_corregidos": [], "tags_sin_publicar": [],
+                    "tags_sin_valor": [], "num_sin_publicar": 0,
+                    "num_sin_valor": 0}
+        self._resolver(grupo)
+        lectura = grupo.claves_de_lectura()
+        sin_publicar = list(grupo._sin_catalogo)
+        sin_valor: List[str] = []
+        directo = getattr(self._plc, "entradas_de", None) \
+            if self._plc is not None else None
+        if callable(directo) and len(lectura) <= TOPE_DIAGNOSTICO_VALORES:
+            try:
+                con_valor = {k for k, e in directo(lectura).items()
+                             if e.get("value") is not None}
+            except Exception:  # noqa: BLE001
+                con_valor = None
+            if con_valor is not None:
+                fuera = set(sin_publicar)
+                sin_valor = [c for c, real in zip(grupo.tags, lectura)
+                             if c not in fuera and real not in con_valor]
+        return {
+            "tags_corregidos": [
+                {"configurado": c, "real": r}
+                for c, r in list(grupo._alias.items())[:TOPE_DIAGNOSTICO]],
+            "tags_sin_publicar": sin_publicar[:TOPE_DIAGNOSTICO],
+            "num_sin_publicar": len(sin_publicar),
+            "tags_sin_valor": sin_valor[:TOPE_DIAGNOSTICO],
+            "num_sin_valor": len(sin_valor),
+        }
 
     @staticmethod
     def _fila(mensaje: dict, plc: str, tag: str, valor: Any) -> dict:
@@ -724,6 +854,11 @@ class Historizador:
         while self._running:
             try:
                 await asyncio.sleep(self.intervalo_flush_s)
+                # Los grupos por cambios no pasan por el muestreador: sus
+                # claves mal escritas se resuelven aquí.
+                for grupo in list(self.grupos.values()):
+                    if grupo.activo and grupo.modo == MODO_CAMBIOS:
+                        self._resolver(grupo)
                 await self._volcar_todo()
             except asyncio.CancelledError:
                 raise
@@ -919,6 +1054,7 @@ class Historizador:
         self.grupos[grupo_id] = grupo
         self._buffer.setdefault(grupo_id, [])
         self._store.guardar_grupo_historico(self._serializar(grupo))
+        self._resolver(grupo, forzar=True)
         # El muestreador sigue al grupo nuevo (lee `self.grupos` en cada
         # vuelta); si cambió el modo o el estado, se arranca o se para aquí.
         self._ajustar_muestreo(grupo)
@@ -1049,6 +1185,11 @@ class Historizador:
         for g in self.grupos.values():
             d = g.estado()
             d["en_buffer"] = len(self._buffer.get(g.grupo_id, []))
+            try:
+                d.update(self.diagnostico_tags(g))
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Sin diagnóstico de tags para '%s': %s",
+                             g.grupo_id, exc)
             grupos.append(d)
         from app.config.settings import get_settings
         from app.db.sql_driver import zona_almacen

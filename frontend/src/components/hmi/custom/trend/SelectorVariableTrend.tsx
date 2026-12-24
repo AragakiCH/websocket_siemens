@@ -51,7 +51,7 @@ export function SelectorVariableTrend({
 }: {
   /** `variableId` actual de la serie (`plc|tag`), o vacío. */
   valor: string;
-  /** Las numéricas de Controladores. */
+  /** Las numéricas y booleanas de Controladores. */
   opciones: PlcVariable[];
   /** Las que guarda el grupo del historizador; `null` = el grupo no filtra. */
   delGrupo: PlcVariable[] | null;
@@ -230,7 +230,7 @@ export function SelectorVariableTrend({
                 {base.length === 0
                   ? delGrupo && soloGrupo
                     ? 'El grupo no declara tags concretos.'
-                    : 'No hay variables numéricas en Controladores.'
+                    : 'No hay variables numéricas ni booleanas en Controladores.'
                   : 'Ninguna coincide con la búsqueda.'}
               </p>
             ) : (

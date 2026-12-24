@@ -49,6 +49,7 @@
 // pierde precisión de milisegundos.
 // =========================================================================
 import { useEffect, useRef } from 'react';
+import { aNumeroGraficable } from './graficables';
 import type { PlcVariable } from '../../../../models/plc';
 import { RealPLCService } from '../../../../services/RealPLCService';
 import {
@@ -252,8 +253,7 @@ function useBufferLocal(
         valores.set(id, null);
         continue;
       }
-      const num = typeof v.value === 'number' ? v.value : Number(v.value);
-      valores.set(id, Number.isFinite(num) ? num : null);
+      valores.set(id, aNumeroGraficable(v.value));
       alguno = true;
     }
     if (!alguno) return;
@@ -533,8 +533,7 @@ function tomarValores(g: Grabador, vars: PlcVariable[]): void {
       valores.set(id, null);
       continue;
     }
-    const num = typeof v.value === 'number' ? v.value : Number(v.value);
-    valores.set(id, Number.isFinite(num) ? num : null);
+    valores.set(id, aNumeroGraficable(v.value));
     alguno = true;
   }
   if (!alguno) return;

@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 from typing import Callable, Dict, Iterable, List, Optional
 
 from app.config.settings import Settings
+from app.core.claves import IndiceNombres
 from app.core.connection_manager import ConnectionManager
 from app.drivers.plc_driver import PlcDriver, TagInfo, TagValue
 
@@ -51,6 +52,10 @@ LOTE_SONDEO = 250
 # acaba de salir una tanda. Con una CPU normal (250 variables en bastante
 # menos que eso) no cambia nada.
 LOTE_MINIMO = 25
+# Nodos por petición al registrar la lectura DESPUÉS de estar en línea (ver
+# `_rematar_arranque`): trozos cortos, para que entre uno y otro pasen las
+# lecturas por turnos y las órdenes del operador.
+LOTE_REMATE = 250
 DURACION_TANDA_S = 0.1
 # LAS ÓRDENES DEL OPERADOR VAN ANTES. Mientras hay una escritura en marcha no
 # se lanzan tandas nuevas de lectura por turnos ni de contraste: la orden no
@@ -137,6 +142,8 @@ class SubscriptionHandler:
         # quien construya el handler a mano (pruebas).
         self._tags_store = tags_store
         self._tags: List[TagInfo] = []
+        # (lista, largo, índice) para `nombre_real`; ver ahí.
+        self._indice_nombres: Optional[tuple] = None
         if tags_store is not None:
             try:
                 self._tags = tags_store.cargar(plc_id)
@@ -216,6 +223,13 @@ class SubscriptionHandler:
         self._pos_rapidos: int = 0
         self._pos_lentos: int = 0
         self._tarea_sondeo: Optional[asyncio.Task] = None
+        # Lo que se termina de hacer con el PLC ya en línea (lectura
+        # registrada, valores sueltos): ver `_rematar_arranque`.
+        self._tarea_remate: Optional[asyncio.Task] = None
+        # Cuánto tardó cada paso de la última conexión, en segundos. Sale en
+        # `/health` (`arranque`): es lo que deja ver, en una planta de
+        # verdad, en qué se va el tiempo entre «conectado» y «en línea».
+        self._arranque: Dict[str, float] = {}
         # «A la vista»: se rehace solo cuando cambia lo que dicen las
         # vistas o cambia el reparto (`_actualizar_vista`).
         self._vista: List[TagInfo] = []
@@ -269,6 +283,7 @@ class SubscriptionHandler:
             except asyncio.CancelledError:
                 pass
         await self._parar_sondeo()
+        await self._parar_remate()
         try:
             await self._driver.disconnect()
         except Exception as exc:  # noqa: BLE001
@@ -454,6 +469,8 @@ class SubscriptionHandler:
             # lleva vistos: un programa grande tarda unos segundos y la
             # vista puede decirlo en vez de enseñar «0 variables».
             "fase": self.fase,
+            # Cuánto tardó cada paso de la última conexión (segundos).
+            "arranque": dict(self._arranque),
             "explorados": int(getattr(self._driver, "progreso_browse", 0) or 0),
             # Cuántas variables de este PLC usa el proyecto, y cómo se
             # reparten las que no caben en la subscription.
@@ -613,6 +630,29 @@ class SubscriptionHandler:
         """Los tags conocidos de este PLC (último browse, o el guardado)."""
         return list(self._tags)
 
+    def sin_catalogo(self) -> bool:
+        """True mientras este PLC no ha publicado ninguna variable todavía."""
+        return not self._tags
+
+    def nombre_real(self, nombre: str) -> Optional[str]:
+        """
+        El nombre con el que este PLC publica el tag `nombre`.
+
+        Si existe tal cual, es ese. Si no, se busca el ÚNICO tag del catálogo
+        que solo se diferencia en lo que no se ve (espacios dobles o duros,
+        mayúsculas, comillas); ver `app/core/claves.py`. None si no hay.
+
+        El índice se rehace solo cuando cambia el catálogo (la lista se
+        reemplaza entera en cada browse, nunca se modifica en el sitio).
+        """
+        tags = self._tags
+        indice = self._indice_nombres
+        if indice is None or indice[0] is not tags or indice[1] != len(tags):
+            indice = (tags, len(tags),
+                      IndiceNombres(t.full_name for t in tags))
+            self._indice_nombres = indice
+        return indice[2].resolver(nombre)
+
     def adoptar_catalogo(self, tags: List[TagInfo]) -> bool:
         """
         Toma como catálogo una lista que viene de FUERA (un proyecto
@@ -713,13 +753,17 @@ class SubscriptionHandler:
         self._releer_pedido = False
         # Asegurar estado limpio antes de (re)conectar.
         await self._parar_sondeo()
+        await self._parar_remate()
         try:
             await self._driver.disconnect()
         except Exception:  # noqa: BLE001
             pass
 
         self.fase = "conectando"
+        t0 = time.monotonic()
+        self._arranque = {}
         await self._driver.connect()
+        t_conectado = time.monotonic()
         # Lo que quedara de la conexión anterior ya no es «el valor actual»:
         # desde aquí el snapshot solo tiene lo que se lea en ESTA conexión.
         self._snapshot = {}
@@ -735,6 +779,7 @@ class SubscriptionHandler:
         anteriores = list(self._tags)
         self._fijar_catalogo(await self._driver.browse_tags())
         self._log(logging.INFO, "Browse completo: %d tags.", len(self._tags))
+        t_descubierto = time.monotonic()
         # Antes de difundir nada: así el catálogo que reciben las vistas y la
         # lista de escritura que piden a continuación ya cuentan lo mismo.
         await self._avisar_catalogo(anteriores)
@@ -760,13 +805,25 @@ class SubscriptionHandler:
             difundido = await self._difundir_snapshot()
 
         # Crear la subscription en tiempo real (y repartir lo que no quepa).
+        #
+        # SIN la lectura registrada: registrar los nodos es un atajo para
+        # leer más barato, no un requisito para estar en línea, y con un
+        # programa de 8.000 variables son diecisiete peticiones en las que
+        # la CPU resuelve cada nombre. Se hace DESPUÉS de avisar «en línea»
+        # (ver `_rematar_arranque`): en planta la tarjeta del PLC se quedaba
+        # en «preparando…» mientras tanto, con todas las variables ya a la
+        # vista.
         self.fase = "suscribiendo"
-        await self._suscribir()
+        t_antes_sub = time.monotonic()
+        await self._suscribir(registrar=False)
+        t_suscrito = time.monotonic()
 
         # Valor actual de los tags que todavía no lo tienen (los que no
-        # trajo el descubrimiento ni ha entregado ya la subscription).
+        # trajo el descubrimiento ni ha entregado ya la subscription). Solo
+        # la lectura EN BLOQUE: los pocos que el bloque no traiga se
+        # reintentan sueltos después, sin retrasar el «en línea».
         self.fase = "leyendo"
-        cargados = await self._cargar_snapshot_inicial()
+        cargados = await self._cargar_snapshot_inicial(sueltos=False)
 
         # ── DIFUNDIR LOS TAGS A LAS VISTAS QUE YA ESTÁN ABIERTAS ──────
         #
@@ -800,13 +857,124 @@ class SubscriptionHandler:
             await self._difundir_snapshot()
 
         # Notificar a los clientes WS que este PLC está conectado.
+        #
+        # LA FASE VA ANTES QUE EL AVISO. La vista de Conexión PLC vuelve a
+        # pedir `/health` en cuanto recibe este `status`; si la fase se
+        # cambiaba después de difundirlo, esa petición aún veía «leyendo» y
+        # la tarjeta seguía en «preparando…» hasta su siguiente sondeo.
+        self._avisado_conectado = True
+        self.fase = "en_linea"
+        t_listo = time.monotonic()
+        self._arranque = {
+            "conectar_s": round(t_conectado - t0, 3),
+            "descubrir_s": round(t_descubierto - t_conectado, 3),
+            # Avisar del catálogo y mandar el primer snapshot a las vistas.
+            "difundir_s": round(t_antes_sub - t_descubierto, 3),
+            "suscribir_s": round(t_suscrito - t_antes_sub, 3),
+            "leer_s": round(t_listo - t_suscrito, 3),
+            "total_s": round(t_listo - t0, 3),
+            # De tener las variables a la vista a decir «en línea»: lo que
+            # la tarjeta del PLC pasa en «preparando…».
+            "preparando_s": round(t_listo - t_descubierto, 3),
+        }
+        self._log(logging.INFO,
+                  "En línea en %.1f s (conectar %.1f, descubrir %.1f, "
+                  "difundir %.1f, suscribir %.1f, leer %.1f).",
+                  self._arranque["total_s"], self._arranque["conectar_s"],
+                  self._arranque["descubrir_s"], self._arranque["difundir_s"],
+                  self._arranque["suscribir_s"], self._arranque["leer_s"])
         await self._manager.broadcast(
             {"timestamp": _ahora_iso(), "type": "status",
              "plc": self.plc_id, "status": "conectado"}
         )
-        self._avisado_conectado = True
-        self.fase = "en_linea"
         self._arrancar_sondeo()
+        self._arrancar_remate()
+
+    def _arrancar_remate(self) -> None:
+        """Lanza, sin esperar, lo que quedó pendiente del arranque."""
+        anterior = self._tarea_remate
+        if anterior is not None and not anterior.done():
+            anterior.cancel()
+        self._tarea_remate = asyncio.create_task(self._rematar_arranque())
+
+    async def _parar_remate(self) -> None:
+        tarea, self._tarea_remate = self._tarea_remate, None
+        if tarea is None:
+            return
+        tarea.cancel()
+        try:
+            await tarea
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            self._log(logging.DEBUG, "El remate del arranque acabó con: %s", exc)
+
+    async def _rematar_arranque(self) -> None:
+        """
+        Lo que NO hace falta para estar en línea, ya con el PLC en línea:
+
+          1. la LECTURA REGISTRADA de lo que se lee por turnos (un atajo: sin
+             ella se lee igual, por el NodeId de siempre);
+          2. los valores que la lectura inicial en bloque no trajo, de uno
+             en uno (en algunos protocolos un tag malo tumba el bloque y los
+             demás, sueltos, sí se leen).
+
+        Antes las dos cosas iban DENTRO del arranque, y la tarjeta del PLC
+        decía «preparando…» hasta que acababan.
+        """
+        try:
+            inicio = time.monotonic()
+            registrar = getattr(self._driver, "registrar_lectura", None)
+            if registrar is not None and self._hay_turnos():
+                # Primero lo que más se lee, por si el servidor tiene un
+                # tope. A trozos, y cediendo el paso a las órdenes del
+                # operador: una escritura no espera a que acabe el registro.
+                nodos = ([t.node_id for t in self._fijos]
+                         + [t.node_id for t in self._rapidos]
+                         + [t.node_id for t in self._lentos]
+                         + [t.node_id for t in self._monitorizados])
+                for i in range(0, len(nodos), LOTE_REMATE):
+                    if not self._running or not self._en_linea():
+                        return
+                    await self._ceder_a_ordenes()
+                    try:
+                        await registrar(nodos[i:i + LOTE_REMATE])
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        self._log(logging.DEBUG,
+                                  "Sin lectura registrada: %s", exc)
+                        break
+                    # Un respiro entre trozos: la lectura por turnos y las
+                    # notificaciones van por la misma sesión.
+                    await asyncio.sleep(0)
+            self._arranque["registrar_s"] = round(time.monotonic() - inicio, 3)
+            faltan = [t for t in self._tags
+                      if t.full_name not in self._snapshot]
+            # Solo si son pocos: si son cientos es que la lectura no va, y
+            # ya llegarán por su camino (subscription o lectura por turnos).
+            if not faltan or len(faltan) > LOTE_SONDEO:
+                return
+            for info in faltan:
+                if not self._running or not self._en_linea():
+                    return
+                if info.full_name in self._snapshot:
+                    continue        # llegó entre tanto por otro camino
+                await self._ceder_a_ordenes()
+                try:
+                    tv = await self._driver.read_tag(info.node_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    self._log(logging.DEBUG, "No se pudo leer el valor "
+                              "inicial de %s: %s", info.full_name, exc)
+                    continue
+                if tv is not None and info.full_name not in self._snapshot:
+                    await self._difundir_valor(tv)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._log(logging.DEBUG, "Remate del arranque: %s", exc)
 
     async def _difundir_snapshot(self) -> bool:
         """Manda a las vistas abiertas el snapshot de TODOS los PLCs."""
@@ -820,13 +988,19 @@ class SubscriptionHandler:
                       "No se pudo difundir el snapshot al conectar: %s", exc)
             return False
 
-    async def _cargar_snapshot_inicial(self) -> int:
+    async def _cargar_snapshot_inicial(self, sueltos: bool = True) -> int:
         """
         Valor actual de los tags que aún no lo tienen, para un snapshot
         inmediato sin esperar al primer cambio. EN BLOQUE: una petición por
         cada 250 tags, no una por tag (5.500 lecturas sueltas eran otros
         cuarenta segundos de arranque). Un tag que falle no rompe el
         proceso. Devuelve cuántos valores cargó.
+
+        Con `sueltos=False`, si hubo lectura en bloque no se reintenta de
+        uno en uno lo que el bloque no trajo: eso lo hace el remate del
+        arranque, con el PLC ya en línea. Un driver sin lectura en bloque
+        (o al que le falle entera) sigue leyendo tag a tag aquí: es su
+        única forma de tener valores al conectar.
         """
         faltan = [t for t in self._tags if t.full_name not in self._snapshot]
         if not faltan:
@@ -853,7 +1027,7 @@ class SubscriptionHandler:
             # entero y los demás, de uno en uno, sí se leen. Solo si son
             # pocos; si son cientos es que la lectura no va, y esperar a
             # cada uno retrasaría el arranque (ya llegarán por su camino).
-            if len(faltan) > LOTE_SONDEO:
+            if len(faltan) > LOTE_SONDEO or not sueltos:
                 return cargados
         for info in faltan:
             try:
@@ -956,9 +1130,12 @@ class SubscriptionHandler:
         return max(LOTE_MINIMO,
                    min(LOTE_SONDEO, int(DURACION_TANDA_S / por_variable)))
 
-    async def _suscribir(self) -> None:
+    async def _suscribir(self, registrar: bool = True) -> None:
         """
         Crea la subscription y reparte las variables.
+
+        `registrar=False` deja la lectura registrada para después (solo al
+        conectar: ver `_rematar_arranque`).
 
         EL ORDEN IMPORTA. La CPU admite un número fijo de MonitoredItems
         (1.000 en una 1511/1513) y se los queda quien llega primero. Antes
@@ -991,7 +1168,8 @@ class SubscriptionHandler:
         self._cambios_sin_sub = 0
         self._sospechosos = {}
         self._repartir()
-        await self._registrar_lecturas()
+        if registrar:
+            await self._registrar_lecturas()
         # Al conectar, la lectura por turnos arranca al final (cuando ya
         # está todo listo). Aquí solo hace falta si la subscription se ha
         # rehecho con el PLC ya en marcha y ahora sí hay algo que leer.

@@ -13,6 +13,11 @@
 # Desde la 1.6.5 corre además tools/probar_aviso_campo.mjs (el texto del
 # aviso de un campo de receta sin tag).
 #
+# Desde la 1.6.6 corre además tools/probar_vista_grande.mjs (los
+# desplegables de tags, las gráficas con bools y las claves del histórico
+# con 8.319, 20.000 y 50.000 variables). Las pruebas largas, con el servidor
+# y un navegador de verdad, van aparte: .github/workflows/pruebas-carga.yml.
+#
 # Se lanza al subir a Claude-op un cambio del servidor, de la vista o de las
 # herramientas, y a mano desde la pestaña Actions. No publica nada.
 
@@ -90,6 +95,13 @@ jobs:
       # ninguna pantalla.
       - name: Aviso del campo de receta
         run: node tools/probar_aviso_campo.mjs
+
+      # Los desplegables de tags con miles de variables (cuántas opciones se
+      # pintan y cuánto tarda la búsqueda), los bools en las gráficas y las
+      # claves del histórico escritas con otros espacios, mayúsculas o
+      # comillas. Solo la lógica: no abre ninguna pantalla.
+      - name: Vista con miles de variables
+        run: node tools/probar_vista_grande.mjs
 
       - name: Construir
         working-directory: frontend

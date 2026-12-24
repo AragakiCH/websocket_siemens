@@ -48,6 +48,7 @@
 // renderizador recibe `interactivo`.
 // =========================================================================
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { aNumeroGraficable, esGraficable } from './graficables';
 import { createPortal } from 'react-dom';
 import {
   LineChartIcon,
@@ -643,6 +644,8 @@ interface ParamsOpciones {
   nombres: string[];
   colores: string[];
   grosores: number[];
+  /** Series que son un BOOL: se dibujan en escalón también en vivo. */
+  escalones: boolean[];
   ancho: number;
   alto: number;
   tema: TemaGrafico;
@@ -827,8 +830,12 @@ function construirOpciones(p: ParamsOpciones): uPlot.Options {
         // `u.data`, la leyenda lo enseña… y el gráfico sale en blanco. uPlot
         // decide solo cuándo pintarlos según lo separados que estén, que es
         // justo el criterio que hace falta.
-        if (!p.historico) serie.points = { show: false };
-        else {
+        if (!p.historico) {
+          serie.points = { show: false };
+          // Un bool no pasa por 0,5 entre dos lecturas: en escalón, no en
+          // rampa. Las analógicas siguen con la línea de siempre.
+          if (p.escalones[i]) serie.paths = uPlot.paths.stepped!({ align: 1 });
+        } else {
           // HISTÓRICO: el historizador guarda POR CAMBIO, así que cada serie
           // mantiene su valor hasta el siguiente (ver historico.ts) y se
           // dibuja en ESCALÓN — una rampa entre dos cambios separados
@@ -907,6 +914,19 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
         .join('|'),
     ]
   );
+
+  // ¿La serie es un bool? El tipo de una variable no cambia, así que se
+  // recuerda en cuanto se ve: buscarla entre miles en cada lectura no.
+  const tiposBool = useRef(new Map<string, boolean>());
+  const esBool = (variableId: string): boolean => {
+    const visto = tiposBool.current.get(variableId);
+    if (visto !== undefined) return visto;
+    const v = variables.find((x) => x.id === variableId);
+    if (!v) return false;
+    const b = v.type === 'bool';
+    tiposBool.current.set(variableId, b);
+    return b;
+  };
 
   const caja = useRef<HTMLDivElement>(null);
   const contenedor = useRef<HTMLDivElement>(null);
@@ -1384,6 +1404,7 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
     nombres: dibujables.map(({ s }) => s.etiqueta),
     colores: dibujables.map(({ s, i }) => colorEfectivo(s.color, i, isDark)),
     grosores: dibujables.map(({ s }) => s.grosor ?? 2),
+    escalones: dibujables.map(({ s }) => esBool(s.variableId)),
     isDark,
     colorRejilla,
     colorTinta,
@@ -1421,6 +1442,7 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
         nombres,
         colores,
         grosores,
+        escalones: dibujables.map(({ s }) => esBool(s.variableId)),
         ancho: marco.clientWidth,
         alto: marco.clientHeight,
         tema,
@@ -1632,9 +1654,7 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
       return null;
     }
     const v = variables.find((x) => x.id === variableId);
-    if (!v || v.value === null || v.value === undefined) return null;
-    const n = typeof v.value === 'number' ? v.value : Number(v.value);
-    return Number.isFinite(n) ? n : null;
+    return v ? aNumeroGraficable(v.value) : null;
   };
 
   /**
@@ -1648,9 +1668,7 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
    */
   const valorVivo = (variableId: string): number | null => {
     const v = variables.find((x) => x.id === variableId);
-    if (!v || v.value === null || v.value === undefined) return null;
-    const n = typeof v.value === 'number' ? v.value : Number(v.value);
-    return Number.isFinite(n) ? n : null;
+    return v ? aNumeroGraficable(v.value) : null;
   };
 
   // Prefijo compartido por todos los nombres, para no gastar la leyenda en
@@ -3281,6 +3299,9 @@ function useGrupos(activo: boolean) {
   return { grupos, cargando, error };
 }
 
+/** Filas que pinta la lista de «añadir varias» antes de pedir que se filtre. */
+const MAX_FILAS_ELEGIR = 300;
+
 /**
  * Añadir MUCHAS variables de una vez.
  *
@@ -3316,7 +3337,7 @@ function SelectorVarias({
 }: {
   /** Variables que el grupo del historizador guarda. `null` = no filtra. */
   delGrupo: { id: string; name: string }[] | null;
-  /** Todas las numéricas seleccionadas en Controladores. */
+  /** Todas las numéricas y booleanas seleccionadas en Controladores. */
   todas: { id: string; name: string }[];
   yaPuestas: Set<string>;
   onAñadir: (ids: string[]) => void;
@@ -3365,7 +3386,7 @@ function SelectorVarias({
           <p className="mb-2 text-[10px] leading-relaxed text-slate-400">
             {soloGrupo
               ? 'Solo los tags que este grupo guarda. Del resto no hay ni una fila en la tabla, así que saldrían como series vacías.'
-              : 'Todas las numéricas de Controladores. Las que el grupo no guarde saldrán sin datos.'}
+              : 'Todas las numéricas y booleanas de Controladores. Las que el grupo no guarde saldrán sin datos.'}
           </p>
         </>
       )}
@@ -3387,7 +3408,7 @@ function SelectorVarias({
           'Ninguna coincide con el filtro.'}
           </p> :
 
-        vistas.map((v) =>
+        vistas.slice(0, MAX_FILAS_ELEGIR).map((v) =>
         <label
           key={v.id}
           className="flex cursor-pointer items-center gap-2 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-navy-slate/40">
@@ -3402,6 +3423,13 @@ function SelectorVarias({
               </span>
             </label>
         )
+        }
+        {/* Con miles de candidatas se pinta un tramo: el filtro mira en todas
+            y «Marcar las N del filtro» las marca todas, se vean o no. */}
+        {vistas.length > MAX_FILAS_ELEGIR &&
+        <p className="px-2 py-1.5 text-center text-[10px] text-slate-400">
+            Se muestran {MAX_FILAS_ELEGIR} de {vistas.length}. Escribe en el filtro para ver las demás.
+          </p>
         }
       </div>
 
@@ -3543,11 +3571,9 @@ function InspectorTrend({ config, setConfig }: InspectorCtx) {
     return textoMemoriaDe(c.retencionSeg, unidadMemoriaDe(c.retencionSeg));
   });
 
-  // Solo numéricas: una tendencia de un bool sería una escalera entre 0 y 1 y
-  // de un texto no se puede dibujar nada.
-  const numericas = selectedVariables.filter(
-    (v) => v.type === 'int' || v.type === 'double'
-  );
+  // Numéricas y BOOLEANAS (desde 1.6.6: un bool se dibuja como 0 o 1, en
+  // escalón). De un texto no se puede dibujar nada.
+  const numericas = selectedVariables.filter((v) => esGraficable(v.type));
 
   const set = (patch: Partial<ConfigTrend>) => setConfig({ ...cfg, ...patch });
 
@@ -3669,8 +3695,8 @@ function InspectorTrend({ config, setConfig }: InspectorCtx) {
 
         {numericas.length === 0 && (
           <p className="mb-2 rounded-lg bg-amber-50 px-2.5 py-2 text-[11px] leading-relaxed text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
-            No hay variables numéricas seleccionadas. Márcalas en Configuración
-            → Controladores para poder graficarlas.
+            No hay variables numéricas ni booleanas seleccionadas. Márcalas en
+            Configuración → Controladores para poder graficarlas.
           </p>
         )}
 

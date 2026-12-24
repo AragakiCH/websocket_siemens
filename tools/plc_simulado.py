@@ -193,6 +193,10 @@ def _instalar() -> None:
             STATS["rechazo_registro"] += 1
             raise ua.uaerrors.BadTooManyOperations()
         await _tardar("RegisterNodes", len(nodes))
+        # Una CPU de verdad resuelve aquí cada nombre simbólico: registrar
+        # miles de nodos le cuesta bastante más que leerlos ya registrados.
+        if CFG.latencia_registro_us > 0:
+            await asyncio.sleep(len(nodes) * CFG.latencia_registro_us / 1e6)
         salida = []
         for n in nodes:
             _reg_seq += 1
@@ -705,6 +709,9 @@ if __name__ == "__main__":
                    help="extra por nodo dentro de la petición (µs)")
     p.add_argument("--latencia-item-reg-us", type=float, default=-1.0,
                    help="extra por nodo REGISTRADO (defecto: igual que sin registrar)")
+    p.add_argument("--latencia-registro-us", type=float, default=0.0,
+                   help="Lo que tarda de MÁS RegisterNodes por cada nodo, en "
+                        "microsegundos (la CPU resuelve cada nombre).")
     p.add_argument("--tope-items", type=int, default=1000,
                    help="MonitoredItems que admite (0 = sin tope)")
     p.add_argument("--actividad", type=int, default=200,

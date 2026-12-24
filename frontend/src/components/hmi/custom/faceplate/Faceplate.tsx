@@ -31,10 +31,17 @@
 //   · No hay versiones ni aviso de «esta instancia se hizo con la v1».
 //   · Los parámetros son tags. Todavía no se pueden pasar textos ni rangos.
 // =========================================================================
-import { Suspense, lazy, useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { BoxIcon, Loader2Icon, AlertTriangleIcon } from 'lucide-react';
 import type { CustomWidgetDef, RenderCtx, InspectorCtx } from '../types';
 import { useAppStore } from '../../../../context/AppStore';
+import {
+  BuscadorOpciones,
+  OpcionesDeGrupos,
+  useCatalogoEstable,
+  useFiltroOpciones,
+} from '../../../ui/Field';
+import { UMBRAL_BUSCADOR, type GrupoOpciones } from '../../../ui/opciones';
 import { NUEVA_CONSTANTE, PanelConstante, grupoConstantes, useConstantes } from './Constantes';
 import {
   listarPantallas,
@@ -224,9 +231,63 @@ function Instancia({ widget, interactivo }: RenderCtx) {
 
 // ─── Panel del Inspector ─────────────────────────────────────────
 
+/**
+ * El desplegable del tag de UN parámetro. Con un PLC grande no pinta las
+ * miles de variables del tipo: pinta las primeras y lleva un buscador encima
+ * que llega a todas (ver components/ui/opciones.ts).
+ */
+function SelectorTagParametro({
+  valor,
+  grupos,
+  onCambiar,
+}: {
+  valor: string;
+  grupos: GrupoOpciones[];
+  onCambiar: (v: string) => void;
+}) {
+  const [busca, setBusca] = useState('');
+  const filtro = useFiltroOpciones(grupos, busca, valor);
+  return (
+    <>
+      {filtro.total > UMBRAL_BUSCADOR && (
+        <BuscadorOpciones
+          valor={busca}
+          onCambiar={setBusca}
+          coinciden={filtro.coinciden}
+          total={filtro.total}
+          compacto
+        />
+      )}
+      <select
+        value={valor}
+        onChange={(e) => onCambiar(e.target.value)}
+        className="w-full cursor-pointer rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-navy outline-none transition focus:border-siemens focus:ring-2 focus:ring-siemens/20 dark:border-navy-slate dark:bg-navy dark:text-slate-100"
+      >
+        <OpcionesDeGrupos grupos={filtro.grupos} ocultas={filtro.ocultas} />
+      </select>
+    </>
+  );
+}
+
 function InspectorFaceplate({ config, setConfig }: InspectorCtx) {
   const cfg = leerConfigFaceplate(config);
   const { variables } = useAppStore();
+  // Las opciones de cada tipo, una vez por catálogo y no en cada lectura del
+  // PLC: `variables` llega nueva varias veces por segundo, pero qué variables
+  // hay (id, nombre, tipo) casi nunca cambia.
+  const catalogo = useCatalogoEstable(variables);
+  const opcionesPorTipo = useMemo(() => {
+    const porTipo = new Map<string, { label: string; value: string }[]>();
+    for (const v of catalogo) {
+      // Sin las constantes: van en su propio grupo.
+      if (v.id.startsWith('constante|')) continue;
+      const lista = porTipo.get(v.type);
+      if (lista) lista.push({ label: v.name, value: v.id });
+      else porTipo.set(v.type, [{ label: v.name, value: v.id }]);
+    }
+    return porTipo;
+  }, [catalogo]);
+  const idsCatalogo = useMemo(() => new Set(catalogo.map((v) => v.id)), [catalogo]);
   const { tipos, cargando } = useTipos();
 
   // La pantalla que se está editando. Es la que NO se puede elegir como tipo:
@@ -309,12 +370,10 @@ function InspectorFaceplate({ config, setConfig }: InspectorCtx) {
             // booleana para una corriente es ofrecer un enlace que no va a
             // funcionar y que sólo se descubre mirando el panel en planta.
             // (Sin las constantes: van en su propio grupo, más abajo.)
-            const compatibles = variables.filter(
-              (v) => v.type === p.tipo && !v.id.startsWith('constante|')
-            );
+            const compatibles = opcionesPorTipo.get(p.tipo) ?? [];
             const grupoK = grupoConstantes(constantes.lista, p.tipo);
             const elegida = cfg.params[p.id] ?? '';
-            const huerfana = !!elegida && !variables.some((v) => v.id === elegida);
+            const huerfana = !!elegida && !idsCatalogo.has(elegida);
             return (
               // <div> y no <label>: debajo va el panel de la constante, con sus
               // propios campos, y un <label> llevaría cada clic al <select>.
@@ -325,45 +384,35 @@ function InspectorFaceplate({ config, setConfig }: InspectorCtx) {
                   </span>
                   <code className="text-[10px] text-slate-400">{p.tipo}</code>
                 </span>
-                <select
-                  value={elegida}
-                  onChange={(e) => {
+                <SelectorTagParametro
+                  valor={elegida}
+                  grupos={[
+                    { label: '', options: [{ label: '— Sin asignar —', value: '' }] },
+                    ...(grupoK ? [grupoK] : []),
+                    { label: 'Tags', options: compatibles },
+                    // La que estaba puesta y ya no existe se conserva en la
+                    // lista: quitarla en silencio borraría el enlace sin que
+                    // nadie se entere de que el tag desapareció.
+                    ...(huerfana
+                      ? [{
+                          label: 'Asignada',
+                          options: [{
+                            label: `${elegida.startsWith('constante|') ? 'Constante borrada' : elegida} (ya no existe)`,
+                            value: elegida,
+                          }],
+                        }]
+                      : []),
+                  ]}
+                  onCambiar={(v) => {
                     // «+ Nueva constante…» no se asigna: abre el formulario.
-                    if (e.target.value === NUEVA_CONSTANTE) {
+                    if (v === NUEVA_CONSTANTE) {
                       setCreandoConstante(p.id);
                       return;
                     }
                     setCreandoConstante(null);
-                    ponerTag(p.id, e.target.value);
+                    ponerTag(p.id, v);
                   }}
-                  className="w-full cursor-pointer rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-navy outline-none transition focus:border-siemens focus:ring-2 focus:ring-siemens/20 dark:border-navy-slate dark:bg-navy dark:text-slate-100"
-                >
-                  <option value="">— Sin asignar —</option>
-                  {grupoK && (
-                    <optgroup label={grupoK.label}>
-                      {grupoK.options.map((o) => (
-                        <option key={o.value} value={o.value}>
-                          {o.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  <optgroup label="Tags">
-                    {compatibles.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                  {/* La que estaba puesta y ya no existe se conserva en la
-                      lista: quitarla en silencio borraría el enlace sin que
-                      nadie se entere de que el tag desapareció. */}
-                  {huerfana && (
-                    <option value={elegida}>
-                      {elegida.startsWith('constante|') ? 'Constante borrada' : elegida} (ya no existe)
-                    </option>
-                  )}
-                </select>
+                />
                 <PanelConstante
                   faceplate={cfg.tipo}
                   tipo={p.tipo}

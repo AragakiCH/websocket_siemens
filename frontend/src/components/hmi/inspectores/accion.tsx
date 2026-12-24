@@ -17,7 +17,7 @@
 // La barrera de verdad sigue estando en el servidor: esto es comodidad, no
 // seguridad. Quien llame al endpoint a mano se topa con lo mismo.
 // =========================================================================
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import type { InspectorCtx } from '../custom/types';
 import {
   leerAccion,
@@ -49,7 +49,7 @@ import {
 } from '../custom/faceplate/Constantes';
 import { useAppStore } from '../../../context/AppStore';
 import { PREFIJO_PARAM } from '../../../utils/designStorage';
-import { BuscadorOpciones, filtrarGrupos } from '../../ui/Field';
+import { BuscadorOpciones, OpcionesDeGrupos, useFiltroOpciones } from '../../ui/Field';
 import { salidaDeEntrada } from '../../../utils/funciones';
 
 type GrupoOpc = { label: string; options: { label: string; value: string }[] };
@@ -68,7 +68,7 @@ function SelectorParametro({
   onCambiar: (v: string) => void;
 }) {
   const [busca, setBusca] = useState('');
-  const filtro = filtrarGrupos(grupos, busca, valor);
+  const filtro = useFiltroOpciones(grupos, busca, valor);
   return (
     <>
       <BuscadorOpciones
@@ -83,21 +83,7 @@ function SelectorParametro({
         onChange={(e) => onCambiar(e.target.value)}
         className="w-full cursor-pointer rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-navy outline-none transition focus:border-siemens focus:ring-2 focus:ring-siemens/20 dark:border-navy-slate dark:bg-navy dark:text-slate-100"
       >
-        {filtro.grupos.map((g, i) => {
-          if (g.options.length === 0) return null;
-          const opciones = g.options.map((o) => (
-            <option key={o.value} value={o.value}>
-              {o.label}
-            </option>
-          ));
-          return g.label ? (
-            <optgroup key={g.label + i} label={g.label}>
-              {opciones}
-            </optgroup>
-          ) : (
-            <Fragment key={'_' + i}>{opciones}</Fragment>
-          );
-        })}
+        <OpcionesDeGrupos grupos={filtro.grupos} ocultas={filtro.ocultas} />
       </select>
     </>
   );
@@ -372,6 +358,18 @@ export function InspectorAccion({
       vivo = false;
     };
   }, [revision]);
+
+  // Las opciones de «Tag a escribir», una vez por lista. Con «Habilitar
+  // todas» en un PLC grande son miles: el desplegable pinta las primeras y
+  // el buscador de encima llega a todas (ver components/ui/opciones.ts).
+  const opcionesPermitidos = useMemo(
+    () =>
+      permitidos.map((p) => ({
+        value: unirId(p.plc_id, p.tag),
+        label: p.descripcion ? `${p.descripcion} · ${p.tag}` : p.tag,
+      })),
+    [permitidos]
+  );
 
   const set = (parche: Partial<AccionWidget>) =>
     setConfig({ ...config, accion: { ...accion, ...parche } });
@@ -762,31 +760,30 @@ export function InspectorAccion({
 
       {ACCIONES_DE_PLC.includes(accion.tipo) && (
         <>
-          <label className="block">
+          {/* <div> y no <label>: lleva un buscador encima, y pulsar el
+              rótulo enfocaría el buscador en vez del desplegable. */}
+          <div className="block">
             <span className="mb-1 block text-xs font-medium text-slate-500 dark:text-slate-400">
               Tag a escribir
             </span>
-            <select
-              value={accion.tag}
-              onChange={(e) => set({ tag: e.target.value })}
-              className="w-full cursor-pointer rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-navy outline-none transition focus:border-siemens focus:ring-2 focus:ring-siemens/20 dark:border-navy-slate dark:bg-navy dark:text-slate-100"
-            >
-              <option value="">— Sin asignar —</option>
-              {permitidos.map((p) => {
-                const id = unirId(p.plc_id, p.tag);
-                return (
-                  <option key={id} value={id}>
-                    {p.descripcion ? `${p.descripcion} · ${p.tag}` : p.tag}
-                  </option>
-                );
-              })}
-              {huerfano && (
-                <option value={accion.tag}>
-                  {accion.tag} (ya no está habilitado)
-                </option>
-              )}
-            </select>
-          </label>
+            <SelectorParametro
+              valor={accion.tag}
+              grupos={[
+                { label: '', options: [{ label: '— Sin asignar —', value: '' }] },
+                { label: 'Habilitados para escritura', options: opcionesPermitidos },
+                ...(huerfano
+                  ? [{
+                      label: 'Asignado',
+                      options: [{
+                        label: `${accion.tag} (ya no está habilitado)`,
+                        value: accion.tag,
+                      }],
+                    }]
+                  : []),
+              ]}
+              onCambiar={(v) => set({ tag: v })}
+            />
+          </div>
 
           {accion.tipo === 'escribir' && (
             <label className="block">

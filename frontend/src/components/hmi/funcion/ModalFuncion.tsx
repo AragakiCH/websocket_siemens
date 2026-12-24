@@ -34,7 +34,7 @@ import {
   type Validacion,
 } from '../../../services/funcionesApi';
 import type { PlcVariable } from '../../../models/plc';
-import { filtrarGrupos } from '../../ui/Field';
+import { OpcionesDeGrupos, useFiltroOpciones } from '../../ui/Field';
 import {
   TIPOS_INTERNA,
   errorDeFuncion,
@@ -199,7 +199,7 @@ function FilaEntrada({
   onQuitar: () => void;
 }) {
   const [busca, setBusca] = useState('');
-  const filtro = filtrarGrupos(grupos, busca, variableId);
+  const filtro = useFiltroOpciones(grupos, busca, variableId);
   const tipo = !variableId
     ? '—'
     : salidaDeEntrada(variableId) !== null
@@ -223,23 +223,7 @@ function FilaEntrada({
         aria-label="Tag asociado"
         className={`${CAMPO} cursor-pointer font-medium`}
       >
-        {filtro.grupos.map((g, i) =>
-          g.options.length === 0 ? null : g.label ? (
-            <optgroup key={g.label + i} label={g.label}>
-              {g.options.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))}
-            </optgroup>
-          ) : (
-            g.options.map((o) => (
-              <option key={o.value} value={o.value}>
-                {o.label}
-              </option>
-            ))
-          )
-        )}
+        <OpcionesDeGrupos grupos={filtro.grupos} ocultas={filtro.ocultas} />
       </select>
       <Buscador valor={busca} onCambiar={setBusca} coinciden={filtro.coinciden} />
       <div

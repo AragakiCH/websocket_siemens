@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -27,6 +27,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { useAppStore } from '../context/AppStore';
+import { RealPLCService } from '../services/RealPLCService';
 import { UPDATE_RATE_OPTIONS, DataType, PlcVendor, VENDOR_LABEL } from '../models/plc';
 import { formatValue, formatValueFull } from '../utils/format';
 import { fetchRexrothPrograms } from '../services/rexrothApi';
@@ -275,6 +276,38 @@ function ChipDato({
   );
 }
 
+/** Filas que se pintan de entrada en las listas de variables, y de cuántas
+ *  en cuántas se piden más. */
+const TRAMO_FILAS = 200;
+const TRAMO_FILAS_MAS = 400;
+
+/** Pie de una lista recortada: cuántas se ven y un botón para ver más. */
+function MasFilas({
+  pintadas,
+  total,
+  onMas,
+}: {
+  pintadas: number;
+  total: number;
+  onMas: () => void;
+}) {
+  if (total <= pintadas) return null;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 px-4 py-2 text-[11px] text-slate-400 dark:border-navy-slate/60">
+      <span className="tabular-nums">
+        Se muestran {pintadas} de {total}. El buscador mira en todas.
+      </span>
+      <button
+        type="button"
+        onClick={onMas}
+        className="rounded-lg border border-slate-200 px-2.5 py-1 font-semibold text-slate-500 outline-none transition hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-siemens/40 dark:border-navy-slate dark:text-slate-300 dark:hover:bg-navy-slate/40"
+      >
+        Mostrar más
+      </button>
+    </div>
+  );
+}
+
 /** Celda de cabecera de tabla. */
 function Th({
   children,
@@ -520,6 +553,12 @@ export function Configuracion() {
   const [seccion, setSeccion] = useState<Seccion>(seccionInicial);
   const [plcSel, setPlcSel] = useState<string>('');
   const [buscaVar, setBuscaVar] = useState('');
+  // Cuántas filas se pintan de la tabla de variables y de «Lectura en vivo».
+  // Un S7-1500 grande trae más de 8000: pintarlas todas (y repintarlas con
+  // cada lectura del PLC) dejaba la pantalla parada. Se pinta un tramo y se
+  // pide más con un botón; el buscador sigue mirando en TODAS.
+  const [topeFilas, setTopeFilas] = useState(TRAMO_FILAS);
+  const [topeVivo, setTopeVivo] = useState(TRAMO_FILAS);
   const [bdCuenta, setBdCuenta] = useState({ total: 0, conectadas: 0 });
 
   // Cuántos tags hay habilitados para escritura, para la insignia del menú.
@@ -996,13 +1035,25 @@ export function Configuracion() {
   const plcInfoSel = plcs.find((p) => p.plc === plcSel) ?? null;
   const grupoSel = varGroups.find((g) => g.plcId === plcSel) ?? null;
 
+  // El texto del buscador va DIFERIDO: la caja responde a cada tecla al
+  // momento y el filtrado de miles de nombres va detrás, sin frenarla.
+  const buscaDiferida = useDeferredValue(buscaVar);
+  // Al cambiar de búsqueda o de controlador se vuelve al primer tramo.
+  useEffect(() => {
+    setTopeFilas(TRAMO_FILAS);
+    setTopeVivo(TRAMO_FILAS);
+  }, [buscaDiferida, plcSel]);
+
   const varsFiltradas = useMemo(() => {
-    const q = buscaVar.trim().toLowerCase();
+    const q = buscaDiferida.trim().toLowerCase();
     const vars = grupoSel?.vars ?? [];
     return q ? vars.filter((v) => v.name.toLowerCase().includes(q)) : vars;
-  }, [grupoSel, buscaVar]);
+  }, [grupoSel, buscaDiferida]);
 
-  const marcadasDelSel = (grupoSel?.vars ?? []).filter((v) => v.selected);
+  const marcadasDelSel = useMemo(
+    () => (grupoSel?.vars ?? []).filter((v) => v.selected),
+    [grupoSel]
+  );
 
   /**
    * Lo que se enseña en «Lectura en vivo», ya filtrado por el buscador.
@@ -1013,18 +1064,21 @@ export function Configuracion() {
    * se nota. Escribes «bVar1» y las dos se quedan en esas.
    */
   const vivoFiltrado = useMemo(() => {
-    const q = buscaVar.trim().toLowerCase();
+    const q = buscaDiferida.trim().toLowerCase();
     return q ? marcadasDelSel.filter((v) => v.name.toLowerCase().includes(q)) : marcadasDelSel;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [grupoSel, buscaVar]);
+  }, [marcadasDelSel, buscaDiferida]);
 
-  // Marcar o quitar de golpe lo que se está viendo. Usa el MISMO
-  // `toggleVariable` de siempre, una vez por variable: no hay un camino
-  // nuevo, solo se ahorra el clic repetido.
+  // Marcar o quitar de golpe TODO lo que coincide con el buscador (no solo
+  // el tramo pintado). Va en UN solo cambio: antes llamaba a `toggleVariable`
+  // una vez por variable, y cada llamada guardaba la selección entera y
+  // repintaba todo; con 8000 variables eran 8000 guardados y 8000 pintados
+  // seguidos, y el programa se quedaba parado.
   const marcarTodas = (valor: boolean) => {
+    const cambios: Record<string, boolean> = {};
     for (const v of varsFiltradas) {
-      if (v.selected !== valor) toggleVariable(v.id, valor);
+      if (v.selected !== valor) cambios[v.id] = valor;
     }
+    RealPLCService.aplicarSeleccion(cambios);
   };
 
   const plcsEnLinea = plcs.filter((p) => p.conectado).length;
@@ -1352,7 +1406,7 @@ export function Configuracion() {
                               </tr>
                             </thead>
                             <tbody>
-                              {varsFiltradas.map((v) => (
+                              {varsFiltradas.slice(0, topeFilas).map((v) => (
                                 <tr
                                   key={v.id}
                                   className="border-b border-slate-100 transition-colors last:border-0 hover:bg-slate-50/70 dark:border-navy-slate/50 dark:hover:bg-navy/40"
@@ -1404,6 +1458,11 @@ export function Configuracion() {
                               Ninguna variable coincide con «{buscaVar}».
                             </p>
                           )}
+                          <MasFilas
+                            pintadas={Math.min(topeFilas, varsFiltradas.length)}
+                            total={varsFiltradas.length}
+                            onMas={() => setTopeFilas((n) => n + TRAMO_FILAS_MAS)}
+                          />
                         </div>
                       </>
                     )}
@@ -1557,7 +1616,7 @@ export function Configuracion() {
                                 lo que mide la tabla. */}
                             <div className="mp-scroll mp-scroll-dark max-h-[26rem] overflow-y-auto">
                             <div className="grid grid-cols-2 gap-px bg-slate-100 dark:bg-navy-slate/60">
-                              {vivoFiltrado.map((v) => (
+                              {vivoFiltrado.slice(0, topeVivo).map((v) => (
                                 <div
                                   key={v.id}
                                   className="bg-white px-3 py-2.5 dark:bg-navy-soft"
@@ -1577,6 +1636,11 @@ export function Configuracion() {
                                 Ninguna variable marcada coincide con «{buscaVar}».
                               </p>
                             )}
+                            <MasFilas
+                              pintadas={Math.min(topeVivo, vivoFiltrado.length)}
+                              total={vivoFiltrado.length}
+                              onMas={() => setTopeVivo((n) => n + TRAMO_FILAS_MAS)}
+                            />
                             </div>
                           </Tarjeta>
                         )}
