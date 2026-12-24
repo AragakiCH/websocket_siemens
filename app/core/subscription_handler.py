@@ -259,6 +259,10 @@ class SubscriptionHandler:
         # Alguien pidió volver a descubrir las variables (ver
         # `pedir_relectura`). Lo recoge el watchdog en su siguiente vuelta.
         self._releer_pedido: bool = False
+        # Alguien acaba de cambiar lo que el proyecto usa (un grupo del
+        # histórico nuevo, por ejemplo): el reparto se revisa en la próxima
+        # vuelta del watchdog, no cuando toque. Ver `revisar_uso_pronto`.
+        self._revisar_pedido: bool = False
 
     # Prefijo del logger para distinguir PLCs en los logs.
     def _log(self, nivel: int, msg: str, *args) -> None:
@@ -1300,6 +1304,21 @@ class SubscriptionHandler:
     # ------------------------------------------------------------------ #
     # Lo que está EN PANTALLA
     # ------------------------------------------------------------------ #
+    def revisar_uso_pronto(self) -> None:
+        """
+        Ha cambiado lo que el proyecto usa (lo llama el PlcManager cuando se
+        da de alta, se cambia o se reanuda un grupo del histórico).
+
+        Sin esto, el reparto solo se revisaba cada `REVISION_PRIORIDAD_S`
+        (30 s): en una CPU con más variables que MonitoredItems, los tags de
+        un grupo recién creado seguían ese rato en la tanda lenta (una vuelta
+        cada 5 s) y un cambio más corto que eso no llegaba al histórico.
+        Aquí solo se deja apuntado; la revisión la hace el watchdog, que es
+        quien la hace siempre (así no se cruza con una reconexión).
+        """
+        self._ultima_revision = 0.0
+        self._revisar_pedido = True
+
     def avisar_vista(self) -> None:
         """
         Una vista ha cambiado de pantalla (lo llama el PlcManager). Despierta
@@ -1560,7 +1579,8 @@ class SubscriptionHandler:
             # de releer las variables, en vez de hacerla esperar la vuelta
             # entera.
             restante = float(self._settings.healthcheck_interval)
-            while restante > 0 and not self._releer_pedido:
+            while (restante > 0 and not self._releer_pedido
+                   and not self._revisar_pedido):
                 trozo = min(0.25, restante)
                 await asyncio.sleep(trozo)
                 restante -= trozo
@@ -1596,6 +1616,7 @@ class SubscriptionHandler:
             # La sesión vive. ¿Y la subscription? Ver `_reconciliar`.
             await self._reconciliar()
             # ¿Y sigue siendo ese el mejor reparto de las variables?
+            self._revisar_pedido = False
             await self._revisar_prioridad()
 
     async def _reconciliar(self) -> None:

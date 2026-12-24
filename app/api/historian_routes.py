@@ -36,7 +36,15 @@ router = APIRouter()
 
 
 async def _avisar(request: Request, sesion=None, accion: str = "") -> None:
-    """Difunde `config.updated` del recurso 'historicos' a todas las pantallas."""
+    """
+    Difunde `config.updated` del recurso 'historicos' a todas las pantallas,
+    y avisa a los PLCs de que ha cambiado lo que el histórico necesita leer
+    (para que los tags de un grupo nuevo se lean ya en cada ciclo).
+    """
+    try:
+        request.app.state.plc_manager.uso_cambiado()
+    except Exception:  # noqa: BLE001
+        pass
     try:
         await request.app.state.manager.difundir_config(
             "historicos", usuario_de(sesion), accion)

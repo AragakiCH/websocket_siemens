@@ -485,7 +485,10 @@ def pruebas(a: argparse.Namespace) -> None:
         "grupo_id": "motor_cambios", "db_id": "local", "tabla": "plc_prg",
         "tags": [mal_ten, f"{plc}|{BIT}"], "modo": "cambios", "activo": True})
     ck("alta de un grupo en modo cambios con el tag mal escrito", s == 200, (s, str(r)[:200]))
-    time.sleep(6.0)          # el servidor empieza a leer esos dos tags
+    # Al dar de alta el grupo el servidor pasa a leer sus tags en cada
+    # ciclo (antes tardaba hasta 30 s en enterarse y, mientras, un cambio
+    # corto se perdía).
+    time.sleep(6.0)
     ctl(f"pon {nodo[TEN]} 56")
     ck("en modo cambios también se guarda, con el nombre del PLC",
        bool(esperar(lambda: any(f.get("valor_num") == 56
@@ -503,14 +506,19 @@ def pruebas(a: argparse.Namespace) -> None:
     desde = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
     for valor in ("true", "false", "true"):
         ctl(f"pon {nodo[BIT]} {valor}")
-        time.sleep(2.5)
+        time.sleep(3.0)
 
     def del_bit():
         return [f.get("valor_num") for f in filas("motor_cambios", BIT, 500)]
-    vals = esperar(lambda: (lambda v: v if {0.0, 1.0} <= set(v) else None)(del_bit()),
+
+    def sin_repetir(v):
+        return [x for i, x in enumerate(v) if i == 0 or x != v[i - 1]]
+    vals = esperar(lambda: (lambda v: v if sin_repetir(v) == [1.0, 0.0, 1.0] else None)(del_bit()),
                    40, 1.0) or del_bit()
     ck("el bool llega al histórico como 0 y como 1, nada más",
        {0.0, 1.0} <= set(vals) and set(vals) <= {0.0, 1.0}, vals[:12])
+    ck("y no se pierde ningún cambio aunque el grupo sea recién creado "
+       "(tres cambios de 3 s: 1, 0, 1)", sin_repetir(vals) == [1.0, 0.0, 1.0], vals[:12])
     hasta = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
     s, r = llamar("POST", "/historian/motor_cambios/tendencia",
                   {"tags": [BIT], "desde": desde, "hasta": hasta, "puntos": 500})

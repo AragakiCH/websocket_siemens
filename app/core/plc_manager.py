@@ -716,6 +716,20 @@ class PlcManager:
         permanentes = getattr(self._tags_en_uso, "permanentes_de", None)
         return permanentes(plc_id) if permanentes is not None else frozenset()
 
+    def uso_cambiado(self) -> None:
+        """
+        Ha cambiado lo que el proyecto usa de los PLCs (un grupo del
+        histórico nuevo, cambiado o reanudado). Se olvida la cuenta guardada
+        y se pide a cada PLC que revise su reparto ya, en vez de a los 30 s.
+        """
+        invalidar = getattr(self._tags_en_uso, "invalidar", None)
+        if invalidar is not None:
+            invalidar()
+        for handler in list(self._handlers.values()):
+            revisar = getattr(handler, "revisar_uso_pronto", None)
+            if revisar is not None:
+                revisar()
+
     def _vista_cambiada(self) -> None:
         """
         Una vista ha cambiado de pantalla (o se ha conectado, o se ha ido).
