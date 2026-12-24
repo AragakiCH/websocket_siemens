@@ -20,6 +20,10 @@
 //      propiedades (antes, una por variable y por desplegable).
 //   5. Movimientos rápidos: saltar de pantalla en pantalla sin esperar.
 //   6. Cerrar y abrir: recargar la aplicación varias veces seguidas.
+//   7. Tendencias en la Vista previa: el ojo de la leyenda. Con una gráfica
+//      de valores grandes y otra de valores pequeños, se pulsa el ojo de la
+//      grande y se mira EN EL DIBUJO (los píxeles del gráfico) que desaparece
+//      del todo y que el eje Y se ajusta a la que queda; otro toque, y vuelve.
 //
 // En cada paso se mide cuánto tiempo seguido se queda el navegador sin poder
 // atender al ratón o al teclado (el «bloqueo» más largo del hilo principal),
@@ -246,6 +250,175 @@ async function tablaLista(pagina, segundos = 40) {
 }
 
 // ---------------------------------------------------------------------- //
+// ---------------------------------------------------------------------- //
+// 7 · El ojo de la leyenda de Tendencias
+// ---------------------------------------------------------------------- //
+// Dos colores que no usa ningún tema, para contar en el dibujo los píxeles
+// de cada línea sin confundirlos con la rejilla o los textos.
+const COLOR_PEQUENA = '#ff00ff';
+const COLOR_GRANDE = '#00ffff';
+const ID_TREND = 'prueba_ojo';
+
+/** Lo que hay DIBUJADO: píxeles de cada línea y alto que ocupa la pequeña. */
+const DIBUJO = `(() => {
+  const c = document.querySelector('.uplot canvas');
+  if (!c) return null;
+  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+  let a = 0, b = 0, aMin = 1e9, aMax = -1;
+  for (let y = 0; y < c.height; y += 1) {
+    for (let x = 0; x < c.width; x += 1) {
+      const i = (y * c.width + x) * 4;
+      if (d[i + 3] < 200) continue;
+      const R = d[i], G = d[i + 1], B = d[i + 2];
+      if (R > 200 && G < 80 && B > 200) {
+        a += 1; if (y < aMin) aMin = y; if (y > aMax) aMax = y;
+      } else if (R < 80 && G > 200 && B > 200) b += 1;
+    }
+  }
+  const ojo = (id) => {
+    const o = document.querySelector('[data-ojo-serie="' + id + '"]');
+    return o ? { opacidad: Number(getComputedStyle(o).opacity),
+      pulsado: o.getAttribute('aria-pressed') } : null;
+  };
+  return { alto: c.height, pequena: a, grande: b,
+    altoPequena: aMax >= aMin ? aMax - aMin + 1 : 0,
+    ojoPequena: ojo('ojo_a'), ojoGrande: ojo('ojo_b') };
+})()`;
+const textoDibujo = (d) => (d
+  ? `grande ${d.grande} px, pequeña ${d.pequena} px en ${d.altoPequena} de ${d.alto} px de alto`
+  : 'sin gráfico');
+const PULSAR_OJO_GRANDE = `(() => {
+  const o = document.querySelector('[data-ojo-serie="ojo_b"]');
+  if (!o) return false;
+  o.click();
+  return true;
+})()`;
+
+/** Dos variables del PLC que se mueven, una de valores mucho mayores. */
+async function parejaParaElOjo(plc) {
+  const leer = async () => {
+    const [, d] = await api('GET', `/tags?plc=${encodeURIComponent(plc)}`);
+    return new Map(((d && d.tags) || []).map((t) => [t.tag, t]));
+  };
+  const antes = await leer();
+  await dormir(2600);
+  const ahora = await leer();
+  const movidas = [...ahora.values()].filter((t) => {
+    const p = antes.get(t.tag);
+    return p && t.value !== null && t.value !== undefined && p.value !== t.value;
+  });
+  const grandes = movidas.filter((t) => t.type === 'Int16' && typeof t.value === 'number'
+    && t.value >= 800 && t.value < 29000);
+  const medianas = movidas.filter((t) => t.type === 'Float' && typeof t.value === 'number');
+  const bits = movidas.filter((t) => typeof t.value === 'boolean');
+  if (grandes.length && medianas.length) return [medianas[0], grandes[0]];
+  if (grandes.length && bits.length) return [bits[0], grandes[0]];
+  if (medianas.length && bits.length) return [bits[0], medianas[0]];
+  return null;
+}
+
+async function ojoDeTendencias(pagina, plc) {
+  const pareja = await parejaParaElOjo(plc);
+  if (!ck('hay dos variables que se mueven, una de valores mucho mayores que la otra',
+    !!pareja)) return;
+  const [pequena, grande] = pareja;
+  info(`pequeña: ${pequena.tag} (${pequena.value}) · grande: ${grande.tag} (${grande.value})`);
+
+  // La tendencia va a la primera pantalla del proyecto en marcha, que es la
+  // que abre la Vista previa.
+  const [, rt] = await api('GET', '/runtime');
+  let pid = (((rt && rt.pantallas) || [])[0] || {}).project_id || '';
+  if (!pid) {
+    pid = 'pantalla_ojo';
+    await api('POST', '/pantallas', { project_id: pid, nombre: 'Prueba del ojo',
+      ...(rt && rt.proyecto_id ? { proyecto: rt.proyecto_id } : {}) });
+  }
+  let guardado = [0, null];
+  const fin = Date.now() + 50000;
+  for (;;) {
+    const [sp, doc] = await api('GET', `/pantallas/${pid}`);
+    if (sp !== 200 || !doc) { guardado = [sp, doc]; break; }
+    const lienzo = doc.canvas && doc.canvas.width > 0 && doc.canvas.height > 0
+      ? doc.canvas : { width: 1280, height: 720 };
+    const trend = {
+      id: ID_TREND, kind: 'custom:trend', name: 'Tendencia', x: 20, y: 20,
+      width: Math.max(600, Math.min(1000, lienzo.width - 40)),
+      height: Math.max(380, Math.min(480, lienzo.height - 40)),
+      text: '', visible: true, enabled: true, variableId: null,
+      style: { color: '#1d4ed8', background: '#ffffff', borderColor: '#cbd5e1',
+        borderWidth: 1, borderRadius: 8, fontSize: 12, bold: false, align: 'left',
+        rotation: 0, opacity: 1 },
+      config: { ventanaSeg: 60, series: [
+        { id: 'ojo_a', variableId: `${plc}|${pequena.tag}`, etiqueta: 'Pequeña',
+          color: COLOR_PEQUENA, grosor: 2 },
+        { id: 'ojo_b', variableId: `${plc}|${grande.tag}`, etiqueta: 'Grande',
+          color: COLOR_GRANDE, grosor: 2 },
+      ] },
+    };
+    guardado = await api('PUT', `/pantallas/${pid}`, {
+      widgets: [...(doc.widgets || []).filter((w) => w.id !== ID_TREND), trend],
+      canvas: lienzo, version: doc.version });
+    // 423 = el Diseñador de un paso anterior aún tiene el control de edición
+    // (lo suelta solo a los 30 s); 409 = alguien guardó entre medias.
+    if ((guardado[0] !== 423 && guardado[0] !== 409) || Date.now() > fin) break;
+    await dormir(3000);
+  }
+  if (!ck('se guarda una pantalla con una tendencia de dos gráficas', guardado[0] === 200,
+    `${guardado[0]} ${JSON.stringify(guardado[1]).slice(0, 300)}`)) return;
+
+  await pagina.ir('/preview');
+  const abierta = await esperar(() => pagina.ev(
+    `!!document.querySelector('.uplot canvas') && !!document.querySelector('[data-ojo-serie="ojo_b"]')`), 40);
+  if (!ck('la Vista previa abre la tendencia, con un ojo junto a cada valor', !!abierta,
+    abierta ? '' : String(await pagina.ev(`document.body.innerText.slice(0, 300)`)))) return;
+
+  // Unos segundos de datos en vivo, para que haya línea que medir.
+  await dormir(14000);
+  const antes = await pagina.ev(DIBUJO);
+  ck('se dibujan las dos gráficas', antes.pequena > 30 && antes.grande > 30, textoDibujo(antes));
+  ck('los dos ojos se ven enteros mientras sus gráficas están a la vista',
+    antes.ojoPequena.opacidad === 1 && antes.ojoGrande.opacidad === 1
+      && antes.ojoGrande.pulsado === 'true',
+    JSON.stringify([antes.ojoPequena, antes.ojoGrande]));
+
+  await pagina.ev(PULSAR_OJO_GRANDE);
+  await dormir(1500);
+  const oculta = await pagina.ev(DIBUJO);
+  ck('al pulsar el ojo, esa gráfica desaparece del todo del dibujo',
+    oculta.grande === 0 && oculta.pequena > 30, textoDibujo(oculta));
+  ck('y el eje Y se ajusta a la que queda: pasa de estar aplastada a ocupar el alto',
+    antes.altoPequena < antes.alto * 0.25 && oculta.altoPequena > oculta.alto * 0.4
+      && oculta.altoPequena > antes.altoPequena * 2.5,
+    `antes ${antes.altoPequena} px de ${antes.alto}, después ${oculta.altoPequena} px`);
+  ck('el ojo de la oculta queda transparente y el otro sigue entero',
+    oculta.ojoGrande.opacidad < 0.5 && oculta.ojoGrande.pulsado === 'false'
+      && oculta.ojoPequena.opacidad === 1,
+    JSON.stringify([oculta.ojoPequena, oculta.ojoGrande]));
+  await dormir(4000);
+  const sigue = await pagina.ev(DIBUJO);
+  ck('con datos nuevos del PLC, la oculta sigue sin dibujarse',
+    sigue.grande === 0 && sigue.pequena > 30, textoDibujo(sigue));
+
+  await pagina.ir('/preview');
+  await esperar(() => pagina.ev(
+    `!!document.querySelector('.uplot canvas') && !!document.querySelector('[data-ojo-serie="ojo_b"]')`), 40);
+  await dormir(7000);
+  const recargada = await pagina.ev(DIBUJO);
+  ck('al recargar la página sigue oculta, con su ojo transparente',
+    !!recargada && recargada.grande === 0 && recargada.pequena > 30
+      && recargada.ojoGrande.opacidad < 0.5, textoDibujo(recargada));
+
+  await pagina.ev(PULSAR_OJO_GRANDE);
+  await dormir(1500);
+  const vuelta = await pagina.ev(DIBUJO);
+  ck('otro toque al ojo y la gráfica vuelve, con el ojo entero',
+    !!vuelta && vuelta.grande > 30 && vuelta.ojoGrande.opacidad === 1
+      && vuelta.ojoGrande.pulsado === 'true', textoDibujo(vuelta));
+  ck('y el eje Y vuelve a abarcar las dos',
+    !!vuelta && vuelta.altoPequena < vuelta.alto * 0.25,
+    `${vuelta ? vuelta.altoPequena : '?'} px de ${vuelta ? vuelta.alto : '?'}`);
+}
+
 async function pruebas() {
   if (!fs.existsSync(path.join(RAIZ, 'frontend', 'dist', 'index.html'))) {
     throw new Error('Falta construir la vista: cd frontend && npm ci && npm run build');
@@ -507,6 +680,11 @@ async function pruebas() {
     cargas.length === RECARGAS && cargas.every((x) => x > 0), cargas.join(' ms, ') + ' ms');
   ck('y ninguna tarda más de 10 s', cargas.every((x) => x > 0 && x < 10000),
     `peor ${Math.max(...cargas)} ms`);
+
+  // ── 7. Tendencias: el ojo de la leyenda ────────────────────────────
+  titulo('7 · Tendencias en la Vista previa: el ojo que oculta una gráfica');
+  await ojoDeTendencias(pagina, r.plc_id);
+
   const [, saludFinal] = await api('GET', '/health');
   ck('el servidor sigue con el PLC en línea',
     ((((saludFinal && saludFinal.plcs) || [])[0]) || {}).fase === 'en_linea');

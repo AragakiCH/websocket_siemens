@@ -64,6 +64,7 @@ import {
   HistoryIcon,
   PencilIcon,
   RadioIcon,
+  EyeIcon,
 } from 'lucide-react';
 import uPlot from 'uplot';
 import 'uplot/dist/uPlot.min.css';
@@ -250,6 +251,33 @@ function limitar(v: any, min: number, max: number, respaldo: number): number {
   const n = Number(v);
   if (!Number.isFinite(n)) return respaldo;
   return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+// ── VARIABLES OCULTAS CON EL OJO DE LA LEYENDA ──────────────────────────
+//
+// Es una elección de quien MIRA, no del diseño: no se guarda en la pantalla
+// ni viaja al servidor. Vive en la sesión de la ventana, igual que el filtro
+// del historizador: sobrevive a F5 y a cambiar de pantalla, y se olvida al
+// cerrar la ventana. Se guardan los `id` de las series, no su posición.
+const claveOcultas = (widgetId: string) => `hmi.trend.ocultas.${widgetId}`;
+const SIN_OCULTAS: ReadonlySet<string> = new Set<string>();
+
+function leerOcultas(widgetId: string): Set<string> {
+  try {
+    const d = JSON.parse(sessionStorage.getItem(claveOcultas(widgetId)) ?? '[]');
+    return new Set(Array.isArray(d) ? d.filter((x) => typeof x === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function guardarOcultas(widgetId: string, ids: ReadonlySet<string>): void {
+  try {
+    if (ids.size) sessionStorage.setItem(claveOcultas(widgetId), JSON.stringify([...ids]));
+    else sessionStorage.removeItem(claveOcultas(widgetId));
+  } catch {
+    /* sin almacenamiento: se recuerda solo mientras el trend siga abierto */
+  }
 }
 
 export const CONFIG_TREND: ConfigTrend = {
@@ -957,6 +985,16 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
   // ── VARIABLE RESALTADA (clic en la leyenda) ── `s.id` de la serie.
   const [resaltada, setResaltada] = useState<string | null>(null);
 
+  // ── VARIABLES OCULTAS (el ojo de la leyenda) ── `s.id` de cada serie.
+  //
+  // Una variable oculta NO se dibuja (ni tenue: desaparece) y deja de contar
+  // para la autoescala, así que el eje Y se ajusta a las que quedan a la
+  // vista. Solo en la Vista previa: en el Diseñador se ven todas siempre.
+  const [ocultasGuardadas, setOcultasGuardadas] = useState<Set<string>>(() =>
+    leerOcultas(widget.id)
+  );
+  const ocultas: ReadonlySet<string> = interactivo ? ocultasGuardadas : SIN_OCULTAS;
+
   // ── ETIQUETAS ──
   //
   // FILTRO DEL HISTORIZADOR (solo Vista Previa, solo si el trend está
@@ -1536,6 +1574,30 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resaltada, firma]);
 
+  // ---- Variables ocultas (el ojo de la leyenda) ------------------------- //
+  //
+  // `setSeries(…, { show: false })` saca la línea del dibujo Y de la cuenta
+  // de la autoescala: uPlot solo mide el mínimo y el máximo de las series
+  // que se ven. Va después del efecto que crea el gráfico (misma `firma`)
+  // para reaplicarse si se rehace, igual que el resaltado.
+  useEffect(() => {
+    const u = plot.current;
+    if (!u) return;
+    let cambio = false;
+    dibujables.forEach(({ s }, k) => {
+      const serie = u.series[k + 1];
+      if (!serie) return;
+      const ver = !ocultas.has(s.id);
+      if (serie.show === ver) return;
+      u.setSeries(k + 1, { show: ver });
+      cambio = true;
+    });
+    // Con mín/máx fijos o con el eje movido a mano no hay nada que medir;
+    // en autoescala, se vuelve a medir Y con las que quedan a la vista.
+    if (cambio) aplicarY();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ocultas, firma]);
+
   // Los refs que leen los gestos, al día en cada render. Se escriben en el
   // cuerpo y no en un efecto a propósito: un efecto corre DESPUÉS de pintar, y
   // entre el primer render en histórico y ese efecto habría una ventana en la
@@ -1692,10 +1754,12 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
    * abajo: si se duplicaran, el día que alguien cambie el formato en un sitio
    * la regla y la leyenda dirían cosas distintas del mismo dato.
    */
-  const filasRegla: FilaRegla[] = dibujables.map(({ s, i }, pos) => {
+  const filasRegla: FilaRegla[] = dibujables.flatMap(({ s, i }, pos) => {
+    // Una variable oculta con el ojo tampoco sale en la caja del cursor.
+    if (ocultas.has(s.id)) return [];
     const v = variables.find((x) => x.id === s.variableId);
     const completo = s.etiqueta || v?.name || '—';
-    return {
+    return [{
       clave: s.id,
       nombre:
       prefijoRegla && completo.startsWith(prefijoRegla) ?
@@ -1703,7 +1767,7 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
       completo,
       color: colorEfectivo(s.color, i, isDark),
       valor: `${fmtNum(valorDe(s.variableId, pos))}${v?.unit ? ` ${v.unit}` : ''}`
-    };
+    }];
   });
 
 
@@ -1783,6 +1847,30 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
     aplicarY();
   };
 
+  /**
+   * El ojo de la leyenda: oculta la variable del gráfico o la vuelve a
+   * enseñar. Lo pedido en planta: que al ocultar una, el eje Y se ajuste
+   * solo a las que quedan. Por eso, en autoescala, se suelta también el zoom
+   * que el operario hubiera puesto a mano en el eje Y: si se quedara, el ojo
+   * «no haría nada» en el eje. Con mín/máx fijos en el diseño, mandan ellos.
+   */
+  const alternarOculta = (serieId: string) => {
+    const sig = new Set(ocultasGuardadas);
+    if (sig.has(serieId)) sig.delete(serieId);
+    else sig.add(serieId);
+    // Fuera los ids de series que ya no existen (se borraron en el diseño).
+    const vivas = new Set(dibujables.map((d) => d.s.id));
+    for (const id of sig) if (!vivas.has(id)) sig.delete(id);
+    if (!yFijoCfg) {
+      yDeEtiquetasRef.current = false;
+      yManualRef.current = null;
+    }
+    // Resaltar una línea que no se ve dejaría tenues a todas las demás.
+    if (sig.has(serieId)) setResaltada((prev) => (prev === serieId ? null : prev));
+    guardarOcultas(widget.id, sig);
+    setOcultasGuardadas(sig);
+  };
+
   // ---- ETIQUETAS ---------------------------------------------------------- //
 
   /** Píxeles dentro del área de dibujo, o null si (t, y) no está en la vista. */
@@ -1856,7 +1944,9 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
 
     let mejor: { k: number; y: number; d: number } | null = null;
     const candidatos: { k: number; y: number; d: number }[] = [];
-    dibujables.forEach((_d, k) => {
+    dibujables.forEach((d, k) => {
+      // Una variable oculta con el ojo no se ve: tampoco atrae la etiqueta.
+      if (ocultas.has(d.s.id)) return;
       const col = u.data[k + 1] as unknown as (number | null)[] | undefined;
       if (!col) return;
       let mn = Infinity;
@@ -2180,6 +2270,8 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
         let mn = Infinity;
         let mx = -Infinity;
         for (let k = 1; k < u.data.length; k++) {
+          // Las ocultas con el ojo no cuentan para el eje.
+          if (u.series[k]?.show === false) continue;
           for (const v of u.data[k] as unknown as (number | null)[]) {
             if (v == null || !Number.isFinite(v)) continue;
             if (v < mn) mn = v;
@@ -3101,23 +3193,28 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
               ? completo.slice(prefijo.length)
               : completo;
             const esResaltada = resaltada === s.id;
+            const oculta = ocultas.has(s.id);
             return (
               <span
                 key={s.id}
+                data-leyenda-serie={s.id}
                 title={
-                  interactivo
-                    ? `${completo} — clic para ${esResaltada ? 'quitar el resaltado' : 'resaltarla en el gráfico'}`
-                    : completo
+                  !interactivo
+                    ? completo
+                    : oculta
+                    ? `${completo} — oculta en el gráfico; pulsa el ojo para volver a verla`
+                    : `${completo} — clic para ${esResaltada ? 'quitar el resaltado' : 'resaltarla en el gráfico'}`
                 }
                 // Clic en el nombre o el valor: resalta su línea (otro clic
-                // lo quita). No pausa nada.
+                // lo quita). No pausa nada. Una oculta no tiene línea que
+                // resaltar.
                 onClick={
-                  interactivo
+                  interactivo && !oculta
                     ? () => setResaltada((prev) => (prev === s.id ? null : s.id))
                     : undefined
                 }
-                role={interactivo ? 'button' : undefined}
-                aria-pressed={interactivo ? esResaltada : undefined}
+                role={interactivo && !oculta ? 'button' : undefined}
+                aria-pressed={interactivo && !oculta ? esResaltada : undefined}
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -3125,7 +3222,7 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
                   minWidth: 0,
                   fontSize: tamLeyenda,
                   lineHeight: 1.6,
-                  cursor: interactivo ? 'pointer' : 'default',
+                  cursor: interactivo && !oculta ? 'pointer' : 'default',
                   fontWeight: esResaltada ? 700 : undefined,
                   // Separador entre columnas (salvo en la primera).
                   paddingLeft: columnaDe(pos) > 0 ? 14 : 0,
@@ -3167,6 +3264,46 @@ function Trend({ widget, interactivo = false }: RenderCtx) {
                   {fmtNum(valor)}
                   {v?.unit ? ` ${v.unit}` : ''}
                 </b>
+                {/* EL OJO: quita la variable del gráfico (del todo, no tenue)
+                    o la vuelve a poner. Entero = se ve; transparente = está
+                    oculta. No resalta ni pausa: por eso corta el clic. */}
+                {interactivo && (
+                  <button
+                    type="button"
+                    data-ojo-serie={s.id}
+                    aria-pressed={!oculta}
+                    aria-label={
+                      oculta
+                        ? `Mostrar ${completo} en el gráfico`
+                        : `Ocultar ${completo} del gráfico`
+                    }
+                    title={
+                      oculta
+                        ? `Mostrar ${completo} en el gráfico`
+                        : `Ocultar ${completo} del gráfico`
+                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      alternarOculta(s.id);
+                    }}
+                    style={{
+                      flexShrink: 0,
+                      alignSelf: 'stretch',
+                      display: 'flex',
+                      alignItems: 'center',
+                      // Ancho de sobra para el dedo sin subir el alto de la fila.
+                      padding: '0 6px',
+                      margin: '0 -4px 0 0',
+                      border: 'none',
+                      background: 'transparent',
+                      color: fuerte,
+                      opacity: oculta ? 0.28 : 1,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <EyeIcon size={Math.round(tamLeyenda * 1.25)} aria-hidden />
+                  </button>
+                )}
               </span>
             );
           })}
