@@ -76,6 +76,9 @@ LOTE_REGISTRO = 500
 # Cuánto se espera, como mucho, a cerrar con educación una sesión que ya se
 # sabe perdida (ver `disconnect`).
 DESPEDIDA_SIN_SESION_S = 1.5
+# Y con el socket ya cerrado, donde ninguna petición puede llegar ni ser
+# contestada: lo justo para soltar las tareas del cliente.
+DESPEDIDA_SIN_SOCKET_S = 0.3
 
 # Profundidad máxima del árbol de un DB. Un programa real no pasa de 8-10
 # niveles (struct dentro de struct); el tope solo existe para que un
@@ -492,6 +495,14 @@ class OpcUaDriver(PlcDriver):
         except Exception:  # noqa: BLE001
             pass
 
+    def _socket_cerrado(self) -> bool:
+        """¿Está cerrado (o nunca se abrió) el socket del cliente actual?"""
+        try:
+            protocolo = self._client.uaclient.protocol
+            return protocolo is None or protocolo.state != protocolo.OPEN
+        except Exception:  # noqa: BLE001
+            return False
+
     async def disconnect(self) -> None:
         self._despidiendo = True
         # CON LA SESIÓN YA PERDIDA no hay de quién despedirse. Borrar la
@@ -499,7 +510,13 @@ class OpcUaDriver(PlcDriver):
         # servidor se paró sin cerrar el socket, cada una esperaba su tiempo
         # de respuesta entero antes de rendirse, y eso iba DELANTE del primer
         # intento de reconexión. Con un plazo corto se suelta todo igual.
-        plazo = None if self._connected else DESPEDIDA_SIN_SESION_S
+        #
+        # Y si lo que se cerró es el SOCKET (lo normal cuando el servidor se
+        # para: una descarga al PLC), ni eso: no hay por dónde mandar nada.
+        # Eran hasta 3 s (dos despedidas) antes del primer reintento.
+        plazo = (None if self._connected
+                 else DESPEDIDA_SIN_SOCKET_S if self._socket_cerrado()
+                 else DESPEDIDA_SIN_SESION_S)
         if plazo is None:
             await self._cerrar_subscription()
         else:

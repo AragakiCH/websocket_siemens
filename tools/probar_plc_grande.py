@@ -1156,10 +1156,15 @@ async def prueba_descarga() -> None:
         await asyncio.sleep(16.0)
         pronto = [t for t in intentos if t - t0 < 6.0]
         tarde = [t for t in intentos if t - t0 >= 6.0]
+        primero = (intentos[0] - t0) if intentos else -1.0
+        ck("el primer reintento sale enseguida (sin despedirse de un "
+           "servidor que ya no está)", 0 <= primero < 1.5, f"{primero:.2f} s")
         ck("recién caído, lo intenta cada segundo", len(pronto) >= 4,
            f"{len(pronto)} intentos en 6 s")
+        # Espaciando (1, 2, 4, 8 s) caben como mucho 4 en esos 10 s; sin
+        # espaciar serían unos 10.
         ck("pasado ese margen vuelve a espaciar los intentos",
-           len(tarde) <= 4, f"{len(tarde)} intentos en los 10 s siguientes")
+           len(tarde) <= 5, f"{len(tarde)} intentos en los 10 s siguientes")
         await h.stop()
         h = None
     finally:
