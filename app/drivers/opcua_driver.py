@@ -293,6 +293,8 @@ class OpcUaDriver(PlcDriver):
         # una lectura por segundo; sin este aviso la caída no se veía hasta
         # la siguiente vuelta del watchdog (cada `healthcheck_interval`).
         self.al_perder_conexion: Optional[Callable[[], None]] = None
+        # `disconnect()` en marcha: el cierre del socket lo pidió este driver.
+        self._despidiendo: bool = False
         # Tags cuyo MonitoredItem el servidor RECHAZÓ al suscribir (p. ej.
         # BadTooManyMonitoredItems: cada CPU tiene un tope, y 3.000 tags lo
         # pasan en muchas). Esos no reciben notificaciones: solo los pone al
@@ -409,6 +411,8 @@ class OpcUaDriver(PlcDriver):
                 f"ver el modelo."
             ) from exc
         self._connected = True
+        self._despidiendo = False
+        self._vigilar_socket(cliente)
         # Todo lo que dependía de la sesión anterior deja de valer.
         self._registrados = {}
         self._registro_disponible = bool(
@@ -442,7 +446,54 @@ class OpcUaDriver(PlcDriver):
 
         logger.info("Conectado a OPC UA en %s", self._settings.opcua_endpoint)
 
+    def _vigilar_socket(self, cliente: Client) -> None:
+        """
+        Enterarse de que el servidor cerró la conexión EN EL MOMENTO.
+
+        La vigilancia de asyncua (`connection_lost_callback`) lee el estado
+        del servidor cada segundo, y con el socket ya cerrado esa lectura
+        espera su tiempo de respuesta entero (4 s) antes de dar el error:
+        hasta 5 s para decir algo que el sistema operativo avisó al instante.
+        Al parar el servidor OPC UA (una descarga al PLC) lo que pasa es
+        justo eso, que el socket se cierra; aquí se escucha ese aviso.
+
+        Es un detalle interno de asyncua: si un día cambia, no pasa nada, se
+        queda la vigilancia de siempre.
+        """
+        try:
+            protocolo = cliente.uaclient.protocol
+            original = protocolo.connection_lost
+        except Exception:  # noqa: BLE001
+            return
+        if protocolo is None or not callable(original):
+            return
+
+        def cerrado(exc: Optional[Exception]) -> None:
+            try:
+                original(exc)
+            finally:
+                # Un cierre que pidió este driver (`disconnect`) o el de un
+                # cliente ya reemplazado no es una caída.
+                if self._client is cliente and not self._despidiendo:
+                    if self._connected:
+                        logger.warning(
+                            "El servidor OPC UA cerró la conexión%s.",
+                            f" ({exc})" if exc else "")
+                    self._connected = False
+                    aviso = self.al_perder_conexion
+                    if aviso is not None:
+                        try:
+                            aviso()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+        try:
+            protocolo.connection_lost = cerrado
+        except Exception:  # noqa: BLE001
+            pass
+
     async def disconnect(self) -> None:
+        self._despidiendo = True
         # CON LA SESIÓN YA PERDIDA no hay de quién despedirse. Borrar la
         # subscription y cerrar la sesión son peticiones al servidor; si el
         # servidor se paró sin cerrar el socket, cada una esperaba su tiempo
