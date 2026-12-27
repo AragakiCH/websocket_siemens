@@ -1384,6 +1384,30 @@ class SubscriptionHandler:
         for i in range(0, len(nuevas), lote):
             await self._leer_y_difundir(nuevas[i:i + lote])
 
+    async def _atender_recien_abierto(self) -> bool:
+        """
+        Si una vista ha cambiado de pantalla desde la última vez que se
+        miró, lee YA lo que acaba de quedar a la vista y devuelve True.
+
+        Se llama ENTRE TANDAS del ciclo de lectura. Sin esto, una pantalla
+        que se abría con el ciclo a medias esperaba a que terminasen las
+        rápidas y las lentas —hasta medio segundo largo en una CPU lenta
+        con miles de variables— porque solo se atendía en el descanso
+        (`_descansar`). Ahora espera, como mucho, a la tanda que ya está
+        pedida al PLC.
+        """
+        evento = self._vista_evento
+        if evento is None or not evento.is_set():
+            return False
+        evento.clear()
+        try:
+            await self._leer_recien_llegadas()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._log(logging.DEBUG, "Lectura de lo recién abierto: %s", exc)
+        return True
+
     async def _descansar(self, pausa: float) -> None:
         """
         Espera `pausa` segundos entre un ciclo y el siguiente. Si entre
@@ -1440,7 +1464,9 @@ class SubscriptionHandler:
         LO QUE ESTÁ EN PANTALLA VA PRIMERO, SIEMPRE. Es lo que el operador
         tiene delante: se lee en cada ciclo por grande que sea el proyecto, y
         nada más aparecer —al abrir una pantalla no se espera al ciclo
-        siguiente (ver `_descansar`)—. Lo demás NO se deja de leer: las
+        siguiente ni a que acabe el que está en marcha: se atiende en el
+        descanso (`_descansar`) y entre tanda y tanda
+        (`_atender_recien_abierto`)—. Lo demás NO se deja de leer: las
         alarmas y el histórico necesitan sus variables aunque nadie las mire,
         y una pantalla que se abre tiene que encontrar valores recientes.
 
@@ -1473,6 +1499,8 @@ class SubscriptionHandler:
                     lote = self._lote()
                     for i in range(0, len(primero), lote):
                         await self._leer_y_difundir(primero[i:i + lote])
+                        # Una pantalla recién abierta no espera al resto.
+                        await self._atender_recien_abierto()
                     # Lo que ya se leyó por estar en pantalla no se repite.
                     en_vista = self._vista_nombres
 
@@ -1495,6 +1523,10 @@ class SubscriptionHandler:
                                 tanda = [t for t in tanda
                                          if t.full_name not in en_vista]
                             await self._leer_y_difundir(tanda)
+                            # Una pantalla recién abierta va antes que la
+                            # tanda siguiente.
+                            if await self._atender_recien_abierto():
+                                en_vista = self._vista_nombres
                             # `_repartir` pudo cambiar la lista entre tanto.
                             if rapidos is not self._rapidos:
                                 break
@@ -1521,6 +1553,10 @@ class SubscriptionHandler:
                                 tanda = [t for t in tanda
                                          if t.full_name not in en_vista]
                             await self._leer_y_difundir(tanda)
+                            # Una pantalla recién abierta va antes que la
+                            # tanda siguiente.
+                            if await self._atender_recien_abierto():
+                                en_vista = self._vista_nombres
                             # `_repartir` pudo cambiar la lista entre tanto.
                             if lentos is not self._lentos:
                                 break

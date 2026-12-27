@@ -811,6 +811,36 @@ async def prueba_vista() -> None:
            "(sin esperar al ciclo)", lat < 0.7 or llego_sola,
            "ya había llegado por su turno" if llego_sola else f"{lat:.2f} s")
 
+        # ── Y da igual en qué momento del ciclo se abra ──────────────
+        # Antes, una pantalla que se abría con el ciclo a medias esperaba
+        # a que terminasen las rápidas y las lentas (hasta 0,72 s aquí).
+        # Se abren ocho pantallas más, cada una en un momento distinto.
+        varias = []
+        for k in range(8):
+            await asyncio.sleep(0.31 + 0.13 * (k % 5))
+            cand = rapidas[(11 + 97 * k) % len(rapidas)]
+            if cand.full_name in pantalla["tags"]:
+                continue
+            f = man.esperar(cand.full_name, 31310 + k)
+            await inyector.get_node(cand.node_id).write_value(
+                ua.DataValue(ua.Variant(31310 + k, ua.VariantType.Int16)))
+            await asyncio.sleep(0.05)
+            if f.done():
+                continue        # llegó por su turno: no mide nada
+            ik = next(i for i, t in enumerate(grupo)
+                      if t.full_name == cand.full_name)
+            pantalla["tags"] = frozenset(
+                t.full_name for t in grupo[max(0, ik - 20):max(0, ik - 20) + 40])
+            t0 = time.monotonic()
+            h.avisar_vista()
+            try:
+                varias.append((await asyncio.wait_for(f, 10)) - t0)
+            except asyncio.TimeoutError:
+                varias.append(float("inf"))
+        ck("y da igual en qué momento del ciclo se abra: ninguna espera "
+           "al resto de la lectura", bool(varias) and max(varias) < 0.7,
+           " ".join(f"{x:.2f}" for x in varias) + " s")
+
         # ── Nadie mira nada: se vuelve a lo de antes ─────────────────
         pantalla["tags"] = frozenset()
         h.avisar_vista()
