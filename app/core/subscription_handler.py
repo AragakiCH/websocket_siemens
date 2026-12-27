@@ -92,6 +92,16 @@ def _ahora_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _mismo_catalogo(a: List[TagInfo], b: List[TagInfo]) -> bool:
+    """¿Son las mismas variables, con el mismo nodo y tipo? (el orden da igual)."""
+    if len(a) != len(b):
+        return False
+    de_b = {t.full_name: (t.node_id, t.data_type) for t in b}
+    if len(de_b) != len(b):
+        return False
+    return all(de_b.get(t.full_name) == (t.node_id, t.data_type) for t in a)
+
+
 class SubscriptionHandler:
     """Puente de UN PLC hacia el WebSocket, con reconexión automática."""
 
@@ -263,6 +273,29 @@ class SubscriptionHandler:
         # histórico nuevo, por ejemplo): el reparto se revisa en la próxima
         # vuelta del watchdog, no cuando toque. Ver `revisar_uso_pronto`.
         self._revisar_pedido: bool = False
+        # El driver acaba de ver caerse la conexión (o duda de ella): el
+        # watchdog lo comprueba YA, sin esperar a su siguiente vuelta. Ver
+        # `_al_perder_conexion`.
+        self._caida_vista: bool = False
+        if hasattr(driver, "al_perder_conexion"):
+            driver.al_perder_conexion = self._al_perder_conexion
+        # RECONECTAR CON EL CATÁLOGO ANTERIOR (ver `_conectar_y_suscribir`).
+        #   _catalogo_propio     el catálogo actual lo descubrió ESTE proceso
+        #                        en ESTE PLC (no viene del disco ni de un
+        #                        proyecto importado);
+        #   _browse_obligado     el siguiente intento descubre las variables
+        #                        antes de dar el PLC por conectado, pase lo
+        #                        que pase (lo pidió una persona, o el intento
+        #                        con el catálogo anterior no llegó a puerto);
+        #   _tarea_redescubrir   el descubrimiento en segundo plano;
+        #   _catalogo_pendiente  lo que trajo, si es distinto de lo que hay:
+        #                        lo aplica el watchdog en su siguiente vuelta.
+        self._catalogo_propio: bool = False
+        self._browse_obligado: bool = False
+        self._tarea_redescubrir: Optional[asyncio.Task] = None
+        self._catalogo_pendiente: Optional[List[TagInfo]] = None
+        # Cómo fue la última reconexión, para `/health`.
+        self._reconexion: Dict[str, object] = {}
 
     # Prefijo del logger para distinguir PLCs en los logs.
     def _log(self, nivel: int, msg: str, *args) -> None:
@@ -288,6 +321,7 @@ class SubscriptionHandler:
                 pass
         await self._parar_sondeo()
         await self._parar_remate()
+        await self._parar_redescubrimiento()
         try:
             await self._driver.disconnect()
         except Exception as exc:  # noqa: BLE001
@@ -475,6 +509,9 @@ class SubscriptionHandler:
             "fase": self.fase,
             # Cuánto tardó cada paso de la última conexión (segundos).
             "arranque": dict(self._arranque),
+            # Si la última conexión reutilizó el catálogo anterior, y qué
+            # dijo después el descubrimiento en segundo plano.
+            "reconexion": dict(self._reconexion),
             "explorados": int(getattr(self._driver, "progreso_browse", 0) or 0),
             # Cuántas variables de este PLC usa el proyecto, y cómo se
             # reparten las que no caben en la subscription.
@@ -666,6 +703,7 @@ class SubscriptionHandler:
         if self._tags or not tags:
             return False
         self._tags = list(tags)
+        self._catalogo_propio = False
         if self._tags_store is not None:
             try:
                 self._tags_store.guardar(self.plc_id, self._tags)
@@ -710,7 +748,14 @@ class SubscriptionHandler:
         Si la conexión cae, reintenta con backoff exponencial y recrea todo.
         """
         delay = self._settings.reconnect_initial_delay
+        # Cuándo se cayó una conexión que ESTABA en línea. Desde ahí, y
+        # durante `reconnect_rapido_s`, los intentos no se espacian: lo
+        # normal es que el PLC vuelva enseguida (le han cargado un programa
+        # y su servidor OPC UA se reinicia), y con la espera creciendo hasta
+        # 30 s tocaba esperar hasta medio minuto DESPUÉS de que volviera.
+        caida_en: Optional[float] = None
         while self._running:
+            en_linea = False
             try:
                 self.estado_conexion = "conectando"
                 self._log(logging.INFO, "Intentando conectar con el PLC...")
@@ -718,16 +763,21 @@ class SubscriptionHandler:
 
                 # Conexión OK: reiniciar el backoff y pasar a vigilancia.
                 delay = self._settings.reconnect_initial_delay
+                caida_en = None
+                en_linea = True
                 self.estado_conexion = "conectado"
                 self.ultimo_error = ""
                 self._log(logging.INFO, "PLC conectado y suscripciones activas.")
 
                 # Watchdog: comprobar periódicamente que la sesión sigue viva.
                 await self._vigilar_conexion()
+                caida_en = time.monotonic()
 
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
+                if en_linea:
+                    caida_en = time.monotonic()
                 self.estado_conexion = "reconectando"
                 self.fase = ""
                 self.ultimo_error = f"{type(exc).__name__}: {exc}"[:400]
@@ -740,24 +790,39 @@ class SubscriptionHandler:
             if not self._running:
                 break
 
-            # Backoff exponencial acotado por reconnect_max_delay.
-            self._log(logging.INFO, "Reintentando en %.1f s...", delay)
+            # Recién caído: intentos seguidos. Después, backoff exponencial
+            # acotado por reconnect_max_delay.
+            rapido = (caida_en is not None
+                      and time.monotonic() - caida_en < float(
+                          getattr(self._settings, "reconnect_rapido_s", 0.0)
+                          or 0.0))
+            espera = (min(delay, self._settings.reconnect_initial_delay)
+                      if rapido else delay)
+            self._log(logging.INFO, "Reintentando en %.1f s...", espera)
             try:
-                await asyncio.sleep(delay)
+                await asyncio.sleep(espera)
             except asyncio.CancelledError:
                 raise
-            delay = min(
-                delay * self._settings.reconnect_backoff_factor,
-                self._settings.reconnect_max_delay,
-            )
+            if not rapido:
+                delay = min(
+                    delay * self._settings.reconnect_backoff_factor,
+                    self._settings.reconnect_max_delay,
+                )
 
     async def _conectar_y_suscribir(self) -> None:
         """Secuencia completa: conectar -> browse -> subscribe -> snapshot inicial."""
         # Lo que se hubiera pedido releer se relee con este mismo browse.
         self._releer_pedido = False
+        self._caida_vista = False
+        # ¿Se puede volver a estar en línea con el catálogo de antes y
+        # descubrir las variables después? Ver más abajo.
+        reusar = self._puede_reusar_catalogo()
+        self._browse_obligado = False
         # Asegurar estado limpio antes de (re)conectar.
         await self._parar_sondeo()
         await self._parar_remate()
+        await self._parar_redescubrimiento()
+        self._catalogo_pendiente = None
         try:
             await self._driver.disconnect()
         except Exception:  # noqa: BLE001
@@ -778,15 +843,45 @@ class SubscriptionHandler:
         self._no_cuentan = set()
         self._perdidos_acumulados = set()
 
-        # Auto-descubrimiento de tags.
-        self.fase = "descubriendo"
-        anteriores = list(self._tags)
-        self._fijar_catalogo(await self._driver.browse_tags())
-        self._log(logging.INFO, "Browse completo: %d tags.", len(self._tags))
-        t_descubierto = time.monotonic()
-        # Antes de difundir nada: así el catálogo que reciben las vistas y la
-        # lista de escritura que piden a continuación ya cuentan lo mismo.
-        await self._avisar_catalogo(anteriores)
+        # ── RECONEXIÓN: PRIMERO LOS VALORES, LUEGO EL DESCUBRIMIENTO ────
+        #
+        # Descubrir las variables es, con diferencia, lo más largo de
+        # conectar: con un programa de 8.000 son cientos de peticiones, y
+        # mientras tanto las pantallas no enseñan ni un valor. Al CARGAR UN
+        # PROGRAMA en el PLC su servidor OPC UA se para y vuelve; casi todas
+        # las variables siguen siendo las mismas, con el mismo NodeId. Así
+        # que al reconectar se entra con el catálogo que ya se tenía
+        # —subscription, lectura y «en línea» en un par de segundos— y el
+        # descubrimiento se hace DESPUÉS, en segundo plano. Si el programa
+        # cambió, el catálogo nuevo se aplica sin soltar la conexión
+        # (`_aplicar_catalogo`); mientras tanto, una variable que ya no
+        # exista simplemente no trae valor.
+        #
+        # Solo con un catálogo descubierto por este proceso en este PLC, y
+        # nunca cuando una persona pidió «Buscar variables nuevas».
+        if reusar:
+            # Si este intento no llega a puerto, el siguiente descubre
+            # primero, como siempre.
+            self._browse_obligado = True
+            self._reconexion = {"con_catalogo_anterior": True}
+            self._log(logging.INFO,
+                      "Reconexión con el catálogo anterior (%d variables); "
+                      "las variables se descubren de nuevo en segundo plano.",
+                      len(self._tags))
+            t_descubierto = time.monotonic()
+        else:
+            # Auto-descubrimiento de tags.
+            self._reconexion = {}
+            self.fase = "descubriendo"
+            anteriores = list(self._tags)
+            self._fijar_catalogo(await self._driver.browse_tags())
+            self._catalogo_propio = bool(self._tags)
+            self._log(logging.INFO, "Browse completo: %d tags.", len(self._tags))
+            t_descubierto = time.monotonic()
+            # Antes de difundir nada: así el catálogo que reciben las vistas
+            # y la lista de escritura que piden a continuación ya cuentan lo
+            # mismo.
+            await self._avisar_catalogo(anteriores)
 
         # ── LAS VARIABLES, A LA VISTA EN CUANTO SE CONOCEN ─────────────
         #
@@ -796,7 +891,7 @@ class SubscriptionHandler:
         # difunde nada más terminar el browse, y con valores: el
         # descubrimiento en bloque ya los leyó de paso.
         tomar = getattr(self._driver, "tomar_valores_iniciales", None)
-        if tomar is not None:
+        if tomar is not None and not reusar:
             try:
                 conocidos = {t.full_name for t in self._tags}
                 for nombre, tv in (tomar() or {}).items():
@@ -805,7 +900,7 @@ class SubscriptionHandler:
             except Exception as exc:  # noqa: BLE001
                 self._log(logging.DEBUG, "Sin valores del descubrimiento: %s", exc)
         difundido = False
-        if self._tags:
+        if self._tags and not reusar:
             difundido = await self._difundir_snapshot()
 
         # Crear la subscription en tiempo real (y repartir lo que no quepa).
@@ -828,6 +923,13 @@ class SubscriptionHandler:
         # reintentan sueltos después, sin retrasar el «en línea».
         self.fase = "leyendo"
         cargados = await self._cargar_snapshot_inicial(sueltos=False)
+        if reusar and self._tags and not self._snapshot:
+            # Ni una variable del catálogo anterior se deja leer: ese
+            # catálogo ya no vale para este PLC. Se reintenta por el camino
+            # de siempre (`_browse_obligado` ya está puesto).
+            raise RuntimeError(
+                "Con el catálogo anterior no se pudo leer ninguna variable; "
+                "se descubren de nuevo antes de conectar.")
 
         # ── DIFUNDIR LOS TAGS A LAS VISTAS QUE YA ESTÁN ABIERTAS ──────
         #
@@ -893,6 +995,119 @@ class SubscriptionHandler:
         )
         self._arrancar_sondeo()
         self._arrancar_remate()
+        if reusar:
+            self._browse_obligado = False
+            self._arrancar_redescubrimiento()
+
+    # ------------------------------------------------------------------ #
+    # Reconexión con el catálogo anterior
+    # ------------------------------------------------------------------ #
+    def _al_perder_conexion(self) -> None:
+        """El driver avisa de que la conexión se ha caído (o duda de ella)."""
+        self._caida_vista = True
+
+    def _puede_reusar_catalogo(self) -> bool:
+        """¿Vale el catálogo que hay para volver a estar en línea ya?"""
+        return bool(
+            self._tags
+            and self._catalogo_propio
+            and not self._browse_obligado
+            and getattr(self._settings, "reconectar_con_catalogo", True)
+            # Solo los drivers que lo declaran: en otros protocolos el
+            # descubrimiento prepara cosas que la lectura necesita.
+            and getattr(self._driver, "reconecta_sin_descubrir", False))
+
+    def _arrancar_redescubrimiento(self) -> None:
+        anterior = self._tarea_redescubrir
+        if anterior is not None and not anterior.done():
+            anterior.cancel()
+        self._tarea_redescubrir = asyncio.create_task(self._redescubrir())
+
+    async def _parar_redescubrimiento(self) -> None:
+        tarea, self._tarea_redescubrir = self._tarea_redescubrir, None
+        if tarea is None:
+            return
+        tarea.cancel()
+        try:
+            await tarea
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            self._log(logging.DEBUG, "El redescubrimiento acabó con: %s", exc)
+
+    async def _redescubrir(self) -> None:
+        """
+        Descubre las variables con el PLC YA en línea (tras reconectar con
+        el catálogo anterior) y, si no son las mismas, deja el catálogo
+        nuevo para que el watchdog lo aplique (`_aplicar_catalogo`).
+
+        Si el descubrimiento falla, se queda el catálogo que hay: es el que
+        está funcionando. Si lo que falló fue la conexión, el watchdog lo
+        verá por su lado.
+        """
+        inicio = time.monotonic()
+        try:
+            tags = await self._driver.browse_tags()
+            # Los valores que leyó de paso no hacen falta: ya hay más nuevos.
+            tomar = getattr(self._driver, "tomar_valores_iniciales", None)
+            if tomar is not None:
+                tomar()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._log(logging.WARNING,
+                      "No se pudieron descubrir de nuevo las variables tras "
+                      "reconectar (%s); sigue el catálogo anterior.", exc)
+            self._reconexion["redescubrir_error"] = str(exc)[:200]
+            return
+        self._reconexion["redescubrir_s"] = round(time.monotonic() - inicio, 3)
+        if not tags:
+            self._log(logging.WARNING,
+                      "El descubrimiento tras reconectar no trajo ninguna "
+                      "variable; sigue el catálogo anterior.")
+            self._reconexion["catalogo_cambio"] = False
+            return
+        if _mismo_catalogo(tags, self._tags):
+            self._reconexion["catalogo_cambio"] = False
+            self._log(logging.INFO,
+                      "Variables descubiertas de nuevo en %.1f s: las mismas "
+                      "%d de antes.", time.monotonic() - inicio, len(tags))
+            return
+        self._reconexion["catalogo_cambio"] = True
+        self._catalogo_pendiente = tags
+
+    async def _aplicar_catalogo(self, nuevos: List[TagInfo]) -> None:
+        """
+        Cambia el catálogo CON EL PLC EN LÍNEA: el programa cargado no es el
+        de antes. Se rehace la subscription con las variables de ahora, se
+        leen las que no tenían valor y se manda todo a las vistas. La
+        conexión no se suelta: lo que no cambió sigue en pantalla.
+        """
+        # La preparación de la lectura registrada que pudiera seguir en
+        # marcha es del catálogo anterior: `_suscribir` la rehace entera.
+        await self._parar_remate()
+        anteriores = list(self._tags)
+        antes = {t.full_name: (t.node_id, t.data_type) for t in anteriores}
+        # Una variable que ahora es de otro tipo (o está en otro nodo) se
+        # lee otra vez: el valor guardado se interpretó con lo de antes.
+        for t in nuevos:
+            previo = antes.get(t.full_name)
+            if previo is not None and previo != (t.node_id, t.data_type):
+                self._snapshot.pop(t.full_name, None)
+        self._fijar_catalogo(nuevos)
+        self._catalogo_propio = True
+        self._log(logging.INFO,
+                  "El programa del PLC cambió: %d variables (antes %d). Se "
+                  "actualiza el catálogo sin soltar la conexión.",
+                  len(nuevos), len(anteriores))
+        await self._avisar_catalogo(anteriores)
+        # Si rehacer la subscription falla, la excepción sube al supervisor,
+        # que reconecta entero (y entonces descubre primero).
+        self._browse_obligado = True
+        await self._suscribir()
+        await self._cargar_snapshot_inicial(sueltos=False)
+        self._browse_obligado = False
+        await self._difundir_snapshot()
 
     def _arrancar_remate(self) -> None:
         """Lanza, sin esperar, lo que quedó pendiente del arranque."""
@@ -1616,13 +1831,17 @@ class SubscriptionHandler:
             # entera.
             restante = float(self._settings.healthcheck_interval)
             while (restante > 0 and not self._releer_pedido
-                   and not self._revisar_pedido):
+                   and not self._revisar_pedido and not self._caida_vista
+                   and self._catalogo_pendiente is None):
                 trozo = min(0.25, restante)
                 await asyncio.sleep(trozo)
                 restante -= trozo
 
+            self._caida_vista = False
             if self._releer_pedido:
                 self._releer_pedido = False
+                # Lo pidió una persona: esta vez se descubre antes de nada.
+                self._browse_obligado = True
                 self.estado_conexion = "reconectando"
                 self.fase = ""
                 self._log(logging.INFO,
@@ -1648,6 +1867,13 @@ class SubscriptionHandler:
                 self._avisado_conectado = True  # el aviso sale siempre aquí
                 await self._avisar_caida()
                 return  # sale del watchdog -> el supervisor reintentará
+
+            # ¿Trajo el descubrimiento en segundo plano un catálogo
+            # distinto? Se aplica aquí, y no en su tarea, para que no se
+            # cruce con la reconciliación ni con la revisión del reparto.
+            pendiente, self._catalogo_pendiente = self._catalogo_pendiente, None
+            if pendiente is not None:
+                await self._aplicar_catalogo(pendiente)
 
             # La sesión vive. ¿Y la subscription? Ver `_reconciliar`.
             await self._reconciliar()

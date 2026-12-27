@@ -228,6 +228,19 @@ class Settings(BaseSettings):
     reconnect_initial_delay: float = Field(default=2.0)
     reconnect_max_delay: float = Field(default=30.0)
     reconnect_backoff_factor: float = Field(default=2.0)
+    # Tras caerse un PLC que ESTABA en línea, durante cuánto se reintenta
+    # sin espaciar los intentos (uno cada `reconnect_initial_delay`). Al
+    # cargar un programa en el PLC su servidor OPC UA se para y vuelve solo
+    # al rato: con la espera creciendo hasta 30 s, cuando volvía podía tocar
+    # esperar medio minuto más hasta el siguiente intento. Pasado este
+    # tiempo (un PLC apagado de verdad) los intentos se espacian como antes.
+    reconnect_rapido_s: float = Field(default=300.0)
+    # Al RECONECTAR con un PLC cuyas variables ya se descubrieron en esta
+    # ejecución, se usa ese catálogo para volver a estar en línea enseguida
+    # y las variables se descubren de nuevo en segundo plano (si el programa
+    # cambió, se cambia el catálogo sin soltar la conexión). `false` vuelve
+    # a descubrirlas siempre antes de dar el PLC por conectado.
+    reconectar_con_catalogo: bool = Field(default=True)
     # Cada cuánto el watchdog verifica que la sesión sigue viva (segundos).
     healthcheck_interval: float = Field(default=5.0)
 

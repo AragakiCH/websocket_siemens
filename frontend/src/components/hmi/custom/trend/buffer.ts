@@ -53,6 +53,23 @@ import { aNumeroGraficable } from './graficables';
 import type { PlcVariable } from '../../../../models/plc';
 import { RealPLCService } from '../../../../services/RealPLCService';
 import {
+  ajustesHistorico,
+  leerTendencia,
+  listarGrupos,
+  type GrupoHistorico,
+} from '../../../../services/historicoApi';
+import { partirId } from '../../../../services/escrituraApi';
+import { claveCanonica } from '../../../../utils/claves';
+import {
+  aguanteDe,
+  huecosDe,
+  insertar,
+  puntosPara,
+  rejilla,
+  repartirEnGrupos,
+  type SerieHistorica,
+} from './relleno';
+import {
   RETENCION_MAX_S,
   SEG_BLOQUE,
   borrarBloquesAntes,
@@ -303,8 +320,11 @@ function useBufferLocal(
 //     graficado, y el grabador SIGUE muestreando aunque no se esté viendo.
 //   * Se guarda en IndexedDB por bloques de una hora (ver sesionTrend.ts), y
 //     ya NO es de la sesión: cerrar el preview y volver a abrirlo recupera lo
-//     de antes, con un hueco donde estuvo cerrado. Dura lo que diga «Memoria
-//     para retroceder», hasta 7 días.
+//     de antes. Dura lo que diga «Memoria para retroceder», hasta 7 días.
+//   * El rato que estuvo cerrado se rellena con lo que guardó el HISTORIZADOR
+//     del servidor, si esas variables están en alguno de sus grupos (ver
+//     relleno.ts y `rellenarGrabador`). Donde el historizador tampoco tiene
+//     nada, queda el hueco.
 //
 // Los valores llegan directamente de `RealPLCService.subscribe`, que es lo
 // mismo que alimenta `useAppStore().variables`: no hace falta React para
@@ -440,6 +460,10 @@ interface Grabador {
   borrarAntesDe: number | null;
   /** ¿Es esta ventana la que escribe en IndexedDB? Ver `pedirEscritura`. */
   escritor: boolean;
+  /** Ya se sabe qué había guardado de antes (lo hubiera o no). */
+  cargado: boolean;
+  /** El relleno con el histórico: una vez por grabador. */
+  relleno: 'pendiente' | 'programado' | 'hecho';
 }
 
 const grabadores = new Map<string, Grabador>();
@@ -560,6 +584,133 @@ function bloqueDe(b: BufferTrend, hora: number): RegistroBuffer {
   return { t: t.slice(lo, z), cols };
 }
 
+// ── EL RATO QUE ESTUVO CERRADO, DESDE EL HISTÓRICO ──────────────────────
+//
+// Ver relleno.ts. Aquí está solo lo que toca al grabador: cuándo se hace,
+// las peticiones y dejar el búfer como si esas filas se hubieran grabado.
+
+/**
+ * Cuánto se espera desde que el grabador tiene sus variables y lo guardado.
+ * Da tiempo a que llegue el primer valor en vivo (ahí acaba el vacío) y a
+ * que el historizador vuelque a la base sus últimas filas.
+ */
+const RETARDO_RELLENO_MS = 5000;
+/** Los grupos del historizador se piden una vez para todos los trends. */
+const GRUPOS_VALEN_MS = 30_000;
+let gruposPedidos: { cuando: number; promesa: Promise<GrupoHistorico[]> } | null = null;
+
+function gruposDelHistorico(): Promise<GrupoHistorico[]> {
+  const ahora = Date.now();
+  if (!gruposPedidos || ahora - gruposPedidos.cuando > GRUPOS_VALEN_MS) {
+    gruposPedidos = { cuando: ahora, promesa: listarGrupos() };
+  }
+  return gruposPedidos.promesa;
+}
+
+function programarRelleno(g: Grabador): void {
+  if (g.relleno !== 'pendiente' || !g.cargado || !g.ids.length) return;
+  g.relleno = 'programado';
+  setTimeout(() => {
+    void rellenarGrabador(g)
+      .catch(() => undefined)
+      .then(() => {
+        g.relleno = 'hecho';
+      });
+  }, RETARDO_RELLENO_MS);
+}
+
+async function rellenarGrabador(g: Grabador): Promise<void> {
+  const b = g.buffer;
+  const ids = g.ids.slice();
+  const ahora = Date.now() / 1000;
+  const huecos = huecosDe(
+    b.t,
+    Array.from(b.cols.values()),
+    ahora - g.retencion,
+    ahora
+  );
+  if (!huecos.length) return;
+
+  // Sin grupos, o sin ninguna de estas variables en ellos, no hay de dónde.
+  const reparto = repartirEnGrupos(ids, await gruposDelHistorico(), claveCanonica);
+  if (!reparto.length) return;
+
+  // El servidor no deja pedir más de `maxDias` de una vez (ya lo ha dicho
+  // al listar los grupos): de un vacío más largo se rellena el final.
+  const maxLargo = ajustesHistorico().maxDias * 86400;
+  const tagDe = (id: string) => partirId(id).tag;
+
+  let cambiado = false;
+  for (const hueco of huecos) {
+    const h = { a: Math.max(hueco.a, hueco.b - maxLargo), b: hueco.b };
+    const largo = h.b - h.a;
+    const puntos = puntosPara(largo);
+    const series: (SerieHistorica | null)[] = ids.map(() => null);
+    await Promise.all(
+      reparto.map(async ({ grupo, ids: suyos }) => {
+        let r;
+        try {
+          r = await leerTendencia(grupo.grupo_id, {
+            tags: suyos.map(tagDe),
+            desde: new Date(h.a * 1000).toISOString(),
+            hasta: new Date(h.b * 1000).toISOString(),
+            puntos,
+          });
+        } catch {
+          return; // este grupo no contesta: sus variables quedan sin rellenar
+        }
+        if (!r || r.ok === false) return;
+        const aguante = aguanteDe(grupo, largo, puntos);
+        for (const serie of r.series ?? []) {
+          for (const id of suyos) {
+            if (tagDe(id) !== serie.tag) continue;
+            const k = ids.indexOf(id);
+            if (k < 0) continue;
+            series[k] = {
+              t: serie.t ?? [],
+              v: serie.v ?? [],
+              previo: serie.previo ?? null,
+              aguante,
+              hastaFin: grupo.activo,
+            };
+          }
+        }
+      })
+    );
+
+    const filas = rejilla(series, h.a, h.b);
+    if (!filas.t.length) continue;
+    // El búfer ha seguido grabando mientras se esperaba: se coloca por
+    // TIEMPO, sobre las columnas que tiene ahora.
+    if (g.ids.join('|') !== ids.join('|')) return;
+    const orden = Array.from(b.cols.keys());
+    const puesto = insertar(
+      b.t,
+      orden.map((id) => b.cols.get(id)!),
+      h.a,
+      h.b,
+      {
+        t: filas.t,
+        cols: orden.map(
+          (id) => filas.cols[ids.indexOf(id)] ?? new Array(filas.t.length).fill(null)
+        ),
+      }
+    );
+    if (!puesto) continue;
+    b.t = puesto.t;
+    orden.forEach((id, k) => b.cols.set(id, puesto.cols[k]));
+    ensuciar(g, h.a, h.b);
+    cambiado = true;
+  }
+  if (!cambiado) return;
+
+  // Como al fundir lo guardado: fuera lo caducado, y lo viejo, compactado.
+  podarGrabador(g);
+  g.compactoHasta = 0;
+  compactarGrabador(g, Date.now());
+  g.oyentes.forEach((f) => f(b));
+}
+
 function crearGrabador(clave: string): Grabador {
   const g: Grabador = {
     clave,
@@ -574,15 +725,24 @@ function crearGrabador(clave: string): Grabador {
     ultimaCompactacion: Date.now(),
     borrarAntesDe: null,
     escritor: false,
+    cargado: false,
+    relleno: 'pendiente',
   };
 
   // Lo que se grabó antes de cerrar (o de recargar).
-  void leerBloques(clave).then((r) => {
-    if (!r || !r.t.length) return;
-    fundir(g, r);
-    if (g.ids.length) g.buffer.sincronizar(g.ids);
-    g.oyentes.forEach((f) => f(g.buffer));
-  });
+  void leerBloques(clave)
+    .then((r) => {
+      if (!r || !r.t.length) return;
+      fundir(g, r);
+      if (g.ids.length) g.buffer.sincronizar(g.ids);
+      g.oyentes.forEach((f) => f(g.buffer));
+    })
+    .catch(() => undefined)
+    .then(() => {
+      // Con lo de antes ya en su sitio se ve qué rato falta.
+      g.cargado = true;
+      programarRelleno(g);
+    });
 
   // Solo UNA ventana escribe este Trend. La que llega segunda graba en
   // memoria y toma el relevo si la otra se cierra.
@@ -655,6 +815,7 @@ function useBufferDeSesion(
     g.buffer.sincronizar(ids);
     // Lo que valen AHORA (las internas fijas no volverían a avisar).
     tomarValores(g, RealPLCService.getVariables());
+    programarRelleno(g);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clave, idsClave]);
 

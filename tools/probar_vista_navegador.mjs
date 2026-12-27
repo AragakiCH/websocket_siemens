@@ -24,6 +24,11 @@
 //      de valores grandes y otra de valores pequeños, se pulsa el ojo de la
 //      grande y se mira EN EL DIBUJO (los píxeles del gráfico) que desaparece
 //      del todo y que el eje Y se ajusta a la que queda; otro toque, y vuelve.
+//   8. Tendencias en vivo tras cerrar el runtime: con un grupo del
+//      historizador guardando la variable, se cierra la Vista previa medio
+//      minuto y se vuelve a abrir. Ese rato tiene que quedar relleno con lo
+//      que guardó el historizador, verse en el gráfico sin un vacío y quedar
+//      guardado en el navegador.
 //
 // En cada paso se mide cuánto tiempo seguido se queda el navegador sin poder
 // atender al ratón o al teclado (el «bloqueo» más largo del hilo principal),
@@ -313,9 +318,13 @@ async function variableQueSeMueve(plc) {
   }) || null;
 }
 
+/** La variable del PLC que dibuja la tendencia de prueba (la deja el paso 7). */
+let tagDeLaTendencia = '';
+
 async function ojoDeTendencias(pagina, plc) {
   const pequena = await variableQueSeMueve(plc);
   if (!ck('hay una variable del PLC que se mueve entre 0 y 100', !!pequena)) return;
+  tagDeLaTendencia = pequena.tag;
   // La «grande» es una variable interna fija en 5000: como el motor a
   // -32768 de la foto de planta, deja a la otra aplastada contra el eje.
   const GRANDE = 'prueba_ojo_grande';
@@ -419,6 +428,136 @@ async function ojoDeTendencias(pagina, plc) {
   ck('y el eje Y vuelve a abarcar las dos',
     !!vuelta && vuelta.altoPequena < vuelta.alto * 0.25,
     `${vuelta ? vuelta.altoPequena : '?'} px de ${vuelta ? vuelta.alto : '?'}`);
+}
+
+/**
+ * Lo que el trend en vivo tiene GUARDADO en el navegador entre dos instantes:
+ * cuántos valores de la variable del PLC y cuántos de la interna.
+ */
+const GUARDADO = (clave, idPlc, idInterna, a, b) => `new Promise((ok) => {
+  const pet = indexedDB.open('psicore-trend');
+  pet.onerror = () => ok(null);
+  pet.onsuccess = () => {
+    const db = pet.result;
+    try {
+      const clave = ${JSON.stringify(clave)};
+      const q = db.transaction('bloques', 'readonly').objectStore('bloques')
+        .getAll(IDBKeyRange.bound([clave, -Infinity], [clave, Infinity]));
+      q.onerror = () => { db.close(); ok(null); };
+      q.onsuccess = () => {
+        let plc = 0, interna = 0, filas = 0;
+        for (const blo of q.result) {
+          const c1 = (blo.cols || {})[${JSON.stringify(idPlc)}] || [];
+          const c2 = (blo.cols || {})[${JSON.stringify(idInterna)}] || [];
+          for (let i = 0; i < (blo.t || []).length; i += 1) {
+            if (blo.t[i] <= ${a} || blo.t[i] >= ${b}) continue;
+            filas += 1;
+            if (c1[i] != null) plc += 1;
+            if (c2[i] != null) interna += 1;
+          }
+        }
+        db.close();
+        ok({ plc, interna, filas });
+      };
+    } catch (e) { db.close(); ok(null); }
+  };
+})`;
+
+/** De las columnas que abarca la línea de la variable del PLC, cuántas tienen trazo. */
+const COLUMNAS = `(() => {
+  const c = document.querySelector('.uplot canvas');
+  if (!c) return null;
+  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+  let con = 0, xMin = 1e9, xMax = -1;
+  for (let x = 0; x < c.width; x += 1) {
+    for (let y = 0; y < c.height; y += 1) {
+      const i = (y * c.width + x) * 4;
+      if (d[i + 3] >= 200 && d[i] > 200 && d[i + 1] < 80 && d[i + 2] > 200) {
+        con += 1; if (x < xMin) xMin = x; if (x > xMax) xMax = x;
+        break;
+      }
+    }
+  }
+  return { ancho: c.width, con, de: xMax >= xMin ? xMax - xMin + 1 : 0 };
+})()`;
+
+/**
+ * Cerrar el runtime, volver a abrirlo y retroceder en la tendencia en vivo:
+ * lo que el historizador guardó mientras estuvo cerrado tiene que estar.
+ */
+async function rellenoDeTendencias(pagina, plc) {
+  if (!ck('la tendencia de prueba del paso anterior sigue ahí', !!tagDeLaTendencia)) return;
+  const idPlc = `${plc}|${tagDeLaTendencia}`;
+  const idInterna = 'interno|prueba_ojo_grande';
+  const clave = `${ID_TREND}|${idPlc},${idInterna}`;
+  const CERRADO_S = 30;
+
+  const bd = path.join(TMP, 'relleno.db');
+  const [s1, r1] = await api('POST', '/db/provision',
+    { motor: 'sqlite', base_datos: bd, crear_esquema: true });
+  const [s2, r2] = await api('POST', '/db', { db_id: 'relleno', motor: 'sqlite', base_datos: bd });
+  if (!ck('base de datos de pruebas para el historizador', s1 === 200 && s2 === 200,
+    `${s1} ${JSON.stringify(r1).slice(0, 150)} · ${s2} ${JSON.stringify(r2).slice(0, 150)}`)) return;
+  const [s3, r3] = await api('POST', '/historian', { grupo_id: 'relleno', db_id: 'relleno',
+    tabla: 'plc_prg', tags: [idPlc], modo: 'muestreo', periodo_ms: 1000, activo: true });
+  if (!ck('un grupo del historizador guarda esa variable cada segundo', s3 === 200,
+    `${s3} ${JSON.stringify(r3).slice(0, 200)}`)) return;
+  const grabando = await esperar(async () => {
+    const [, h] = await api('GET', '/historian');
+    const g = ((h && h.grupos) || []).find((x) => x.grupo_id === 'relleno');
+    return g && g.filas_escritas > 0 ? g : null;
+  }, 40, 500);
+  if (!ck('el historizador está grabando', !!grabando)) return;
+
+  // La tendencia lleva un rato en vivo: que haya línea antes del cierre.
+  await pagina.ir('/preview');
+  await esperar(() => pagina.ev(`!!document.querySelector('.uplot canvas')`), 40);
+  await dormir(20000);
+
+  const cierre = Date.now() / 1000;
+  await pagina.enviar('Page.navigate', { url: 'about:blank' });
+  info(`runtime cerrado ${CERRADO_S} s, con el historizador grabando…`);
+  await dormir(CERRADO_S * 1000);
+  const apertura = Date.now() / 1000;
+  await pagina.ir('/preview');
+  const abierta = await esperar(() => pagina.ev(`!!document.querySelector('.uplot canvas')`), 40);
+  if (!ck('la Vista previa vuelve a abrir la tendencia', !!abierta)) return;
+
+  // El rato cerrado, con margen: ni el último dato de antes ni el primero
+  // de después cuentan.
+  const a = cierre + 3;
+  const b = apertura - 3;
+  const leer = () => pagina.ev(GUARDADO(clave, idPlc, idInterna, a, b));
+  const alAbrir = await leer();
+  ck('al volver a abrir, el trend en vivo no tiene nada grabado de ese rato',
+    !!alAbrir && alAbrir.plc === 0, JSON.stringify(alAbrir));
+
+  const t0 = Date.now();
+  const relleno = await esperar(async () => {
+    const g = await leer();
+    return g && g.plc >= CERRADO_S * 0.5 ? g : null;
+  }, 45, 500);
+  const ahora = relleno || await leer();
+  ck('a los pocos segundos ese rato está relleno con lo que guardó el historizador',
+    !!relleno, `${JSON.stringify(ahora)} a los ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+  ck('la variable que no está en el historizador queda vacía en ese rato',
+    !!ahora && ahora.interna === 0, JSON.stringify(ahora));
+
+  // Y se VE: la ventana de 60 s abarca lo de antes, el rato cerrado y lo de
+  // ahora; la línea tiene que cruzarla sin un tramo en blanco.
+  await dormir(2500);
+  const col = await pagina.ev(COLUMNAS);
+  ck('en el gráfico en vivo la línea cruza el rato cerrado sin un vacío',
+    !!col && col.de > col.ancho * 0.5 && col.con >= col.de * 0.85,
+    col ? `${col.con} columnas con trazo de ${col.de} (lienzo de ${col.ancho})` : 'sin gráfico');
+
+  // Otra recarga: ya está guardado, no depende de volver a pedirlo.
+  await pagina.ir('/preview');
+  await esperar(() => pagina.ev(`!!document.querySelector('.uplot canvas')`), 40);
+  const trasRecargar = await leer();
+  ck('y queda guardado en el navegador como un dato más del trend',
+    !!trasRecargar && !!ahora && trasRecargar.plc >= ahora.plc * 0.9,
+    JSON.stringify(trasRecargar));
 }
 
 async function pruebas() {
@@ -686,6 +825,10 @@ async function pruebas() {
   // ── 7. Tendencias: el ojo de la leyenda ────────────────────────────
   titulo('7 · Tendencias en la Vista previa: el ojo que oculta una gráfica');
   await ojoDeTendencias(pagina, r.plc_id);
+
+  // ── 8. Tendencias: el rato que el runtime estuvo cerrado ───────────
+  titulo('8 · Tendencias en vivo: el rato cerrado sale del historizador');
+  await rellenoDeTendencias(pagina, r.plc_id);
 
   const [, saludFinal] = await api('GET', '/health');
   ck('el servidor sigue con el PLC en línea',

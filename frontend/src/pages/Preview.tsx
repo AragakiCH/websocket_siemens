@@ -122,6 +122,7 @@ import {
 } from '../utils/aplicarCambio';
 import { fetchRuntime, type RuntimeChanged } from '../services/runtimeApi';
 import { useTagsALaVista } from '../services/tagsALaVista';
+import { alHaberEscritorio, type ApiEscritorio } from '../utils/escritorio';
 
 // ─── Reloj ───────────────────────────────────────────────────────
 
@@ -423,17 +424,67 @@ export function Preview() {
    */
   const [pantallaCompleta, setPantallaCompleta] = useState(false);
 
+  // ── EN LA VENTANA DEL PROGRAMA ────────────────────────────────────────
+  // Un usuario que solo opera entra directo a esta vista dentro de la
+  // ventana de Psi Core, no en un navegador. Ahí `requestFullscreen()` no
+  // agranda nada (lo tendría que hacer el programa que contiene la página),
+  // así que la pantalla completa se le pide a la ventana. Y mientras esta
+  // vista esté en pantalla, cerrar la ventana pregunta antes: es el runtime
+  // de la planta. Ver `utils/escritorio.ts`.
+  const [escritorio, setEscritorio] = useState<ApiEscritorio | null>(null);
+  useEffect(() => alHaberEscritorio(setEscritorio), []);
+  useEffect(() => {
+    if (!escritorio) return;
+    let vivo = true;
+    void escritorio.confirmarCierre(true).catch(() => undefined);
+    // Tras recargar la página la ventana puede seguir a pantalla completa.
+    void escritorio
+      .estado()
+      .then((e) => {
+        if (vivo) setPantallaCompleta(e.pantalla_completa);
+      })
+      .catch(() => undefined);
+    return () => {
+      vivo = false;
+      // Al salir del runtime (cerrar sesión, volver al diseño) la ventana
+      // vuelve a ser la de siempre: con su marco y sin preguntar al cerrar.
+      void escritorio.pantallaCompleta(false).catch(() => undefined);
+      void escritorio.confirmarCierre(false).catch(() => undefined);
+    };
+  }, [escritorio]);
+
   // Salir con Esc lo gestiona el navegador, no esta aplicación. Sin escuchar
   // el cambio, el botón se quedaría enseñando «salir» con la ventana ya
   // restaurada.
   useEffect(() => {
+    if (escritorio) return;
     const alCambiar = () => setPantallaCompleta(!!document.fullscreenElement);
     document.addEventListener('fullscreenchange', alCambiar);
     return () => document.removeEventListener('fullscreenchange', alCambiar);
-  }, []);
+  }, [escritorio]);
+
+  // En la ventana del programa, Esc sale de la pantalla completa igual que
+  // en un navegador (allí lo hace el navegador; aquí no lo hace nadie).
+  useEffect(() => {
+    if (!escritorio || !pantallaCompleta) return;
+    const alPulsar = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      void escritorio
+        .pantallaCompleta(false)
+        .then(setPantallaCompleta)
+        .catch(() => undefined);
+    };
+    window.addEventListener('keydown', alPulsar);
+    return () => window.removeEventListener('keydown', alPulsar);
+  }, [escritorio, pantallaCompleta]);
 
   const alternarPantallaCompleta = useCallback(async () => {
     try {
+      if (escritorio) {
+        // Lo que contesta la ventana es cómo ha quedado de verdad.
+        setPantallaCompleta(await escritorio.pantallaCompleta());
+        return;
+      }
       if (document.fullscreenElement) {
         await document.exitFullscreen();
       } else {
@@ -445,7 +496,7 @@ export function Preview() {
     } catch {
       /* lo dice el navegador; aquí no hay nada que hacer */
     }
-  }, []);
+  }, [escritorio]);
 
   useEffect(() => {
     const el = hueco.current;

@@ -64,6 +64,8 @@ a = Analysis(
         "cache_webview",
         # Apaga el autorrelleno de Edge en la ventana (mismo patrón de import).
         "autofill_webview",
+        # Pantalla completa y confirmación de cierre (mismo patrón de import).
+        "puente_ventana",
         # uvicorn resuelve estos por nombre en tiempo de ejecución, así que
         # PyInstaller no los ve al analizar los imports.
         "uvicorn.logging",

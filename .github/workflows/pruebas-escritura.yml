@@ -18,6 +18,10 @@
 # con 8.319, 20.000 y 50.000 variables). Las pruebas largas, con el servidor
 # y un navegador de verdad, van aparte: .github/workflows/pruebas-carga.yml.
 #
+# Desde la 1.6.8 corre además tools/probar_relleno_trend.mjs (el rato que el
+# runtime estuvo cerrado se rellena en las tendencias en vivo con lo que
+# guardó el historizador).
+#
 # Se lanza al subir a Claude-op un cambio del servidor, de la vista o de las
 # herramientas, y a mano desde la pestaña Actions. No publica nada.
 
@@ -102,6 +106,12 @@ jobs:
       # comillas. Solo la lógica: no abre ninguna pantalla.
       - name: Vista con miles de variables
         run: node tools/probar_vista_grande.mjs
+
+      # Las tendencias en vivo tras cerrar y abrir el runtime: dónde están
+      # los vacíos, cómo se reparte lo que devuelve el historizador y cómo
+      # se coloca en el búfer. Solo la lógica: no abre ninguna pantalla.
+      - name: Relleno de las tendencias con el histórico
+        run: node tools/probar_relleno_trend.mjs
 
       - name: Construir
         working-directory: frontend

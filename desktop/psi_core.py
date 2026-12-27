@@ -569,17 +569,33 @@ def abrir_ventana(puerto: int, url: str = "", titulo: str = "",
         from autofill_webview import desactivar_autofill_webview  # empaquetado
     desactivar_autofill_webview()
 
+    # ── Lo que la página puede pedirle a la ventana ──────────────────────
+    #
+    # Pantalla completa y confirmación de cierre del runtime: ninguna de las
+    # dos las puede hacer la página sola dentro de WebView2. Detalle completo
+    # en desktop/puente_ventana.py.
+    try:
+        from desktop.puente_ventana import PuenteVentana, TEXTOS
+    except ImportError:
+        from puente_ventana import PuenteVentana, TEXTOS  # empaquetado
+    puente = PuenteVentana()
+
     try:
         destino = ({"html": html} if html
                    else {"url": url or f"http://127.0.0.1:{puerto}"})
-        webview.create_window(
+        ventana = webview.create_window(
             titulo or TITULO,
             **destino,
             width=ANCHO,
             height=ALTO,
             min_size=(1024, 700),
+            # La confirmación de cierre la activa la propia vista mientras
+            # enseña el runtime (ver puente_ventana.py); en el resto del
+            # programa la ventana se cierra sin preguntar, como siempre.
             confirm_close=False,
+            js_api=puente,
         )
+        puente._enlazar(ventana)
         # ── private_mode=False: ESTO NO ES OPCIONAL ──────────────────────
         # pywebview arranca en modo privado POR DEFECTO, y eso significa que
         # WebView2 tira todo el almacenamiento del navegador al cerrar la
@@ -615,7 +631,8 @@ def abrir_ventana(puerto: int, url: str = "", titulo: str = "",
 
         # `gui=None` deja que pywebview elija el motor del sistema. En Windows
         # es WebView2 (Edge); si no estuviera, lanza y se cae al navegador.
-        webview.start(private_mode=False, storage_path=almacen)
+        webview.start(private_mode=False, storage_path=almacen,
+                      localization=TEXTOS)
         return True
     except Exception as exc:  # noqa: BLE001
         print(f"[ventana] No se pudo abrir la ventana nativa: {exc}")

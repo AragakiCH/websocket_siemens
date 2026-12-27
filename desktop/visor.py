@@ -223,7 +223,16 @@ def main() -> None:
         from autofill_webview import desactivar_autofill_webview  # empaquetado
     desactivar_autofill_webview()
 
-    webview.create_window(titulo, width=ancho, height=alto, **destino)
+    # Pantalla completa y confirmación de cierre del runtime: la página se
+    # las pide a la ventana (ver desktop/puente_ventana.py).
+    try:
+        from desktop.puente_ventana import PuenteVentana, TEXTOS
+    except ImportError:
+        from puente_ventana import PuenteVentana, TEXTOS  # empaquetado
+    puente = PuenteVentana()
+    ventana = webview.create_window(titulo, width=ancho, height=alto,
+                                    js_api=puente, **destino)
+    puente._enlazar(ventana)
 
     # ── private_mode=False: ESTO NO ES OPCIONAL ───────────────────────────
     # Por defecto pywebview abre WebView2 en modo privado, y WebView2 borra
@@ -245,9 +254,10 @@ def main() -> None:
         except ImportError:
             from cache_webview import limpiar_cache_webview  # empaquetado
         limpiar_cache_webview(perfil)
-        webview.start(private_mode=False, storage_path=perfil)
+        webview.start(private_mode=False, storage_path=perfil,
+                      localization=TEXTOS)
     else:
-        webview.start(private_mode=False)
+        webview.start(private_mode=False, localization=TEXTOS)
 
 
 if __name__ == "__main__":

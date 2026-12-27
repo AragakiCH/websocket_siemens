@@ -45,6 +45,9 @@ export interface GrupoHistorico {
   num_tags: number;
   tags: string[];
   todos_los_tags: boolean;
+  /** Cómo guarda: `muestreo` (cada `periodo_ms`) o `cambios`. */
+  modo?: string;
+  periodo_ms?: number;
   filas_escritas: number;
   ultima_escritura: string;
   ultimo_error: string;

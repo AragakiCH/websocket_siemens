@@ -8,7 +8,7 @@ a las variables que el proyecto usa.
 
     python tools/probar_plc_grande.py
     python tools/probar_plc_grande.py descubrimiento     # solo una parte:
-                                                         # descubrimiento | handler | vista | otros
+                                                         # descubrimiento | handler | vista | otros | descarga
 
 No toca tu .env, tu base ni tus PLCs: levanta un S7-1500 simulado
 (`tools/plc_simulado.py`) en 127.0.0.1 y habla con él usando el driver y el
@@ -46,6 +46,13 @@ Lo que verifica:
                                  histórico se quedan los MonitoredItems.
  12. Órdenes del operador      · una escritura no hace cola detrás de la
                                  lectura por turnos, ni con una CPU lenta.
+ 13. Descarga del programa     · al cargar un programa en el PLC su servidor
+                                 OPC UA se para y vuelve: la caída se ve en
+                                 el acto, la reconexión no espera medio
+                                 minuto y los valores vuelven antes de
+                                 recorrer otra vez todas las variables; si
+                                 el programa cambió, el catálogo se pone al
+                                 día sin soltar la conexión.
 """
 from __future__ import annotations
 
@@ -967,7 +974,201 @@ def prueba_tags_en_uso() -> None:
        and uso.de_plc("nadie") == frozenset())
 
 
-PARTES = ("descubrimiento", "handler", "vista", "otros")
+# ====================================================================== #
+# 13 · Descarga del programa al PLC
+# ====================================================================== #
+async def _hasta(cond, limite: float, paso: float = 0.05) -> float:
+    """Espera a que `cond()` sea cierto. Devuelve lo que tardó, o -1."""
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < limite:
+        if cond():
+            return time.monotonic() - t0
+        await asyncio.sleep(paso)
+    return -1.0
+
+
+def _estados(man: Manager) -> list:
+    return [e[2] for e in man.eventos if e[1] == "status"]
+
+
+async def prueba_descarga() -> None:
+    """
+    Lo que pasa en planta al DESCARGAR el programa al PLC: su servidor
+    OPC UA se para y, un rato después, vuelve. Aquí el «PLC» es el
+    simulado: se mata y se vuelve a lanzar en el mismo puerto.
+    """
+    puerto = PUERTO_BASE + 300
+    comunes = ("--latencia-ms", "2", "--latencia-item-us", "40",
+               "--latencia-item-reg-us", "10", "--tope-items", "300",
+               "--actividad", "80", "--periodo-actividad", "0.5")
+    sim = lanzar_sim(puerto, "--tags", "1500", *comunes)
+    h = None
+    try:
+        titulo("13 · Descarga del programa: el servidor OPC UA se para y vuelve")
+        # La vigilancia periódica, a 5 s como en una instalación real: así
+        # se ve que la caída NO se detecta por ella.
+        h, drv, man = crear_handler(puerto, set(), healthcheck_interval=5.0)
+        await h.start()
+        seg = await esperar_conectado(h, man)
+        ck("el PLC conecta", seg >= 0, f"{seg:.1f} s")
+        n0 = h.num_tags()
+        nombres0 = {t.full_name for t in h.catalogo()}
+        ck("la primera conexión descubre las variables antes de nada",
+           not h.health()["reconexion"], str(h.health()["reconexion"]))
+
+        # ── a) el mismo programa ────────────────────────────────────
+        man.eventos.clear()
+        t_caida = time.monotonic()
+        await asyncio.to_thread(parar_sim, sim)
+        seg = await _hasta(lambda: "reconectando" in _estados(man), 15)
+        visto = time.monotonic() - t_caida
+        ck("la caída se ve en el acto (sin esperar a la vigilancia de 5 s)",
+           seg >= 0 and visto < 3.0, f"{visto:.2f} s")
+        ck("sin conexión, las variables siguen en el catálogo pero sin valor",
+           h.num_tags() == n0
+           and all(e["value"] is None for e in h.snapshot_entries().values()))
+        # Veinte segundos parado: con la espera creciente de antes (1, 2, 4,
+        # 8, 16 s…) el siguiente intento caía 11 s después de volver el PLC.
+        await asyncio.sleep(max(0.0, 20.0 - (time.monotonic() - t_caida)))
+        man.eventos.clear()
+        sim = await asyncio.to_thread(lanzar_sim, puerto, "--tags", "1500",
+                                      *comunes)
+        seg = await esperar_conectado(h, man, 60)
+        ck("vuelve a estar en línea a los pocos segundos de volver el PLC",
+           0 <= seg < 8.0, f"{seg:.2f} s")
+        salud = h.health()
+        ck("reconecta con las variables que ya conocía (sin recorrerlas antes)",
+           salud["reconexion"].get("con_catalogo_anterior") is True,
+           str(salud["reconexion"]))
+        con_valor = sum(1 for e in h.snapshot_entries().values()
+                        if e["value"] is not None)
+        ck("y con sus valores", con_valor >= n0 - 5, f"{con_valor} de {n0}")
+        seg = await _hasta(
+            lambda: "catalogo_cambio" in h.health()["reconexion"], 90)
+        salud = h.health()
+        ck("después las descubre de nuevo en segundo plano: son las mismas",
+           seg >= 0 and salud["reconexion"].get("catalogo_cambio") is False
+           and h.num_tags() == n0, str(salud["reconexion"]))
+        # Los cambios siguen llegando (el simulado mueve 80 cada 0,5 s).
+        antes = sum(len(v) for v in man.por_tag.values())
+        await asyncio.sleep(3.0)
+        ahora = sum(len(v) for v in man.por_tag.values())
+        ck("los cambios del PLC siguen llegando", ahora > antes,
+           f"{ahora - antes} en 3 s")
+        await asyncio.sleep(6.0)   # una vuelta entera de la vigilancia
+        ck("y la conexión no se vuelve a soltar",
+           "reconectando" not in _estados(man)
+           and h.estado_conexion == "conectado", str(_estados(man)))
+
+        # ── b) un programa con MÁS variables ────────────────────────
+        titulo("13b · El programa descargado trae variables nuevas")
+        man.eventos.clear()
+        await asyncio.to_thread(parar_sim, sim)
+        await _hasta(lambda: "reconectando" in _estados(man), 15)
+        await asyncio.sleep(2.0)
+        man.eventos.clear()
+        sim = await asyncio.to_thread(lanzar_sim, puerto, "--tags", "1700",
+                                      *comunes)
+        seg = await esperar_conectado(h, man, 60)
+        ck("en línea enseguida, con las variables de antes", 0 <= seg < 8.0,
+           f"{seg:.2f} s")
+        seg = await _hasta(lambda: h.num_tags() > n0, 90)
+        n1 = h.num_tags()
+        ck("las variables nuevas aparecen solas", seg >= 0 and n1 > n0,
+           f"{n0} → {n1} en {seg:.1f} s")
+        nuevas = [t for t in h.catalogo() if t.full_name not in nombres0]
+
+        def _con_valor() -> bool:
+            ent = h.snapshot_entries()
+            return sum(1 for t in nuevas
+                       if (ent.get(f"sim|{t.full_name}") or {}).get("value")
+                       is not None) >= len(nuevas) - 5
+        seg = await _hasta(_con_valor, 30)
+        ck("con su valor", seg >= 0 and bool(nuevas), f"{len(nuevas)} nuevas")
+        ck("y las vistas reciben el catálogo nuevo",
+           (man.ultimo_snapshot is not None
+            and len(man.ultimo_snapshot.get("tags") or {}) == n1),
+           str(len((man.ultimo_snapshot or {}).get("tags") or {})))
+        await asyncio.sleep(6.0)
+        ck("sin soltar la conexión para ello",
+           "reconectando" not in _estados(man)
+           and h.estado_conexion == "conectado", str(_estados(man)))
+        salud = h.health()
+        ck("el reparto cuenta con ellas",
+           salud["num_tags"] == n1
+           and n1 - 305 <= salud["sin_monitorizar"] <= n1,
+           f"{salud['sin_monitorizar']} fuera de la subscription de {n1}")
+
+        # ── c) un programa con MENOS variables ──────────────────────
+        titulo("13c · El programa descargado ya no tiene algunas variables")
+        man.eventos.clear()
+        await asyncio.to_thread(parar_sim, sim)
+        await _hasta(lambda: "reconectando" in _estados(man), 15)
+        await asyncio.sleep(2.0)
+        man.eventos.clear()
+        sim = await asyncio.to_thread(lanzar_sim, puerto, "--tags", "1200",
+                                      *comunes)
+        seg = await esperar_conectado(h, man, 60)
+        ck("en línea enseguida aunque falten variables", 0 <= seg < 8.0,
+           f"{seg:.2f} s")
+        seg = await _hasta(lambda: h.num_tags() < n0, 90)
+        n2 = h.num_tags()
+        ck("las que ya no existen desaparecen del catálogo",
+           seg >= 0 and n2 < n0, f"{n1} → {n2} en {seg:.1f} s")
+        ck("y de lo que ven las pantallas",
+           len(h.snapshot_entries()) == n2, str(len(h.snapshot_entries())))
+        con_valor = sum(1 for e in h.snapshot_entries().values()
+                        if e["value"] is not None)
+        ck("las que quedan conservan su valor", con_valor >= n2 - 5,
+           f"{con_valor} de {n2}")
+        await asyncio.sleep(6.0)
+        ck("sin soltar la conexión", "reconectando" not in _estados(man)
+           and h.estado_conexion == "conectado", str(_estados(man)))
+
+        # ── d) «Buscar variables nuevas» sigue descubriendo primero ──
+        man.eventos.clear()
+        h.pedir_relectura()
+        seg = await _hasta(lambda: "reconectando" in _estados(man), 10)
+        seg2 = await esperar_conectado(h, man, 60)
+        ck("«Buscar variables nuevas» descubre antes de conectar, como siempre",
+           seg >= 0 and seg2 >= 0 and not h.health()["reconexion"]
+           and h.num_tags() == n2, str(h.health()["reconexion"]))
+
+        # ── e) un PLC que tarda en volver ───────────────────────────
+        titulo("13d · Reintentos mientras el PLC no vuelve")
+        await h.stop()
+        h = None
+        h, drv, man = crear_handler(puerto, set(), reconnect_rapido_s=6.0,
+                                    reconnect_max_delay=30.0)
+        intentos: list = []
+        conectar = drv.connect
+
+        async def contar():
+            intentos.append(time.monotonic())
+            await conectar()
+        drv.connect = contar
+        await h.start()
+        await esperar_conectado(h, man)
+        intentos.clear()
+        await asyncio.to_thread(parar_sim, sim)
+        await _hasta(lambda: "reconectando" in _estados(man), 15)
+        t0 = time.monotonic()
+        await asyncio.sleep(16.0)
+        pronto = [t for t in intentos if t - t0 < 6.0]
+        tarde = [t for t in intentos if t - t0 >= 6.0]
+        ck("recién caído, lo intenta cada segundo", len(pronto) >= 4,
+           f"{len(pronto)} intentos en 6 s")
+        ck("pasado ese margen vuelve a espaciar los intentos",
+           len(tarde) <= 4, f"{len(tarde)} intentos en los 10 s siguientes")
+        await h.stop()
+        h = None
+    finally:
+        if h is not None:
+            await h.stop()
+        parar_sim(sim)
+
+
+PARTES = ("descubrimiento", "handler", "vista", "otros", "descarga")
 
 
 async def principal(partes) -> None:
@@ -985,6 +1186,8 @@ async def principal(partes) -> None:
         await prueba_otros_drivers()
         prueba_tags_en_uso()
         prueba_vistas_del_gestor()
+    if "descarga" in partes:
+        await prueba_descarga()
 
 
 if __name__ == "__main__":

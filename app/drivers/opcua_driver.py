@@ -73,6 +73,10 @@ REFERENCIAS_POR_RESPUESTA = 2000
 # Nodos por petición `RegisterNodes` (ver `registrar_lectura`).
 LOTE_REGISTRO = 500
 
+# Cuánto se espera, como mucho, a cerrar con educación una sesión que ya se
+# sabe perdida (ver `disconnect`).
+DESPEDIDA_SIN_SESION_S = 1.5
+
 # Profundidad máxima del árbol de un DB. Un programa real no pasa de 8-10
 # niveles (struct dentro de struct); el tope solo existe para que un
 # servidor con referencias en círculo no cuelgue el descubrimiento.
@@ -264,6 +268,13 @@ class _SubHandler:
 class OpcUaDriver(PlcDriver):
     """Driver OPC UA basado en asyncua."""
 
+    # Tras una caída se puede volver a suscribir y leer con el catálogo ya
+    # descubierto, sin recorrer antes el árbol: los NodeId de un S7 son el
+    # nombre simbólico de la variable y no cambian de una sesión a otra. El
+    # SubscriptionHandler lo aprovecha para volver a estar en línea enseguida
+    # y descubre las variables después, en segundo plano.
+    reconecta_sin_descubrir = True
+
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         # Modelo de la CPU leído del servidor, para la vista. "" si no se pudo.
@@ -277,6 +288,11 @@ class OpcUaDriver(PlcDriver):
         # La subscription dejó de valer (StatusChangeNotification del
         # servidor). La lee `subscription_viva()`; la limpia `subscribe()`.
         self.subscription_caida: bool = False
+        # A quién avisar EN EL ACTO cuando se pierde la conexión (lo pone el
+        # SubscriptionHandler). asyncua vigila la sesión por su cuenta, con
+        # una lectura por segundo; sin este aviso la caída no se veía hasta
+        # la siguiente vuelta del watchdog (cada `healthcheck_interval`).
+        self.al_perder_conexion: Optional[Callable[[], None]] = None
         # Tags cuyo MonitoredItem el servidor RECHAZÓ al suscribir (p. ej.
         # BadTooManyMonitoredItems: cada CPU tiene un tope, y 3.000 tags lo
         # pasan en muchas). Esos no reciben notificaciones: solo los pone al
@@ -330,6 +346,33 @@ class OpcUaDriver(PlcDriver):
     # ==================================================================== #
     async def connect(self) -> None:
         self._client = Client(url=self._settings.opcua_endpoint)
+        cliente = self._client
+
+        async def _perdida(exc: Exception) -> None:
+            # Lo llama asyncua cuando su propia vigilancia de la sesión
+            # falla (el servidor se paró, se cortó la red). Un cliente ya
+            # reemplazado por otro no cuenta: su conexión no es la de ahora.
+            if self._client is not cliente:
+                return
+            if isinstance(exc, ConnectionError):
+                # El socket está cerrado: no hay duda.
+                self._connected = False
+                logger.warning("Conexión OPC UA perdida: %s", exc)
+            else:
+                # Una lectura que no contestó a tiempo NO es una caída (una
+                # CPU cargada tarda): solo se pide comprobarlo ya, con la
+                # misma lectura de siempre (`check_alive`).
+                logger.info("La vigilancia de la sesión OPC UA falló (%s: "
+                            "%s); se comprueba la conexión.",
+                            type(exc).__name__, exc)
+            aviso = self.al_perder_conexion
+            if aviso is not None:
+                try:
+                    aviso()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        cliente.connection_lost_callback = _perdida
 
         # HOOK DE SEGURIDAD (hoy 'No security'; listo para el futuro).
         if self._settings.security_policy and self._settings.security_mode:
@@ -400,10 +443,27 @@ class OpcUaDriver(PlcDriver):
         logger.info("Conectado a OPC UA en %s", self._settings.opcua_endpoint)
 
     async def disconnect(self) -> None:
-        await self._cerrar_subscription()
+        # CON LA SESIÓN YA PERDIDA no hay de quién despedirse. Borrar la
+        # subscription y cerrar la sesión son peticiones al servidor; si el
+        # servidor se paró sin cerrar el socket, cada una esperaba su tiempo
+        # de respuesta entero antes de rendirse, y eso iba DELANTE del primer
+        # intento de reconexión. Con un plazo corto se suelta todo igual.
+        plazo = None if self._connected else DESPEDIDA_SIN_SESION_S
+        if plazo is None:
+            await self._cerrar_subscription()
+        else:
+            try:
+                await asyncio.wait_for(self._cerrar_subscription(), plazo)
+            except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+                pass
+            self._subscription = None
+            self._handles = []
         if self._client is not None:
             try:
-                await self._client.disconnect()
+                if plazo is None:
+                    await self._client.disconnect()
+                else:
+                    await asyncio.wait_for(self._client.disconnect(), plazo)
                 logger.info("Sesión OPC UA cerrada correctamente.")
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Error al desconectar OPC UA: %s", exc)
@@ -1534,7 +1594,7 @@ class OpcUaDriver(PlcDriver):
     # Watchdog
     # ==================================================================== #
     async def check_alive(self) -> bool:
-        if self._client is None:
+        if self._client is None or not self._connected:
             return False
         try:
             await self._client.nodes.server_state.read_value()
