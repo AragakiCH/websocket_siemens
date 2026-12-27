@@ -1157,8 +1157,10 @@ async def prueba_descarga() -> None:
         pronto = [t for t in intentos if t - t0 < 6.0]
         tarde = [t for t in intentos if t - t0 >= 6.0]
         primero = (intentos[0] - t0) if intentos else -1.0
+        # La espera entre intentos (1 s aquí) y poco más. Despidiéndose de
+        # un servidor que ya no está eran unos 4 s.
         ck("el primer reintento sale enseguida (sin despedirse de un "
-           "servidor que ya no está)", 0 <= primero < 1.5, f"{primero:.2f} s")
+           "servidor que ya no está)", 0 <= primero < 2.5, f"{primero:.2f} s")
         ck("recién caído, lo intenta cada segundo", len(pronto) >= 4,
            f"{len(pronto)} intentos en 6 s")
         # Espaciando (1, 2, 4, 8 s) caben como mucho 4 en esos 10 s; sin
