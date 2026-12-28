@@ -607,6 +607,10 @@ def _envolver_cierre() -> bool:
         try:
             ventana = self.pywebview_window
             del_usuario = _es_cierre_del_usuario(args)
+            if os.environ.get("PSI_DEPURAR_CIERRE") == "1":
+                _decir(f"Cierre pedido: motivo {args.CloseReason}, "
+                       f"saliendo={gestor.saliendo}, "
+                       f"pregunta={ventana.confirm_close}")
             if gestor.saliendo or not del_usuario or not gestor.puede_volver():
                 if gestor.saliendo or not del_usuario:
                     # Cierre de verdad, y sin la pregunta del runtime: ya se

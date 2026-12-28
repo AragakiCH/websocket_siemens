@@ -195,12 +195,72 @@ def pregunta(pid: int):
     return None
 
 
+class _HiloGui(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("hwndActive", wintypes.HWND), ("hwndFocus", wintypes.HWND),
+                ("hwndCapture", wintypes.HWND), ("hwndMenuOwner", wintypes.HWND),
+                ("hwndMoveSize", wintypes.HWND), ("hwndCaret", wintypes.HWND),
+                ("rcCaret", wintypes.RECT)]
+
+
+user32.IsWindowEnabled.argtypes = [wintypes.HWND]
+user32.IsHungAppWindow.argtypes = [wintypes.HWND]
+user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(_HiloGui)]
+user32.GetForegroundWindow.restype = wintypes.HWND
+
+
+def estado_ventana(hwnd) -> dict:
+    """Cómo está una ventana ahora mismo, para entender una X que no hace nada."""
+    hilo = user32.GetWindowThreadProcessId(hwnd, None)
+    gui = _HiloGui()
+    gui.cbSize = ctypes.sizeof(_HiloGui)
+    hay = bool(hilo and user32.GetGUIThreadInfo(hilo, ctypes.byref(gui)))
+    return {
+        "hwnd": hwnd,
+        "existe": bool(hilo),
+        "visible": bool(user32.IsWindowVisible(hwnd)),
+        "habilitada": bool(user32.IsWindowEnabled(hwnd)),
+        "colgada": bool(user32.IsHungAppWindow(hwnd)),
+        "delante": user32.GetForegroundWindow() == hwnd,
+        "hilo_flags": hex(gui.flags) if hay else "?",
+        "captura": gui.hwndCapture if hay else None,
+        "menu": gui.hwndMenuOwner if hay else None,
+    }
+
+
+ULTIMA_X: dict = {}
+
+
 def pulsar_x(pid: int) -> bool:
     """Lo mismo que hace la X de la ventana (o Alt+F4)."""
     v = ventana_principal(pid)
+    ULTIMA_X.clear()
     if not v:
+        ULTIMA_X["sin_ventana"] = True
         return False
-    return bool(user32.PostMessageW(v["hwnd"], WM_SYSCOMMAND, SC_CLOSE, 0))
+    ULTIMA_X["antes"] = estado_ventana(v["hwnd"])
+    ctypes.set_last_error(0)
+    hecho = bool(user32.PostMessageW(v["hwnd"], WM_SYSCOMMAND, SC_CLOSE, 0))
+    ULTIMA_X["enviado"] = hecho
+    ULTIMA_X["error"] = ctypes.get_last_error()
+    return hecho
+
+
+def contar_x_perdida(pid: int, donde: str) -> dict:
+    """
+    Una X que ni escondió la ventana ni preguntó: lo apunta todo y prueba
+    una segunda vez, para saber si la ventana atiende o no.
+    """
+    v = ventana_principal(pid)
+    dato = {"donde": donde, "primera": dict(ULTIMA_X),
+            "ahora": estado_ventana(v["hwnd"]) if v else None,
+            "pregunta": bool(pregunta(pid))}
+    time.sleep(1.0)
+    pulsar_x(pid)
+    dato["la_segunda_la_escondio"] = bool(esperar(lambda: escondida(pid), 8))
+    dato["segunda"] = dict(ULTIMA_X)
+    print(f"    X PERDIDA: {dato}", flush=True)
+    return dato
 
 
 # ---------------------------------------------------------------------- #
@@ -214,6 +274,7 @@ def lanzar(args):
     entorno = dict(os.environ)
     entorno["PYTHONIOENCODING"] = "utf-8"
     entorno["PYTHONUNBUFFERED"] = "1"
+    entorno["PSI_DEPURAR_CIERRE"] = "1"     # que diga cada cierre que le llega
     if not EMPAQUETADO:
         # El código fuente no se apunta solo en el arranque de Windows; aquí
         # se le obliga, para probar esa parte también.
@@ -485,6 +546,8 @@ def probar_visor() -> None:
         pulsar_x(p.pid)
         se_escondio = esperar(lambda: escondida(p.pid), 20)
         time.sleep(3)
+        if not se_escondio and p.poll() is None:
+            contar_x_perdida(p.pid, "sección 1")
         if not comprobar(se_escondio and p.poll() is None,
                          "la X esconde la ventana y el programa sigue en marcha",
                          f"escondida={bool(se_escondio)} código={p.poll()}"):
@@ -573,7 +636,9 @@ def probar_visor() -> None:
         se_fue = esperar(lambda: escondida(p2.pid), 20)
         if not se_fue:
             print(f"    antes de la X: {antes_x}", flush=True)
+            contar_x_perdida(p2.pid, "sección 5")
             volcar(p2, "la X no escondió la ventana")
+            se_fue = False
         codigo = ejecutar(args, 60)
         comprobar(se_fue and codigo == 0 and esperar(lambda: a_la_vista(p2.pid), 20),
                   "se cierra con la X y se vuelve a abrir, antes del cierre de Windows",
@@ -645,6 +710,63 @@ def salud(puerto: int = 8000) -> bool:
             return r.status == 200
     except Exception:  # noqa: BLE001
         return False
+
+
+def probar_x_repetida(ciclos: int) -> None:
+    """
+    Cerrar con la X y volver a abrir, muchas veces seguidas. La mitad de las
+    veces la X llega en cuanto la ventana aparece; la otra mitad, tras una
+    pausa de persona. Ninguna X puede perderse.
+    """
+    print(f"\n8. VISOR: cerrar con la X y volver a abrir, {ciclos} veces", flush=True)
+    puerto = puerto_libre()
+    falso = Falso(puerto)
+    args = ["--visor", f"127.0.0.1:{puerto}"]
+    p = None
+    perdidas = []
+    hechas = 0
+    try:
+        antes = falso.cargas
+        p = lanzar(args)
+        if not esperar(lambda: a_la_vista(p.pid) and falso.cargas > antes, 120):
+            falla("no abrió la ventana para la prueba de la X repetida")
+            volcar(p, "X repetida")
+            return
+        for n in range(1, ciclos + 1):
+            con_pausa = n % 2 == 0
+            if con_pausa:
+                time.sleep(PAUSA_HUMANA)
+            pulsar_x(p.pid)
+            hechas += 1
+            if not esperar(lambda: escondida(p.pid), 6, 0.1):
+                dato = contar_x_perdida(p.pid, f"ciclo {n}")
+                dato["con_pausa"] = con_pausa
+                perdidas.append(dato)
+                if not dato["la_segunda_la_escondio"]:
+                    volcar(p, f"ciclo {n}: tampoco a la segunda")
+                    break
+            if p.poll() is not None:
+                falla(f"el programa terminó en el ciclo {n}", f"código {p.poll()}")
+                break
+            codigo = ejecutar(args, 60)
+            if codigo != 0 or not esperar(lambda: a_la_vista(p.pid), 20, 0.05):
+                falla(f"no volvió a enseñar la ventana en el ciclo {n}",
+                      f"código {codigo}")
+                volcar(p, f"ciclo {n}")
+                break
+        sin_pausa = sum(1 for d in perdidas if not d["con_pausa"])
+        comprobar(not perdidas,
+                  f"{hechas} cierres con la X seguidos, ninguno perdido",
+                  f"perdidas {len(perdidas)} de {hechas} "
+                  f"({sin_pausa} sin pausa, {len(perdidas) - sin_pausa} con pausa)")
+        ejecutar(args + ["--salir"], 60)
+        try:
+            p.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        rematar(p)
+        falso.cerrar()
 
 
 def probar_servidor() -> None:
@@ -734,6 +856,8 @@ def main() -> int:
     parser.add_argument("--exe", default="", help="PsiCore.exe ya empaquetado")
     parser.add_argument("--sin-servidor", action="store_true",
                         help="no probar el modo servidor (solo con --exe)")
+    parser.add_argument("--ciclos", type=int, default=10,
+                        help="veces que se cierra con la X y se vuelve a abrir")
     opciones = parser.parse_args()
 
     if opciones.exe:
@@ -764,6 +888,8 @@ def main() -> int:
         probar_visor()
         if EMPAQUETADO and not opciones.sin_servidor:
             probar_servidor()
+        if opciones.ciclos > 0:
+            probar_x_repetida(opciones.ciclos)
     finally:
         poner_run(anterior)
 
