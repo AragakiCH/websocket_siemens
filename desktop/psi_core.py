@@ -510,6 +510,54 @@ def arrancar_backend(puerto: int, host: str = "127.0.0.1"):
     return servidor
 
 
+def terminar(servidor=None) -> None:
+    """
+    El programa SALE: el backend se despide con orden y el proceso se va.
+
+    Hasta la 1.6.8 aquí solo había un `print`, y se confiaba en que al
+    terminar `main` el proceso muriera porque el hilo del backend es daemon.
+    No siempre moría: cualquier hilo que NO sea daemon lo mantiene vivo (los
+    de las conexiones a la base de datos pueden serlo) y el resultado es un
+    PsiCore.exe sin ventana que sigue leyendo los PLC a escondidas. Se vio
+    al probar la 1.6.9 en el modo servidor: siete segundos después de
+    «Psi Core cerrado.» el registro seguía apuntando reintentos de conexión
+    con el PLC. No se llegó a averiguar qué hilo era.
+
+    Con el segundo plano eso ya no puede pasar: «Salir» tiene que apagar de
+    verdad, porque después no queda ni ventana ni icono con que hacerlo. Así
+    que primero se le pide al backend que pare (cierra los PLC y la base de
+    datos con orden), se le dan unos segundos, y se termina el proceso.
+
+    Solo en Windows, que es donde hay ventana propia. En Linux el programa
+    se cierra con Ctrl+C o con su servicio, como siempre.
+    """
+    print("Psi Core cerrado.")
+    if os.name != "nt":
+        return
+    try:
+        if servidor is not None:
+            servidor.should_exit = True
+            hilo = next((h for h in threading.enumerate()
+                         if h.name == "psi-core-backend"), None)
+            if hilo is not None:
+                hilo.join(6.0)
+                print("Backend detenido." if not hilo.is_alive() else
+                      "El backend no terminó a tiempo; se cierra igualmente.")
+    except Exception as exc:  # noqa: BLE001
+        print(f"Fallo al detener el backend: {exc}")
+    try:
+        import logging
+        logging.shutdown()
+    except Exception:  # noqa: BLE001
+        pass
+    for flujo in (sys.stdout, sys.stderr):
+        try:
+            flujo.flush()
+        except Exception:  # noqa: BLE001
+            pass
+    os._exit(0)
+
+
 # ====================================================================== #
 # Ventana
 # ====================================================================== #
@@ -916,7 +964,7 @@ def main() -> None:
                         time.sleep(3600)
                 except KeyboardInterrupt:
                     pass
-        print("Psi Core cerrado.")
+        terminar()
         return
 
     # ---------------------------------------------------------------- #
@@ -930,7 +978,7 @@ def main() -> None:
     # tener un modo `autonomo` aparte.
     host_escucha = host_cfg or "0.0.0.0"
     puerto = puerto_libre()
-    arrancar_backend(puerto, host=host_escucha)
+    servidor = arrancar_backend(puerto, host=host_escucha)
 
     if not esperar_backend(puerto):
         print("*** El backend no respondió a tiempo. Se abre igualmente: "
@@ -955,8 +1003,8 @@ def main() -> None:
             pass
 
     # Aquí se llega cuando el programa SALE («Salir» en el icono, o Windows
-    # cerrándolo): el hilo del backend es daemon y se va con el proceso.
-    print("Psi Core cerrado.")
+    # cerrándolo).
+    terminar(servidor)
 
 
 if __name__ == "__main__":

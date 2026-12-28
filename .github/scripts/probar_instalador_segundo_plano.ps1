@@ -39,11 +39,11 @@ function Instalar([string]$nombre) {
   $p = Start-Process -FilePath $Instalador -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/LOG=`"$log`"" -PassThru
   if (-not $p.WaitForExit(600000)) {
     Stop-Process -Id $p.Id -Force
-    if (Test-Path $log) { Get-Content $log -Tail 60 }
+    if (Test-Path $log) { Get-Content $log -Tail 60 | ForEach-Object { Write-Host $_ } }
     throw "El instalador no terminó en 10 minutos (¿una ventana esperando respuesta?)"
   }
   if ($p.ExitCode -ne 0) {
-    if (Test-Path $log) { Get-Content $log -Tail 60 }
+    if (Test-Path $log) { Get-Content $log -Tail 60 | ForEach-Object { Write-Host $_ } }
     throw "El instalador terminó con código $($p.ExitCode)"
   }
   return $log

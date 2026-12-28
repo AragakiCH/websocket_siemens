@@ -661,15 +661,45 @@ def probar_servidor() -> None:
                   "al cerrar la ventana el backend SIGUE contestando",
                   f"escondida={bool(se_escondio)} código={p.poll()}")
 
-        codigo = ejecutar(["--servidor", "--salir"], 60)
+        # Salir de verdad SIN la orden --salir (que lleva su propia red de
+        # seguridad): es el camino de «Salir» en el icono y de Windows al
+        # cerrar. El proceso tiene que irse entero y pronto, sin quedarse
+        # leyendo los PLC a escondidas.
+        ejecutar(["--servidor"], 90)
+        esperar(lambda: a_la_vista(p.pid), 30)
+        v = ventana_principal(p.pid)
+        t0 = time.monotonic()
+        if v:
+            user32.PostMessageW(v["hwnd"], WM_CLOSE, 0, 0)
         try:
-            final = p.wait(timeout=15)
+            final = p.wait(timeout=25)
         except subprocess.TimeoutExpired:
             final = None
+        tardo = time.monotonic() - t0
         time.sleep(1)
-        comprobar(codigo == 0 and final is not None and not salud(),
-                  "--salir apaga el servidor y el backend deja de contestar",
-                  f"código de --salir {codigo}, del servidor {final}")
+        if not comprobar(final == 0 and not salud(),
+                         "al cerrarlo Windows, el servidor se apaga entero "
+                         f"({tardo:.1f} s) y el backend deja de contestar",
+                         f"código {final}"):
+            volcar(p, "cierre del servidor")
+        comprobar(veces_dicho("Backend detenido.") >= 1,
+                  "el backend se despide con orden antes de salir")
+        rematar(p)
+
+        iconos = veces_dicho("Icono puesto junto al reloj")
+        p = lanzar(["--servidor", "--segundo-plano"])
+        if comprobar(esperar(salud, 240, 2) and esperar(
+                lambda: veces_dicho("Icono puesto junto al reloj") > iconos, 60),
+                "vuelve a arrancar escondido"):
+            codigo = ejecutar(["--servidor", "--salir"], 60)
+            try:
+                final = p.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                final = None
+            time.sleep(1)
+            comprobar(codigo == 0 and final == 0 and not salud(),
+                      "--salir apaga el servidor y el backend deja de contestar",
+                      f"código de --salir {codigo}, del servidor {final}")
     finally:
         rematar(p)
 
@@ -695,6 +725,11 @@ def main() -> int:
     except OSError:
         REGISTRO_DESDE = 0
 
+    for flujo in (sys.stdout, sys.stderr):
+        try:
+            flujo.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
     print("Prueba del segundo plano de Psi Core")
     print("  programa:", " ".join(BASE))
     print("  barra de tareas de Windows:",

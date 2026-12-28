@@ -887,7 +887,7 @@ class SegundoPlano:
         """`--salir` desde otra copia (instalador, desinstalador): sin preguntar."""
         # Red de seguridad: si la ventana no puede cerrarse con orden (una
         # pregunta abierta, por ejemplo), no se deja colgado a quien espera.
-        temporizador = threading.Timer(8.0, os._exit, args=(0,))
+        temporizador = threading.Timer(15.0, os._exit, args=(0,))
         temporizador.daemon = True
         temporizador.start()
         try:

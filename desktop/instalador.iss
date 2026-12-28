@@ -688,9 +688,9 @@ begin
     'puerto = ' + Puerto + #13#10;
 
   if not SaveStringToFile(Ruta, Texto, False) then
-    MsgBox('No se pudo escribir ' + Ruta + '.' + #13#10 +
+    SuppressibleMsgBox('No se pudo escribir ' + Ruta + '.' + #13#10 +
            'Psi Core arrancara como SERVIDOR. Para ponerlo como visor, ' +
-           'crea ese fichero a mano.', mbError, MB_OK);
+           'crea ese fichero a mano.', mbError, MB_OK, IDOK);
 end;
 
 { ---------------------------------------------------------------------
@@ -759,9 +759,9 @@ begin
   begin
     if Trim(PaginaServidor.Values[0]) = '' then
     begin
-      MsgBox('Falta la dirección del servidor.' + #13#10 + #13#10 +
+      SuppressibleMsgBox('Falta la dirección del servidor.' + #13#10 + #13#10 +
              'La muestra el propio servidor al arrancar, en la línea que ' +
-             'empieza por "Visores".', mbError, MB_OK);
+             'empieza por "Visores".', mbError, MB_OK, IDOK);
       Result := False;
       Exit;
     end;
@@ -769,9 +769,9 @@ begin
     P := StrToIntDef(Trim(PaginaServidor.Values[1]), -1);
     if (P < 1) or (P > 65535) then
     begin
-      MsgBox('El puerto debe ser un número entre 1 y 65535.' + #13#10 +
+      SuppressibleMsgBox('El puerto debe ser un número entre 1 y 65535.' + #13#10 +
              'Si no lo has cambiado en el servidor, es 8000.',
-             mbError, MB_OK);
+             mbError, MB_OK, IDOK);
       Result := False;
       Exit;
     end;
@@ -779,12 +779,15 @@ begin
 
   if CurPageID = wpFinished then
   begin
+    { SuppressibleMsgBox: una actualización desatendida (/VERYSILENT
+      /SUPPRESSMSGBOXES) también pasa por aquí, y con MsgBox se quedaba
+      esperando a que alguien pulsara Aceptar en una ventana que nadie ve. }
     if EsActualizacion then
-      MsgBox('Psi Core se ha actualizado a la versión {#MiVersion}.' + #13#10 + #13#10 +
+      SuppressibleMsgBox('Psi Core se ha actualizado a la versión {#MiVersion}.' + #13#10 + #13#10 +
              'Tu configuración sigue intacta. Si algo no fuera bien, hay ' +
              'una copia de los datos anteriores en:' + #13#10 +
              ExpandConstant('{commonappdata}\PsiCore\copias'),
-             mbInformation, MB_OK);
+             mbInformation, MB_OK, IDOK);
   end;
 end;
 
