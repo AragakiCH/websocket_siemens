@@ -557,6 +557,15 @@ def probar_visor() -> None:
                   "abrirlo desde el acceso directo enseña la ventana")
 
         print("\n5. VISOR: cuando es Windows quien cierra, cierra de verdad", flush=True)
+        # Antes, una X: Windows Forms se queda con «lo cerró el usuario»
+        # apuntado tras un cierre cancelado, y el siguiente cierre de Windows
+        # se tomaría por otra X (la ventana se escondería en vez de cerrarse).
+        pulsar_x(p2.pid)
+        se_fue = esperar(lambda: escondida(p2.pid), 20)
+        codigo = ejecutar(args, 60)
+        comprobar(se_fue and codigo == 0 and esperar(lambda: a_la_vista(p2.pid), 20),
+                  "se cierra con la X y se vuelve a abrir, antes del cierre de Windows",
+                  f"escondida={bool(se_fue)} código={codigo}")
         confirmada = falso.ordenar("confirmar")
         v = ventana_principal(p2.pid)
         user32.PostMessageW(v["hwnd"], WM_CLOSE, 0, 0)     # «Finalizar tarea»

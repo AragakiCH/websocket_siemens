@@ -548,6 +548,45 @@ def _es_cierre_del_usuario(args) -> bool:
             return False
 
 
+_MOTIVO_AVISADO = False
+
+
+def _olvidar_motivo(forma) -> None:
+    """
+    Tras CANCELAR un cierre, borra el «lo cerró el usuario» que Windows Forms
+    deja apuntado en la ventana.
+
+    Windows Forms apunta el motivo al pulsar la X y solo lo vuelve a apuntar
+    en un apagado de Windows; en un cierre que llega de fuera (`taskkill`,
+    «Finalizar tarea») respeta lo que hubiera. Sin esto, después de una X
+    cancelada (la ventana escondida), ese cierre de fuera se tomaba por otra
+    X: la ventana se escondía y el programa seguía. Visto al probar la 1.6.9.
+    """
+    global _MOTIVO_AVISADO
+    try:
+        import clr
+        import System.Windows.Forms as WinForms
+        from System.Reflection import BindingFlags
+
+        tipo = clr.GetClrType(WinForms.Form)
+        marcas = BindingFlags(36)                 # Instance | NonPublic
+        ninguno = getattr(WinForms.CloseReason, "None")
+        for nombre in ("closeReason", "_closeReason"):
+            campo = tipo.GetField(nombre, marcas)
+            if campo is not None:
+                campo.SetValue(forma, ninguno)
+                return
+        propiedad = tipo.GetProperty("CloseReason", marcas)
+        if propiedad is not None and propiedad.CanWrite:
+            propiedad.SetValue(forma, ninguno, None)
+            return
+        raise LookupError("Windows Forms no tiene el campo esperado")
+    except Exception as exc:  # noqa: BLE001
+        if not _MOTIVO_AVISADO:
+            _MOTIVO_AVISADO = True
+            _decir(f"No se pudo borrar el motivo del cierre: {exc}")
+
+
 def _envolver_cierre() -> bool:
     """Pone nuestro `on_closing` por delante del de pywebview. Una vez."""
     global _ENVUELTO
@@ -585,8 +624,10 @@ def _envolver_cierre() -> bool:
             if ventana.confirm_close and not gestor.preguntar(
                     TEXTO_CERRAR_VENTANA, self):
                 args.Cancel = True
+                _olvidar_motivo(self)
                 return None
             args.Cancel = True
+            _olvidar_motivo(self)
             gestor.esconder_desde_ui(self)
             return None
         except Exception as exc:  # noqa: BLE001
