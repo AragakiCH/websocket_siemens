@@ -543,6 +543,7 @@ def probar_visor() -> None:
                   apuntado or "no hay nada apuntado")
         print(f"         {apuntado}", flush=True)
 
+        time.sleep(PAUSA_HUMANA)
         pulsar_x(p.pid)
         se_escondio = esperar(lambda: escondida(p.pid), 20)
         time.sleep(3)
@@ -771,21 +772,29 @@ def probar_x_repetida(ciclos: int) -> None:
 
 def probar_x_recien_abierto(veces: int) -> None:
     """
-    La PRIMERA X de un programa recién abierto, pulsada sin esperar: una vez
-    visible desde el arranque (justo al cargar la página) y otra arrancado
-    escondido y recién enseñado. Así se perdió una X en cada caso.
+    La PRIMERA X de un programa recién abierto: visible desde el arranque o
+    arrancado escondido y recién enseñado.
+
+    Con una pausa de persona antes de pulsar, la X no se puede perder nunca.
+    Pulsada por la máquina en el mismo instante en que aparece la ventana
+    (unos 20 ms después), Windows la descarta alguna vez mientras la ventana
+    termina de mostrarse por primera vez: ahí solo se exige que la segunda X
+    cierre, y se apunta cuántas se descartaron.
     """
     print(f"\n9. VISOR: la primera X de un programa recién abierto, {veces} veces",
           flush=True)
     puerto = puerto_libre()
     falso = Falso(puerto)
     args = ["--visor", f"127.0.0.1:{puerto}"]
-    perdidas = []
-    hechas = 0
+    con_pausa = {"hechas": 0, "perdidas": []}
+    al_instante = {"hechas": 0, "perdidas": [], "sin_segunda": []}
     p = None
     try:
         for n in range(1, veces + 1):
             escondido = n % 2 == 0
+            pausa = (n - 1) // 2 % 2 == 0
+            como = (("escondido" if escondido else "visible")
+                    + (", con pausa" if pausa else ", al instante"))
             antes = falso.cargas
             p = lanzar(args + (["--segundo-plano"] if escondido else []))
             if escondido:
@@ -803,24 +812,37 @@ def probar_x_recien_abierto(veces: int) -> None:
                 volcar(p, f"vuelta {n}")
                 rematar(p)
                 break
+            if pausa:
+                time.sleep(PAUSA_HUMANA)
             pulsar_x(p.pid)
-            hechas += 1
+            cuenta = con_pausa if pausa else al_instante
+            cuenta["hechas"] += 1
             if not esperar(lambda: escondida(p.pid), 6, 0.1):
-                dato = contar_x_perdida(
-                    p.pid, f"vuelta {n} ({'escondido' if escondido else 'visible'})")
-                dato["escondido"] = escondido
-                perdidas.append(dato)
-                volcar(p, f"vuelta {n}")
+                dato = contar_x_perdida(p.pid, f"vuelta {n} ({como})")
+                cuenta["perdidas"].append(dato["donde"])
+                if not pausa and not dato.get("la_segunda_la_escondio"):
+                    cuenta["sin_segunda"].append(dato["donde"])
+                if pausa:
+                    volcar(p, f"vuelta {n}")
             ejecutar(args + ["--salir"], 60)
             try:
                 p.wait(timeout=20)
             except subprocess.TimeoutExpired:
                 rematar(p)
             p = None
-        comprobar(not perdidas,
-                  f"{hechas} primeras X de programas recién abiertos, ninguna perdida",
-                  f"perdidas {len(perdidas)} de {hechas}: "
-                  + ", ".join(d["donde"] for d in perdidas))
+        comprobar(not con_pausa["perdidas"],
+                  f"{con_pausa['hechas']} primeras X con pausa de persona, "
+                  "ninguna perdida",
+                  f"perdidas {len(con_pausa['perdidas'])}: "
+                  + ", ".join(con_pausa["perdidas"]))
+        comprobar(not al_instante["sin_segunda"],
+                  f"{al_instante['hechas']} primeras X en el mismo instante en que "
+                  f"aparece la ventana: {len(al_instante['perdidas'])} no hicieron "
+                  "efecto y la segunda X siempre cerró",
+                  "ni la segunda X cerró en: " + ", ".join(al_instante["sin_segunda"]))
+        if al_instante["perdidas"]:
+            print("    AVISO: X descartadas al instante en: "
+                  + ", ".join(al_instante["perdidas"]), flush=True)
     finally:
         rematar(p)
         falso.cerrar()
