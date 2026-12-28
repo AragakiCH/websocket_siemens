@@ -769,6 +769,63 @@ def probar_x_repetida(ciclos: int) -> None:
         falso.cerrar()
 
 
+def probar_x_recien_abierto(veces: int) -> None:
+    """
+    La PRIMERA X de un programa recién abierto, pulsada sin esperar: una vez
+    visible desde el arranque (justo al cargar la página) y otra arrancado
+    escondido y recién enseñado. Así se perdió una X en cada caso.
+    """
+    print(f"\n9. VISOR: la primera X de un programa recién abierto, {veces} veces",
+          flush=True)
+    puerto = puerto_libre()
+    falso = Falso(puerto)
+    args = ["--visor", f"127.0.0.1:{puerto}"]
+    perdidas = []
+    hechas = 0
+    p = None
+    try:
+        for n in range(1, veces + 1):
+            escondido = n % 2 == 0
+            antes = falso.cargas
+            p = lanzar(args + (["--segundo-plano"] if escondido else []))
+            if escondido:
+                listo = esperar(lambda: escondida(p.pid) and falso.cargas > antes,
+                                120, 0.05)
+                if listo:
+                    time.sleep(1.0)
+                    ejecutar(args, 60)
+                    listo = esperar(lambda: a_la_vista(p.pid), 20, 0.02)
+            else:
+                listo = esperar(lambda: a_la_vista(p.pid) and falso.cargas > antes,
+                                120, 0.02)
+            if not listo:
+                falla(f"no abrió la ventana en la vuelta {n}")
+                volcar(p, f"vuelta {n}")
+                rematar(p)
+                break
+            pulsar_x(p.pid)
+            hechas += 1
+            if not esperar(lambda: escondida(p.pid), 6, 0.1):
+                dato = contar_x_perdida(
+                    p.pid, f"vuelta {n} ({'escondido' if escondido else 'visible'})")
+                dato["escondido"] = escondido
+                perdidas.append(dato)
+                volcar(p, f"vuelta {n}")
+            ejecutar(args + ["--salir"], 60)
+            try:
+                p.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                rematar(p)
+            p = None
+        comprobar(not perdidas,
+                  f"{hechas} primeras X de programas recién abiertos, ninguna perdida",
+                  f"perdidas {len(perdidas)} de {hechas}: "
+                  + ", ".join(d["donde"] for d in perdidas))
+    finally:
+        rematar(p)
+        falso.cerrar()
+
+
 def probar_servidor() -> None:
     print("\n7. SERVIDOR: arranque escondido, cerrar la ventana y --salir", flush=True)
     if salud():
@@ -858,6 +915,8 @@ def main() -> int:
                         help="no probar el modo servidor (solo con --exe)")
     parser.add_argument("--ciclos", type=int, default=10,
                         help="veces que se cierra con la X y se vuelve a abrir")
+    parser.add_argument("--recien", type=int, default=8,
+                        help="programas recién abiertos a los que se pulsa la X")
     opciones = parser.parse_args()
 
     if opciones.exe:
@@ -890,6 +949,8 @@ def main() -> int:
             probar_servidor()
         if opciones.ciclos > 0:
             probar_x_repetida(opciones.ciclos)
+        if opciones.recien > 0:
+            probar_x_recien_abierto(opciones.recien)
     finally:
         poner_run(anterior)
 
