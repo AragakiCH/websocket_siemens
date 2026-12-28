@@ -50,7 +50,10 @@ import { fileURLToPath } from 'node:url';
 
 const RAIZ = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'vista_navegador_'));
-const P_SIM = 48960;
+// Por debajo de 32768 a propósito: de 32768 a 60999 Linux reparte puertos él
+// solo a las conexiones salientes, y si uno coincide con el del PLC simulado
+// este no arranca («address already in use», visto el 28 dic 2026 en GitHub).
+const P_SIM = 28960;
 const P_API = 8099;
 const BASE = `http://127.0.0.1:${P_API}`;
 

@@ -70,7 +70,10 @@ RAIZ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ / "tools"))
 import _motor_pruebas as motor  # noqa: E402
 
-P_SIM = 48940            # OPC UA del PLC simulado (el de control es +1)
+# Por debajo de 32768 a propósito: de 32768 a 60999 Linux reparte puertos él
+# solo a las conexiones salientes, y si uno coincide con el del PLC simulado
+# este no arranca («address already in use», visto el 28 dic 2026 en GitHub).
+P_SIM = 28940            # OPC UA del PLC simulado (el de control es +1)
 P_API = 8098
 BASE = f"http://127.0.0.1:{P_API}"
 TMP = Path(tempfile.mkdtemp(prefix="planta_grande_"))

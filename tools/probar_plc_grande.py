@@ -68,7 +68,10 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 RAIZ = Path(__file__).resolve().parent.parent
-PUERTO_BASE = 48480
+# Por debajo de 32768 a propósito: de 32768 a 60999 Linux reparte puertos él
+# solo a las conexiones salientes, y si uno coincide con el del PLC simulado
+# este no arranca («address already in use», visto el 28 dic 2026 en GitHub).
+PUERTO_BASE = 28480
 
 VERDE, ROJO, AMARILLO, GRIS, FIN = (
     "\033[92m", "\033[91m", "\033[93m", "\033[90m", "\033[0m")

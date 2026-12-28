@@ -62,7 +62,10 @@ from typing import Any, Callable, List, Optional
 
 RAIZ = Path(__file__).resolve().parent.parent
 
-P_SIM = 48900            # OPC UA del PLC simulado (el de control es +1)
+# Por debajo de 32768 a propósito: de 32768 a 60999 Linux reparte puertos él
+# solo a las conexiones salientes, y si uno coincide con el del PLC simulado
+# este no arranca («address already in use», visto el 28 dic 2026 en GitHub).
+P_SIM = 28900            # OPC UA del PLC simulado (el de control es +1)
 P_API = 8097
 BASE = f"http://127.0.0.1:{P_API}"
 TMP = Path(tempfile.mkdtemp(prefix="escritura_al_dia_"))
