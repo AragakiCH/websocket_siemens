@@ -165,6 +165,16 @@ jobs:
           Expand-Archive -Path "dist\PsiCore_portable${{ matrix.sufijo }}.zip" -DestinationPath $dest -Force
           .\.github\scripts\probar_arranque.ps1 -Exe "$dest\PsiCore.exe" -Version $v -Bits ${{ matrix.bits }}
 
+      # Desde la 1.6.9: cerrar la ventana no apaga el programa, arranca
+      # escondido como al iniciar Windows y no se abren dos copias. Se maneja
+      # el programa desde fuera, en modo visor y en modo servidor.
+      - name: Segundo plano, con el portable
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "portable"
+          python tools\probar_segundo_plano.py --exe "$dest\PsiCore.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       # Solo el de 32 bits: si en el equipo ya hay un Psi Core de 64, tiene
       # que negarse a instalar encima. Se simula esa instalación con su
       # entrada del registro y se comprueba que el instalador sale sin tocar
@@ -193,8 +203,9 @@ jobs:
           }
 
       # Instala de verdad, en silencio, en esta máquina limpia, y arranca el
-      # programa instalado. Es una instalación NUEVA: no prueba actualizar
-      # desde una versión anterior.
+      # programa instalado. Es una instalación NUEVA: instalar encima de la
+      # misma versión se prueba en el paso siguiente; actualizar desde una
+      # versión anterior, no.
       - name: Prueba del instalador
         shell: pwsh
         run: |
@@ -230,6 +241,15 @@ jobs:
           if ($k.DisplayVersion -ne $v) { throw "El registro dice $($k.DisplayVersion) y VERSION dice $v" }
           if (-not (Test-Path "$env:ProgramData\PsiCore\datos")) { throw "No se creó la carpeta de datos" }
           .\.github\scripts\probar_arranque.ps1 -Exe "$dir\PsiCore.exe" -Version $v -Bits $bits
+
+      # Con el programa instalado y en segundo plano: instalar encima y
+      # desinstalar, en silencio. Deja la máquina sin Psi Core instalado.
+      - name: Instalador y desinstalador con el programa en segundo plano
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          $suf = "${{ matrix.sufijo }}"
+          .\.github\scripts\probar_instalador_segundo_plano.ps1 -Instalador "dist\PsiCore_Setup_$v$suf.exe" -Bits ${{ matrix.bits }} -YaInstalado
 
       - name: Preparar los ficheros a publicar
         shell: pwsh
