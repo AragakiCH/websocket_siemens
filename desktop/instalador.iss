@@ -146,8 +146,12 @@ Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
 [Tasks]
 Name: "escritorio"; Description: "Crear un acceso directo en el Escritorio"; \
     GroupDescription: "Accesos directos:"; Flags: checkedonce
-Name: "inicio"; Description: "Arrancar Psi Core al iniciar sesión en Windows"; \
-    GroupDescription: "Opciones:"; Flags: unchecked
+; Hasta la 1.6.8 había aquí una casilla «Arrancar Psi Core al iniciar sesión
+; en Windows», que ponía un acceso directo en la carpeta Inicio. Desde la
+; 1.6.9 el arranque con Windows lo apunta EL PROGRAMA la primera vez que se
+; abre (clave Run del usuario, con --segundo-plano para no abrir la ventana)
+; y se quita desde el menú de su icono junto al reloj. Ver
+; desktop\segundo_plano.py. El acceso directo antiguo se borra más abajo.
 
 [InstallDelete]
 ; Al ACTUALIZAR se vacía `_internal` antes de copiar la versión nueva.
@@ -162,6 +166,11 @@ Name: "inicio"; Description: "Arrancar Psi Core al iniciar sesión en Windows"; 
 ; Solo `_internal`: el `.env` vive en la raíz de {app} y los datos en
 ; ProgramData, así que ninguno de los dos se toca.
 Type: filesandordirs; Name: "{app}\_internal"
+
+; El acceso directo de la carpeta Inicio que ponían las versiones hasta la
+; 1.6.8. Abría la VENTANA al iniciar sesión; ahora el programa arranca solo
+; y escondido, y con los dos se abriría dos veces.
+Type: files; Name: "{userstartup}\{#MiNombre}.lnk"
 
 [Files]
 ; Todo lo que produjo PyInstaller en modo carpeta.
@@ -195,7 +204,6 @@ Name: "{group}\Carpeta de datos"; Filename: "{#MiCarpetaDatos}\datos"
 Name: "{group}\Copias de seguridad"; Filename: "{#MiCarpetaDatos}\copias"
 Name: "{group}\Desinstalar {#MiNombre}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MiNombre}"; Filename: "{app}\{#MiExe}"; Tasks: escritorio
-Name: "{userstartup}\{#MiNombre}"; Filename: "{app}\{#MiExe}"; Tasks: inicio
 
 [Run]
 ; Refresca la cache de iconos de Windows.
@@ -217,6 +225,20 @@ Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; \
 
 Filename: "{app}\{#MiExe}"; Description: "Abrir {#MiNombre} ahora"; \
     Flags: nowait postinstall skipifsilent
+
+[Registry]
+; El arranque con Windows lo apunta el programa, no el instalador (ver
+; [Tasks]). Aquí solo se declara para que el desinstalador lo BORRE: sin
+; esto quedaría una orden de inicio apuntando a un programa que ya no está.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; \
+    ValueType: none; ValueName: "PsiCore"; \
+    Flags: dontcreatekey uninsdeletevalue
+
+[UninstallRun]
+; Psi Core sigue en marcha en segundo plano aunque no se vea su ventana.
+; Antes de borrar nada se le pide que salga, y se espera a que lo haga.
+Filename: "{app}\{#MiExe}"; Parameters: "--salir"; \
+    RunOnceId: "ApagarPsiCore"; Flags: runhidden skipifdoesntexist
 
 [UninstallDelete]
 ; Solo lo que genera el propio programa DENTRO de Archivos de programa.
@@ -373,7 +395,11 @@ begin
                'Antes de empezar se guardará una copia de seguridad en:' + #13#10 +
                ExpandConstant('{commonappdata}\PsiCore\copias') + #13#10 + #13#10 +
                '¿Continuar?';
-    Result := MsgBox(Mensaje, mbConfirmation, MB_YESNO) = IDYES;
+    { SuppressibleMsgBox: en una actualización desatendida (/VERYSILENT
+      /SUPPRESSMSGBOXES) no hay nadie para contestar, y con MsgBox el
+      instalador se quedaba esperando para siempre. Ahí se da por dicho
+      que sí, que es a lo que viene quien lanza una actualización. }
+    Result := SuppressibleMsgBox(Mensaje, mbConfirmation, MB_YESNO, IDYES) = IDYES;
   end
   else if Comparacion = 0 then
   begin
@@ -382,7 +408,7 @@ begin
                'Al continuar se repararán los archivos del programa. ' +
                'Los datos y la configuración no se tocan.' + #13#10 + #13#10 +
                '¿Continuar?';
-    Result := MsgBox(Mensaje, mbConfirmation, MB_YESNO) = IDYES;
+    Result := SuppressibleMsgBox(Mensaje, mbConfirmation, MB_YESNO, IDYES) = IDYES;
   end
   else
   begin
@@ -398,7 +424,9 @@ begin
                'Se hará una copia de seguridad igualmente, pero solo ' +
                'deberías continuar si sabes lo que haces.' + #13#10 + #13#10 +
                '¿Instalar la versión antigua de todas formas?';
-    Result := MsgBox(Mensaje, mbError, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+    { Desatendida: NO. Volver a una versión anterior tiene que decidirlo
+      una persona. }
+    Result := SuppressibleMsgBox(Mensaje, mbError, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
   end;
 end;
 
@@ -665,6 +693,37 @@ begin
            'crea ese fichero a mano.', mbError, MB_OK);
 end;
 
+{ ---------------------------------------------------------------------
+  Antes de instalar: apagar el Psi Core que este en marcha.
+
+  Desde la 1.6.9 cerrar la ventana NO apaga el programa: sigue en segundo
+  plano con su icono junto al reloj. Al actualizar, lo normal es que este
+  en marcha aunque no se vea. Se le pide que salga con su propia orden
+  (--salir), que espera a que termine. Si aun asi quedara algo abierto, el
+  cierre automatico de aplicaciones del instalador sigue detras.
+
+  Solo se llama si lo instalado es 1.6.9 o posterior: una version anterior
+  no conoce esa orden y, al no entenderla, arrancaria otra copia entera.
+  --------------------------------------------------------------------- }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Programa: String;
+  Texto: AnsiString;
+  Codigo: Integer;
+begin
+  Result := '';
+  Programa := ExpandConstant('{app}\{#MiExe}');
+  if not FileExists(Programa) then
+    Exit;
+  if not LoadStringFromFile(ExpandConstant('{app}\_internal\VERSION'), Texto) then
+    Exit;
+  if CompararVersiones(Trim(String(Texto)), '1.6.9') < 0 then
+    Exit;
+  Log('Pidiendo a Psi Core que salga antes de actualizar');
+  if not Exec(Programa, '--salir', '', SW_HIDE, ewWaitUntilTerminated, Codigo) then
+    Log('No se pudo lanzar la orden de salir');
+end;
+
 { Punto de enganche: se ejecuta justo antes de copiar los ficheros. }
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
@@ -735,12 +794,12 @@ end;
   --------------------------------------------------------------------- }
 function InitializeUninstall(): Boolean;
 begin
-  MsgBox('Se va a quitar Psi Core de este equipo.' + #13#10 + #13#10 +
+  SuppressibleMsgBox('Se va a quitar Psi Core de este equipo.' + #13#10 + #13#10 +
          'La carpeta de datos NO se borra:' + #13#10 +
          ExpandConstant('{commonappdata}\PsiCore\datos') + #13#10 + #13#10 +
          'Ahí siguen los PLCs, las pantallas, los widgets, las conexiones ' +
          'y las cuentas. Si instalas otra versión, los recupera solos. ' +
          'Para eliminarlos del todo, borra esa carpeta a mano.',
-         mbInformation, MB_OK);
+         mbInformation, MB_OK, IDOK);
   Result := True;
 end;

@@ -1,0 +1,156 @@
+# Prueba el programa de escritorio de Windows en un Windows de verdad.
+#
+# Lo que se comprueba es el SEGUNDO PLANO (desktop/segundo_plano.py, desde
+# la 1.6.9): que cerrar la ventana no apaga Psi Core, que arranca escondido
+# como al iniciar Windows, que no se abren dos copias, y que el instalador y
+# el desinstalador conviven con un programa que sigue en marcha sin verse.
+#
+#   · «Código fuente»: el programa tal cual está en el repositorio, en modo
+#     visor contra un servidor de mentira. Rápida.
+#   · «Empaquetado e instalador»: construye el .exe y el instalador igual
+#     que el flujo de publicar (desktop\build_exe.bat) y los prueba, también
+#     en modo servidor con el backend de verdad.
+#
+# NO publica nada ni toca la versión del repositorio.
+#
+# No cubre: ver el icono en la barra de Windows (se comprueba que el programa
+# lo puso sin error), el menú del icono con el ratón, un reinicio real del
+# equipo, ni nada con un PLC.
+
+name: Pruebas de escritorio (segundo plano)
+
+on:
+  push:
+    branches: [Claude-op]
+    paths:
+      - "desktop/**"
+      - "tools/probar_segundo_plano.py"
+      - ".github/scripts/probar_instalador_segundo_plano.ps1"
+      - ".github/workflows/pruebas-escritorio.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pruebas-escritorio-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuente:
+    name: Código fuente (visor)
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Solo la ventana: el modo visor no arranca el backend.
+      - name: pywebview
+        shell: cmd
+        run: |
+          python -m pip install --upgrade pip
+          findstr /i "pywebview" requirements-desktop.txt
+          pip install pywebview==5.3.2
+          if errorlevel 1 exit /b 1
+          pip list
+
+      - name: Segundo plano, desde el código fuente
+        shell: cmd
+        run: python tools\probar_segundo_plano.py
+
+  empaquetado:
+    name: Empaquetado e instalador (64 bits)
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # El instalador solo usa la orden de salir (--salir) cuando lo que hay
+      # instalado es 1.6.9 o posterior, que es desde cuando existe. Mientras
+      # el repositorio siga en una versión anterior, aquí se construye como
+      # 1.6.9 para poder probar ese camino. Solo en esta máquina: no se sube.
+      - name: Versión de prueba
+        id: version
+        shell: pwsh
+        run: |
+          $v = (Get-Content VERSION -Raw).Trim()
+          if ([version]$v -lt [version]"1.6.9") {
+            Write-Host "El repositorio está en ${v}: se construye como 1.6.9 para la prueba."
+            $v = "1.6.9"
+            [IO.File]::WriteAllText("$PWD\VERSION", "$v`n")
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Dependencias de Python
+        shell: cmd
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-desktop.txt
+          if errorlevel 1 exit /b 1
+
+      - name: Dependencias del frontend
+        working-directory: frontend
+        shell: cmd
+        run: npm ci --no-audit --no-fund
+
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup 6 no está instalado" }
+
+      - name: desktop\build_exe.bat
+        shell: cmd
+        run: |
+          call desktop\build_exe.bat
+          if errorlevel 1 exit /b 1
+
+      - name: Comprobar lo generado
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          foreach ($f in "dist\PsiCore\PsiCore.exe", "dist\PsiCore_portable.zip", "dist\PsiCore_Setup_$v.exe") {
+            if (-not (Test-Path $f)) { throw "No se generó $f" }
+          }
+          $aviso = "build\psi_core\warn-psi_core.txt"
+          if ((Test-Path $aviso) -and (Select-String -Path $aviso -Pattern "missing module named '?segundo_plano'? " -Quiet)) {
+            throw "PyInstaller no encontró segundo_plano"
+          }
+
+      # El ZIP portable, descomprimido en otra carpeta, como en publicar.
+      - name: Segundo plano, con el programa empaquetado
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "portable"
+          Expand-Archive -Path "dist\PsiCore_portable.zip" -DestinationPath $dest -Force
+          python tools\probar_segundo_plano.py --exe "$dest\PsiCore.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Instalador y desinstalador con el programa en segundo plano
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          .\.github\scripts\probar_instalador_segundo_plano.ps1 -Instalador "dist\PsiCore_Setup_$v.exe" -Bits 64

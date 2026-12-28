@@ -19,8 +19,16 @@ POR QUÉ UNA VENTANA Y NO UN NAVEGADOR
     pywebview usa Edge WebView2, que ya viene con Windows 10 y 11. La ventana
     no tiene barra de direcciones ni pestañas: nadie puede navegar a otro
     sitio, ni recargar en la URL equivocada, ni dejar el HMI en segundo plano
-    detrás de veinte pestañas. Y al cerrarla se cierra el backend, que es lo
-    que uno espera de una aplicación.
+    detrás de veinte pestañas.
+
+CERRAR LA VENTANA YA NO APAGA EL PROGRAMA (desde la 1.6.9)
+
+    En Windows, la X esconde la ventana y Psi Core sigue en marcha con su
+    icono junto al reloj: el servidor sigue leyendo los PLC y guardando el
+    histórico, y el visor sigue conectado. Se apaga de verdad con «Salir»
+    en el menú de ese icono. Además arranca solo al iniciar sesión en
+    Windows, con la ventana escondida (`--segundo-plano`). Todo ello está
+    en desktop/segundo_plano.py, con el porqué.
 
     Si WebView2 no estuviera disponible (Windows sin actualizar, o un equipo
     donde alguien lo desinstaló), no se muere: cae al navegador en modo
@@ -64,6 +72,8 @@ LOS DOS MODOS
     funcionando: se leen como `servidor` (ver `resolver_modo`).
 
 Ejecutar en desarrollo:  python desktop/psi_core.py [--servidor|--visor HOST]
+                         [--segundo-plano]  arranca con la ventana escondida
+                         [--salir]          apaga la copia que esté en marcha
 Empaquetado:             dist/PsiCore.exe  (ver build_exe.bat)
 """
 from __future__ import annotations
@@ -456,9 +466,10 @@ def arrancar_backend(puerto: int, host: str = "127.0.0.1"):
     """
     uvicorn en un hilo daemon.
 
-    Daemon a propósito: al cerrar la ventana el proceso termina y el hilo se
-    va con él. Un hilo normal dejaría el .exe en memoria sin ventana — el
-    clásico "lo cerré y sigue apareciendo en el Administrador de tareas".
+    Daemon a propósito: cuando el programa SALE (en Windows, «Salir» en el
+    menú del icono; cerrar la ventana solo la esconde, ver segundo_plano.py)
+    el proceso termina y el hilo se va con él. Un hilo normal dejaría el
+    .exe en memoria sin ventana ni icono con el que apagarlo.
 
     Por defecto escucha SOLO en 127.0.0.1, y es deliberado: un HMI de planta
     no debe quedar publicado en la red del taller porque alguien hizo doble
@@ -502,14 +513,36 @@ def arrancar_backend(puerto: int, host: str = "127.0.0.1"):
 # ====================================================================== #
 # Ventana
 # ====================================================================== #
+def _modulo_segundo_plano():
+    """desktop/segundo_plano.py, o None si no se puede cargar."""
+    try:
+        try:
+            from desktop import segundo_plano
+        except ImportError:
+            import segundo_plano  # empaquetado
+        return segundo_plano
+    except Exception as exc:  # noqa: BLE001
+        print(f"[segundo plano] No disponible: {exc}")
+        return None
+
+
 def abrir_ventana(puerto: int, url: str = "", titulo: str = "",
-                  html: str = "") -> bool:
+                  html: str = "", modo: str = "servidor", instancia=None,
+                  oculto: bool = False, al_abrir=None) -> bool:
     """
     Ventana nativa WebView2. `False` si no se pudo (falta el motor).
 
     `url`  apunta a OTRO equipo (modo visor); si falta, al backend local.
     `html` muestra contenido propio sin servidor ninguno — es como se enseña
            el diagnóstico cuando el visor no encuentra al servidor.
+    `modo`, `instancia` y `oculto` son para el segundo plano (ver
+           desktop/segundo_plano.py): con `oculto` la ventana se crea
+           escondida, que es como arranca con Windows.
+    `al_abrir(ventana)` se llama, en un hilo aparte, cuando la ventana ya
+           existe.
+
+    Vuelve cuando el programa SALE, no cuando se cierra la ventana: en
+    Windows la X solo la esconde.
 
     El HTML va por el parámetro `html` de pywebview y NO como una URL
     `data:text/html,...`, que sería lo natural: Chromium —y por tanto
@@ -580,6 +613,23 @@ def abrir_ventana(puerto: int, url: str = "", titulo: str = "",
         from puente_ventana import PuenteVentana, TEXTOS  # empaquetado
     puente = PuenteVentana()
 
+    # ── Segundo plano: la X esconde, y hay icono junto al reloj ──────────
+    #
+    # Va ANTES de create_window porque envuelve el cierre de la ventana de
+    # pywebview. Si no se puede montar (no es Windows, o cambió pywebview),
+    # `plano` queda en None y todo sigue como antes: la ventana se ve y la X
+    # cierra el programa. Nunca se crea una ventana escondida sin tener cómo
+    # volver a enseñarla.
+    plano = None
+    sp = _modulo_segundo_plano()
+    if sp is not None:
+        try:
+            candidato = sp.SegundoPlano(modo, instancia)
+            if candidato.preparar():
+                plano = candidato
+        except Exception as exc:  # noqa: BLE001
+            print(f"[segundo plano] No se pudo preparar: {exc}")
+
     try:
         destino = ({"html": html} if html
                    else {"url": url or f"http://127.0.0.1:{puerto}"})
@@ -594,8 +644,27 @@ def abrir_ventana(puerto: int, url: str = "", titulo: str = "",
             # programa la ventana se cierra sin preguntar, como siempre.
             confirm_close=False,
             js_api=puente,
+            hidden=bool(oculto and plano is not None),
         )
         puente._enlazar(ventana)
+        if plano is not None:
+            plano.enlazar(ventana)
+        if oculto:
+            print("[segundo plano] Arranque con la ventana escondida."
+                  if plano is not None else
+                  "[segundo plano] Se pidió arrancar escondido, pero aquí no "
+                  "se puede: la ventana se abre a la vista.")
+
+        def tras_abrir():
+            # Hilo aparte que pywebview lanza con el bucle de la interfaz ya
+            # en marcha. No es daemon: tiene que terminar.
+            if plano is not None:
+                plano.al_arrancar()
+            if al_abrir is not None:
+                try:
+                    al_abrir(ventana)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[ventana] Fallo tras abrir: {exc}")
         # ── private_mode=False: ESTO NO ES OPCIONAL ──────────────────────
         # pywebview arranca en modo privado POR DEFECTO, y eso significa que
         # WebView2 tira todo el almacenamiento del navegador al cerrar la
@@ -631,8 +700,8 @@ def abrir_ventana(puerto: int, url: str = "", titulo: str = "",
 
         # `gui=None` deja que pywebview elija el motor del sistema. En Windows
         # es WebView2 (Edge); si no estuviera, lanza y se cae al navegador.
-        webview.start(private_mode=False, storage_path=almacen,
-                      localization=TEXTOS)
+        webview.start(func=tras_abrir, private_mode=False,
+                      storage_path=almacen, localization=TEXTOS)
         return True
     except Exception as exc:  # noqa: BLE001
         print(f"[ventana] No se pudo abrir la ventana nativa: {exc}")
@@ -731,6 +800,8 @@ servidor.</div>
     administrador:<br><code>netsh advfirewall firewall add rule
     name="Psi Core" dir=in action=allow protocol=TCP localport={puerto}</code></li>
 </ol>
+<p class="sub">No hace falta cerrar esta ventana: se vuelve a intentar sola
+cada pocos segundos y, en cuanto el servidor responda, se abre.</p>
 </body></html>"""
 
 
@@ -743,11 +814,71 @@ def _hay_alguien(host: str, puerto: int, espera: float = 4.0) -> bool:
         return False
 
 
+def _esperar_al_servidor(ventana, host: str, puerto: int, url: str) -> None:
+    """
+    Visor que arrancó sin servidor: sigue llamando y, cuando contesta, abre.
+
+    Con el arranque junto a Windows esto pasa a ser lo NORMAL y no la
+    excepción: tras un corte de luz el visor suele estar listo antes que el
+    servidor, o antes de que la red del propio equipo haya levantado. Sin
+    esto se quedaría para siempre en la página de «no se puede contactar».
+    """
+    def vigilar():
+        while True:
+            time.sleep(5)
+            if _hay_alguien(host, puerto, espera=3.0):
+                try:
+                    ventana.load_url(url)
+                    print(f"Psi Core · el servidor {host}:{puerto} ya "
+                          "responde: se abre.")
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[ventana] No se pudo abrir el servidor: {exc}")
+
+    threading.Thread(target=vigilar, daemon=True,
+                     name="psi-core-espera-servidor").start()
+
+
 def main() -> None:
     _preparar_entorno()
     _redirigir_salida()
 
     modo, host_cfg, puerto_remoto = resolver_modo()
+
+    # ---------------------------------------------------------------- #
+    # Segundo plano (solo Windows): una sola copia, `--salir`, y el
+    # arranque con Windows. Detalle en desktop/segundo_plano.py.
+    # ---------------------------------------------------------------- #
+    argv = sys.argv[1:]
+    sp = _modulo_segundo_plano()
+    oculto = bool(sp and sp.pide_segundo_plano(argv))
+    instancia = None
+    if sp is not None and sp.EN_WINDOWS:
+        carpeta = os.path.dirname(_ruta_config())
+        try:
+            if sp.pide_salir(argv):
+                # Lo usan el instalador y el desinstalador: apaga la copia
+                # en marcha y espera. No arranca nada.
+                limpio = sp.apagar_las_que_haya(carpeta)
+                print("Psi Core · --salir: "
+                      + ("no queda ninguna copia en marcha." if limpio
+                         else "sigue habiendo una copia en marcha."))
+                return
+            instancia = sp.Instancia(modo, carpeta)
+            if not instancia.tomar():
+                if oculto:
+                    print("Psi Core ya está en marcha; no se abre otra copia.")
+                else:
+                    ok = instancia.avisar("mostrar")
+                    print("Psi Core ya está en marcha: "
+                          + ("se enseña su ventana." if ok
+                             else "no se le pudo avisar."))
+                return
+            sp.asegurar_inicio_con_windows(argv)
+        except Exception as exc:  # noqa: BLE001
+            # Un fallo aquí no puede impedir que el programa arranque.
+            print(f"[segundo plano] Fallo al preparar; se sigue sin él: {exc}")
+            instancia = None
     # `host_cfg` significa dos cosas distintas según el modo, y por eso se
     # renombra al usarlo: en VISOR es a dónde conectarse, en SERVIDOR es en qué
     # interfaz escuchar. Es el mismo campo del .ini porque para el usuario es
@@ -767,11 +898,17 @@ def main() -> None:
         if not vivo:
             print("*** El servidor no responde. Se abre el diagnóstico.")
 
+        destino = f"http://{host_remoto}:{puerto_remoto}/"
+        reintento = None if vivo else (
+            lambda ventana: _esperar_al_servidor(
+                ventana, host_remoto, puerto_remoto, destino))
         if not abrir_ventana(0, url=url, html=diagnostico,
-                             titulo=f"{TITULO} (visor)"):
+                             titulo=f"{TITULO} (visor)", modo="visor",
+                             instancia=instancia, oculto=oculto,
+                             al_abrir=reintento):
             # Sin WebView2: si el servidor está vivo se abre en el navegador;
             # si no, no hay nada que abrir y el motivo ya está impreso arriba.
-            if vivo:
+            if vivo and not oculto:
                 import webbrowser
                 webbrowser.open(url)
                 try:
@@ -800,17 +937,25 @@ def main() -> None:
               "puede que solo esté tardando más de lo normal.")
 
     titulo = TITULO + ("" if host_escucha == "127.0.0.1" else " (servidor)")
-    if not abrir_ventana(puerto, titulo=titulo):
-        print("[ventana] Se abre en el navegador. Cierra ESTA consola para "
-              "detener Psi Core.")
-        abrir_en_navegador(puerto)
+    if not abrir_ventana(puerto, titulo=titulo, modo="servidor",
+                         instancia=instancia, oculto=oculto):
+        if oculto:
+            # Arranque con Windows sin ventana propia: el servidor sigue en
+            # marcha y no se le abre un navegador a nadie en la cara.
+            print("[ventana] Sin ventana propia y en segundo plano: el "
+                  f"servidor sigue en http://127.0.0.1:{puerto}")
+        else:
+            print("[ventana] Se abre en el navegador. Cierra ESTA consola "
+                  "para detener Psi Core.")
+            abrir_en_navegador(puerto)
         try:
             while True:
                 time.sleep(3600)
         except KeyboardInterrupt:
             pass
 
-    # Cerrar la ventana cierra el programa: el hilo del backend es daemon.
+    # Aquí se llega cuando el programa SALE («Salir» en el icono, o Windows
+    # cerrándolo): el hilo del backend es daemon y se va con el proceso.
     print("Psi Core cerrado.")
 
 

@@ -56,6 +56,10 @@ a = Analysis(
         # el problema es el servicio parado, TCP/IP apagado, el SQL Browser o
         # una instancia con nombre. Pesa 8 KB.
         (os.path.join(raiz, "tools", "revisar_sqlserver.ps1"), "tools"),
+        # El icono, suelto: es el que se pone junto al reloj de Windows
+        # cuando el programa sigue en segundo plano (segundo_plano.py). El
+        # que va incrustado en el .exe solo trae a mano el tamaño grande.
+        *([(icono, ".")] if os.path.isfile(icono) else []),
     ],
     hiddenimports=[
         "app.main",
@@ -66,6 +70,9 @@ a = Analysis(
         "autofill_webview",
         # Pantalla completa y confirmación de cierre (mismo patrón de import).
         "puente_ventana",
+        # Segundo plano: icono junto al reloj, una sola copia y arranque con
+        # Windows (mismo patrón de import).
+        "segundo_plano",
         # uvicorn resuelve estos por nombre en tiempo de ejecución, así que
         # PyInstaller no los ve al analizar los imports.
         "uvicorn.logging",
