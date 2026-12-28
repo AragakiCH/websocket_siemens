@@ -28,6 +28,13 @@ on:
       - ".github/scripts/probar_instalador_segundo_plano.ps1"
       - ".github/workflows/pruebas-escritorio.yml"
   workflow_dispatch:
+    inputs:
+      recien:
+        description: "Programas recién abiertos a los que se pulsa la X (código fuente)"
+        default: "8"
+      ciclos:
+        description: "Veces que se cierra con la X y se vuelve a abrir (código fuente)"
+        default: "10"
 
 permissions:
   contents: read
@@ -62,7 +69,7 @@ jobs:
 
       - name: Segundo plano, desde el código fuente
         shell: cmd
-        run: python tools\probar_segundo_plano.py
+        run: python tools\probar_segundo_plano.py --recien ${{ inputs.recien || '8' }} --ciclos ${{ inputs.ciclos || '10' }}
 
   empaquetado:
     name: Empaquetado e instalador (64 bits)
