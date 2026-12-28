@@ -156,6 +156,10 @@ def ventanas(pid: int):
     return lista
 
 
+# Lo que tarda una persona, como poco, entre ver la ventana y pulsar algo.
+PAUSA_HUMANA = 1.5
+
+
 def ventana_principal(pid: int):
     for v in ventanas(pid):
         if v["titulo"].startswith("Psi Core") and v["clase"] != "#32770":
@@ -560,12 +564,21 @@ def probar_visor() -> None:
         # Antes, una X: Windows Forms se queda con «lo cerró el usuario»
         # apuntado tras un cierre cancelado, y el siguiente cierre de Windows
         # se tomaría por otra X (la ventana se escondería en vez de cerrarse).
+        # Nadie pulsa la X en la misma milésima en que aparece la ventana:
+        # hecho así, una vez la pulsación se perdió (la ventana ni se
+        # escondió ni preguntó), y no se supo por qué.
+        time.sleep(PAUSA_HUMANA)
+        antes_x = ventana_principal(p2.pid)
         pulsar_x(p2.pid)
         se_fue = esperar(lambda: escondida(p2.pid), 20)
+        if not se_fue:
+            print(f"    antes de la X: {antes_x}", flush=True)
+            volcar(p2, "la X no escondió la ventana")
         codigo = ejecutar(args, 60)
         comprobar(se_fue and codigo == 0 and esperar(lambda: a_la_vista(p2.pid), 20),
                   "se cierra con la X y se vuelve a abrir, antes del cierre de Windows",
                   f"escondida={bool(se_fue)} código={codigo}")
+        time.sleep(PAUSA_HUMANA)
         confirmada = falso.ordenar("confirmar")
         v = ventana_principal(p2.pid)
         user32.PostMessageW(v["hwnd"], WM_CLOSE, 0, 0)     # «Finalizar tarea»
@@ -663,6 +676,7 @@ def probar_servidor() -> None:
         if v:
             print(f"         ventana: {v['titulo']!r}", flush=True)
 
+        time.sleep(PAUSA_HUMANA)
         pulsar_x(p.pid)
         se_escondio = esperar(lambda: escondida(p.pid), 20)
         time.sleep(6)
@@ -676,6 +690,7 @@ def probar_servidor() -> None:
         # leyendo los PLC a escondidas.
         ejecutar(["--servidor"], 90)
         esperar(lambda: a_la_vista(p.pid), 30)
+        time.sleep(PAUSA_HUMANA)
         v = ventana_principal(p.pid)
         t0 = time.monotonic()
         if v:
