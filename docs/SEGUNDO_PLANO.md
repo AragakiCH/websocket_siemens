@@ -18,6 +18,11 @@ para el equipo **servidor** y para los **visores**.
   antes; en el servidor avisa de que se dejará de leer los PLC.
 - **Que no arranque con Windows:** clic derecho en el icono → desmarcar
   **Iniciar con Windows**. La elección se recuerda por usuario de Windows.
+- **Entrar con otra cuenta sin apagarlo** (desde la 1.6.10): en el runtime,
+  dentro de la ventana del programa, el botón **Salir** que está junto al de
+  pantalla completa cierra la sesión y vuelve a la pantalla de usuario y
+  contraseña. Ya no hace falta «Salir» en el icono para cambiar de cuenta.
+  Ver `docs/VISOR_RUNTIME.md`.
 - Con el runtime en pantalla, cerrar la ventana sigue preguntando antes,
   como desde la 1.6.8, pero ahora dice que el programa seguirá en segundo
   plano.

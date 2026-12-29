@@ -17,6 +17,7 @@ Los `.tar.gz` de Linux se descomprimen y se ejecuta `PsiCore/PsiCore`. En Linux 
 
 ## A tener en cuenta
 
+- Desde la 1.6.10, el runtime abierto en la ventana del programa (servidor o visor) tiene un botón «Salir» junto al de pantalla completa: cierra la sesión y vuelve a la pantalla de usuario y contraseña, para entrar con otra cuenta sin apagar Psi Core. En un navegador ese botón no aparece.
 - En Windows, desde la 1.6.9, cerrar la ventana no apaga Psi Core: sigue en segundo plano con su icono junto al reloj, y arranca solo al iniciar sesión en Windows sin abrir la ventana. Para apagarlo del todo: clic derecho en ese icono y «Salir». El arranque con Windows se quita en ese mismo menú.
 - En un Windows de 64 bits conviene el instalador de 64 bits. El de 32 es para equipos que no pueden usar el otro; no se instala encima de uno de 64.
 - Está pensado para Windows 10 y 11. En Windows 8.1 no está probado, y Windows 7 no es compatible.

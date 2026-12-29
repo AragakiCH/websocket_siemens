@@ -165,6 +165,17 @@ jobs:
           Expand-Archive -Path "dist\PsiCore_portable${{ matrix.sufijo }}.zip" -DestinationPath $dest -Force
           .\.github\scripts\probar_arranque.ps1 -Exe "$dest\PsiCore.exe" -Version $v -Bits ${{ matrix.bits }}
 
+      # Desde la 1.6.10: el botón «Salir» del runtime, en la ventana de
+      # verdad. El operador entra, cae en el runtime, sale con el botón y
+      # entra otra cuenta sin apagar el programa. Se mira dentro de la
+      # ventana por el puerto de depuración de WebView2.
+      - name: Cerrar sesión desde el runtime, en la ventana del portable
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "portable"
+          python tools\probar_cerrar_sesion_ventana.py --exe "$dest\PsiCore.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       # Desde la 1.6.9: cerrar la ventana no apaga el programa, arranca
       # escondido como al iniciar Windows y no se abren dos copias. Se maneja
       # el programa desde fuera, en modo visor y en modo servidor.

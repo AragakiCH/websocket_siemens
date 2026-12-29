@@ -67,6 +67,39 @@ Un visor que ya tenía sesión (WebView2 la guarda entre arranques) no vuelve a
 pasar por el login: abrir el .exe es abrir el runtime. El único control que
 tiene es el botón **Salir** de la barra, para cambiar de cuenta.
 
+### Cerrar sesión desde el runtime (desde la 1.6.10)
+
+Una cuenta que solo opera cae directo en el runtime dentro de la ventana del
+programa: en el visor siempre, y en el servidor las cuentas sin permiso de
+diseño (`Usuarios`, `Invitado`). Hasta la 1.6.9, en la ventana del servidor
+no había cómo salir de esa cuenta sin apagar el programa desde el icono de
+junto al reloj.
+
+Ahora la barra del runtime lleva un botón **Salir** al lado del de pantalla
+completa:
+
+| Dónde se ve el runtime | Botón «Salir» |
+|---|---|
+| Ventana del programa, **servidor** | Sí, para cualquier cuenta |
+| Ventana del programa, **visor** | Sí (sustituye al icono pequeño que había junto al reloj) |
+| **Navegador** en el equipo servidor (la «Vista previa» del diseñador) | No: se sale desde el menú de Psi Core |
+| **Navegador** en otro equipo (visor sin programa) | Sigue con su icono pequeño de siempre, que es su única salida |
+
+Al pulsarlo pregunta («¿Cerrar la sesión?»), porque está pegado al de
+pantalla completa y se toca con el dedo. Al aceptar: la ventana sale de la
+pantalla completa y deja de preguntar al cerrarse, se cierra la sesión en el
+servidor y se vuelve a la pantalla de usuario y contraseña. Psi Core sigue en
+marcha; solo cambia quién está dentro.
+
+«Ventana del programa» se decide por lo que el programa le da a la página
+(`window.pywebview.api`, ver `frontend/src/utils/escritorio.ts`), no por la
+cuenta ni por la dirección.
+
+Pruebas: `tools/probar_cerrar_sesion.mjs` (servidor con cuentas y Chrome sin
+ventana, con la ventana imitada; servidor, visor y navegador) y
+`tools/probar_cerrar_sesion_ventana.py` (el programa empaquetado en Windows,
+mirando dentro de su ventana de verdad).
+
 ### El proyecto publicado
 
 `datos/runtime.json`:
