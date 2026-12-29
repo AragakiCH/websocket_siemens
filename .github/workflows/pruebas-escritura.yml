@@ -22,6 +22,10 @@
 # runtime estuvo cerrado se rellena en las tendencias en vivo con lo que
 # guardó el historizador).
 #
+# Desde la 1.6.10 corre además tools/probar_cerrar_sesion.mjs (el botón
+# «Salir» del runtime: solo en la ventana del programa, servidor o visor, y
+# no en un navegador), con el servidor de verdad y un Chrome sin ventana.
+#
 # Se lanza al subir a Claude-op un cambio del servidor, de la vista o de las
 # herramientas, y a mano desde la pestaña Actions. No publica nada.
 
@@ -116,3 +120,41 @@ jobs:
       - name: Construir
         working-directory: frontend
         run: npm run build
+
+  sesion:
+    name: Cerrar sesión desde el runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # Node 22: la prueba habla con Chrome por un WebSocket, que Node trae
+      # de serie desde esa versión.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Dependencias del servidor
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Dependencias de la vista
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: Construir la vista
+        working-directory: frontend
+        run: npm run build
+
+      # El operador entra directo al runtime. En un navegador no hay botón
+      # de cerrar sesión; en la ventana del programa (imitada), sí: junto al
+      # de pantalla completa, pregunta antes, y al aceptar vuelve al inicio
+      # de sesión con la sesión cerrada. Como servidor y como visor.
+      - name: El botón «Salir» del runtime, en Chrome
+        run: node tools/probar_cerrar_sesion.mjs

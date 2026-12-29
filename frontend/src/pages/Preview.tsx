@@ -791,13 +791,68 @@ export function Preview() {
       window.removeEventListener('hmi:conexion', alCambiar as EventListener);
   }, [pantallaId, cargar, sincronizarRuntime]);
 
-  // Salir, solo en un VISOR. La ventana del servidor tiene el menú para
-  // eso; aquí no hay menú, y sin este botón la única forma de cambiar de
-  // cuenta sería borrar el perfil de WebView2 a mano.
+  // Salir desde un VISOR abierto en un NAVEGADOR (otra dirección de la red).
+  // Ahí no hay menú, y sin este botón no habría forma de cambiar de cuenta.
   const salir = useCallback(async () => {
     await cerrarSesion();
     navigate('/', { replace: true });
   }, [cerrarSesion, navigate]);
+
+  // ── CERRAR SESIÓN EN LA VENTANA DEL PROGRAMA ──────────────────────────
+  // Una cuenta que solo opera entra DIRECTO a esta vista dentro de la
+  // ventana de Psi Core (en el visor siempre; en el servidor, las cuentas
+  // sin permiso de diseño). No tiene menú al que volver, así que sin este
+  // botón la única manera de entrar con otra cuenta era apagar el programa
+  // desde el icono de junto al reloj y abrirlo otra vez (planta, dic 2026).
+  //
+  // Se enseña SOLO en la ventana del programa (`escritorio`), sea servidor o
+  // visor. En un navegador no: quien abre la vista previa en un navegador
+  // viene del propio Psi Core y sale desde su menú.
+  //
+  // Pregunta antes. Está pegado al de pantalla completa y se toca con el
+  // dedo: un toque de más dejaría la pantalla de planta en el inicio de
+  // sesión, y el operario puede no ser quien sabe la contraseña.
+  const [preguntaSalir, setPreguntaSalir] = useState(false);
+  const [saliendo, setSaliendo] = useState(false);
+  const cerrarSesionEnVentana = useCallback(async () => {
+    if (saliendo) return;
+    setSaliendo(true);
+    // La ventana vuelve a ser la de siempre ANTES de irse: con su marco y
+    // sin preguntar al cerrar (ya no hay runtime en pantalla). Se pide aquí
+    // y no se deja a la limpieza del efecto de arriba, porque lo que viene
+    // después es una recarga y en una recarga esa limpieza no corre. Con un
+    // tope de tiempo: que la ventana tarde en contestar no puede dejar a
+    // nadie sin poder salir de su cuenta.
+    if (escritorio) {
+      const tope = new Promise<void>((r) => window.setTimeout(r, 2500));
+      await Promise.race([
+        (async () => {
+          await escritorio.pantallaCompleta(false).catch(() => undefined);
+          await escritorio.confirmarCierre(false).catch(() => undefined);
+        })(),
+        tope,
+      ]);
+    }
+    await cerrarSesion();
+    // Recarga en el inicio de sesión, no un cambio de ruta: quien entre
+    // ahora es OTRA persona, y no puede heredar nada de la anterior que
+    // siga en memoria (valores, permisos, el WebSocket abierto con su
+    // sesión). Es lo mismo que hace la acción «salir» de un botón del HMI.
+    window.location.replace('/');
+  }, [saliendo, escritorio, cerrarSesion]);
+
+  // Esc cierra la pregunta (y no saca de la pantalla completa: va primero).
+  useEffect(() => {
+    if (!preguntaSalir) return;
+    const alPulsar = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || saliendo) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      setPreguntaSalir(false);
+    };
+    window.addEventListener('keydown', alPulsar, true);
+    return () => window.removeEventListener('keydown', alPulsar, true);
+  }, [preguntaSalir, saliendo]);
 
   // Respaldo para el caso local: dos pestañas del MISMO navegador, con el
   // backend caído. El evento `storage` solo se dispara en las otras pestañas.
@@ -936,6 +991,59 @@ export function Preview() {
           alarmas. Encima del proceso, sin salir de él. */}
       <VentanaAlarmas />
 
+      {/* La pregunta antes de cerrar la sesión. Encima de todo, cabecera y
+          faceplates incluidos. */}
+      {preguntaSalir && sesion && (
+        <div
+          className="fixed inset-0 z-[10000] flex items-center justify-center bg-slate-900/50 p-4"
+          onClick={() => {
+            if (!saliendo) setPreguntaSalir(false);
+          }}
+        >
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="Cerrar sesión"
+            data-pregunta-cerrar-sesion
+            onClick={(e) => e.stopPropagation()}
+            className="w-[440px] max-w-full rounded-xl border border-tema-borde-suave bg-tema-superficie p-6 text-tema-sobre-superficie shadow-2xl"
+          >
+            <div className="flex items-center gap-3">
+              <LogOutIcon className="h-7 w-7 shrink-0 text-tema-primario" strokeWidth={2.25} />
+              <p className="text-xl font-bold">¿Cerrar la sesión?</p>
+            </div>
+            <p className="mt-3 text-[15px] leading-relaxed text-tema-sobre-superficie-alt">
+              Se cerrará la sesión de{' '}
+              <b className="text-tema-sobre-superficie">{sesion.usuario}</b> y
+              se volverá a la pantalla donde se pide usuario y contraseña.
+              Psi Core sigue en marcha.
+            </p>
+            <div className="mt-6 flex justify-end gap-3">
+              <button
+                type="button"
+                data-cerrar-sesion-no
+                autoFocus
+                disabled={saliendo}
+                onClick={() => setPreguntaSalir(false)}
+                className="min-h-[44px] rounded-lg border-2 border-tema-borde-suave bg-tema-superficie px-5 text-sm font-semibold text-tema-sobre-superficie transition hover:border-tema-primario active:scale-95 disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                data-cerrar-sesion-si
+                disabled={saliendo}
+                onClick={() => void cerrarSesionEnVentana()}
+                className="flex min-h-[44px] items-center gap-2 rounded-lg border-2 border-tema-primario bg-tema-primario px-5 text-sm font-semibold text-tema-sobre-primario transition hover:opacity-90 active:scale-95 disabled:opacity-60"
+              >
+                {saliendo && <Loader2Icon className="h-4 w-4 animate-spin" />}
+                Cerrar sesión
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ── Barra de operación ────────────────────────────────────
           Sin un solo control: es informativa de principio a fin. Lo único
           que se puede tocar en esta vista es el HMI. */}
@@ -1011,11 +1119,31 @@ export function Preview() {
             )}
           </button>
 
+          {/* Cerrar sesión, SOLO en la ventana del programa (servidor o
+              visor) y al lado del de pantalla completa, con su mismo alto y
+              su mismo borde. Como el «Salir» del menú principal: el icono y
+              la palabra. En un navegador no se dibuja. */}
+          {escritorio && sesion && (
+            <button
+              type="button"
+              data-cerrar-sesion
+              onClick={() => setPreguntaSalir(true)}
+              title={`Cerrar la sesión de ${sesion.usuario}`}
+              aria-label="Cerrar sesión"
+              className="flex h-10 shrink-0 items-center justify-center gap-2 rounded-lg border-2 border-tema-borde-suave bg-tema-superficie px-3 text-sm font-semibold text-tema-sobre-superficie transition hover:border-tema-primario hover:text-tema-primario active:scale-95"
+            >
+              <LogOutIcon className="h-5 w-5" strokeWidth={2.25} />
+              Salir
+            </button>
+          )}
+
           <Reloj />
 
-          {/* Solo en un visor con sesión: es su único control aparte del
-              HMI. La ventana del servidor tiene el menú para salir. */}
-          {esVisor && sesion && (
+          {/* Un visor abierto en un NAVEGADOR (otra dirección de la red, sin
+              la ventana del programa): este icono es su única forma de
+              salir de la cuenta, y se queda como estaba. En la ventana del
+              programa lo sustituye el botón de arriba. */}
+          {esVisor && sesion && !escritorio && (
             <button
               type="button"
               onClick={() => void salir()}
