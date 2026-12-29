@@ -25,6 +25,7 @@ on:
     paths:
       - "desktop/**"
       - "tools/probar_segundo_plano.py"
+      - "tools/probar_cerrar_sesion_ventana.py"
       - ".github/scripts/probar_instalador_segundo_plano.ps1"
       - ".github/workflows/pruebas-escritorio.yml"
   workflow_dispatch:
@@ -148,6 +149,18 @@ jobs:
           }
 
       # El ZIP portable, descomprimido en otra carpeta, como en publicar.
+      # Desde la 1.6.10: el botón «Salir» del runtime, en la ventana de
+      # verdad. El operador entra, cae en el runtime, sale con el botón y
+      # entra otra cuenta sin apagar el programa. Se mira dentro de la
+      # ventana por el puerto de depuración de WebView2.
+      - name: Cerrar sesión desde el runtime, en la ventana del programa
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "portable"
+          Expand-Archive -Path "dist\PsiCore_portable.zip" -DestinationPath $dest -Force
+          python tools\probar_cerrar_sesion_ventana.py --exe "$dest\PsiCore.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Segundo plano, con el programa empaquetado
         shell: pwsh
         run: |
