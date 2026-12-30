@@ -348,7 +348,7 @@ function WidgetAlarmas({ widget, interactivo }: RenderCtx) {
       await apiReconocer(a.id);
       await refrescar();
     } catch (e: any) {
-      // Con tag de reset, reconocer manda antes un pulso al PLC. Si no sale,
+      // Con tag de reset, reconocer escribe antes en el PLC. Si no sale,
       // la alarma sigue pendiente y el servidor dice por qué: se enseña tal
       // cual, que es lo que el operador necesita saber.
       setAviso(motivoDeRechazo(e, true));
@@ -1258,13 +1258,14 @@ function InspectorAlarmas({ config, setConfig }: InspectorCtx) {
       </div>
 
       {/* Dónde se pone el reset: es lo primero que se busca aquí, y no
-          está aquí. Va por alarma para que el pulso salga igual se
+          está aquí. Va por alarma para que el reset salga igual se
           reconozca desde este widget, desde la ventana o con «todas». */}
       <div className="rounded-lg bg-slate-100 px-2.5 py-2 text-[11px] leading-relaxed text-slate-500 dark:bg-navy-slate/40 dark:text-slate-400">
         <b>Reset de la máquina al reconocer.</b> Se pone por alarma, no en
         este widget: en <b>Alarmas → columna «Reset al reconocer»</b> («En
         bloque» lo pone en muchas a la vez). Al reconocer una alarma que lo
-        tenga, el PLC recibe un pulso en ese tag.
+        tenga, el servidor escribe en ese tag lo que se haya elegido ahí:
+        un pulso, poner a 1, poner a 0 o invertir.
       </div>
     </>
   );

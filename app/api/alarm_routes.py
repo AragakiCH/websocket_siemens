@@ -50,8 +50,10 @@ porque queda firmado con el nombre.
 RECONOCER CON RESET
 -------------------
 Si la regla de la alarma tiene un TAG DE RESET (`tag_reconocimiento`),
-reconocerla manda además un pulso a ese tag: es lo que desenclava la falla
-en la máquina. Eso ya es ESCRIBIR EN EL PLC, así que para esas alarmas hace
+reconocerla escribe además en ese tag: es lo que desenclava la falla en la
+máquina. Qué escribe lo dice la propia regla —un pulso (lo de siempre),
+poner a 1, poner a 0 o invertir, y en un entero solo los bits de su
+máscara—. Eso ya es ESCRIBIR EN EL PLC, así que para esas alarmas hace
 falta el mismo permiso que `POST /escritura` (`Administradores` o más), y el
 tag tiene que estar en la lista blanca de escritura. Si el reset no se puede
 mandar, la alarma NO se reconoce: contesta 403 (permiso) o 409 (no se pudo
@@ -340,6 +342,20 @@ async def estado(request: Request) -> Dict[str, Any]:
 # ====================================================================== #
 # Acciones
 # ====================================================================== #
+def _detalle_de_reset(reset: Optional[dict]) -> Optional[dict]:
+    """Lo que se apunta en la auditoría del reset de una alarma reconocida."""
+    if not reset:
+        return None
+    detalle = {"reset": reset.get("tag")}
+    # El pulso es lo de siempre y no se repite en cada línea; lo que no lo
+    # es (otra acción, una máscara) sí, que es lo que luego se pregunta.
+    if reset.get("accion") and reset.get("accion") != "pulso":
+        detalle["accion"] = reset["accion"]
+    if reset.get("mascara"):
+        detalle["mascara"] = reset["mascara"]
+    return detalle
+
+
 @router.post(
     "/reconocer-todas",
     summary="Reconocer todo lo pendiente",
@@ -347,7 +363,9 @@ async def estado(request: Request) -> Dict[str, Any]:
                 "Queda firmado igual que una a una: cada fila lleva quién y "
                 "cuándo.\n\n"
                 "**Resets.** Las alarmas cuya regla tiene tag de reset mandan "
-                "su pulso, UNO por tag aunque lo compartan veinte alarmas. Si "
+                "el suyo (pulso, poner a 1, poner a 0 o invertir), UNA vez "
+                "aunque lo compartan veinte alarmas: cuenta como el mismo "
+                "reset el mismo tag con la misma acción y la misma máscara. Si "
                 "un reset no se puede mandar (o la sesión no tiene permiso de "
                 "escritura), sus alarmas se quedan SIN reconocer: la "
                 "respuesta trae `sin_reconocer` y `motivos`.",
@@ -392,10 +410,15 @@ async def reconocer_todas(
                 "Si ya se había normalizado, pasa a `reconocida` y sale de "
                 "los pendientes.\n\n"
                 "**Reset.** Si la regla de la alarma tiene tag de reset "
-                "(`tag_reconocimiento`), ANTES de reconocer se escribe en él "
-                "un pulso (1 y, tras `PLC_ALARMAS_PULSO_RESET_MS`, 0): es lo "
-                "que desenclava la falla en el PLC. La respuesta lo dice en "
-                "`reset`. Si no se puede mandar, la alarma NO se reconoce.",
+                "(`tag_reconocimiento`), ANTES de reconocer se escribe en él: "
+                "es lo que desenclava la falla en el PLC. Qué se escribe lo "
+                "elige la regla: un pulso (1 y, tras "
+                "`PLC_ALARMAS_PULSO_RESET_MS`, 0; es lo que hace si no dice "
+                "nada), poner a 1, poner a 0 o invertir. Si el tag es un "
+                "entero puede llevar una máscara, y entonces solo se tocan "
+                "esos bits. La respuesta lo dice en `reset` (`tag`, `accion` "
+                "y, si la hay, `mascara`). Si no se puede mandar, la alarma "
+                "NO se reconoce.",
     responses={
         403: {"description": "La alarma manda un reset y la sesión no tiene "
                              "permiso de escritura en el PLC."},
@@ -426,7 +449,7 @@ async def reconocer(
         raise HTTPException(400, f"No se pudo reconocer la alarma: {exc}")
     if not r.get("ya_reconocida"):
         _auditar(request, "alarma.reconocida", sesion, recurso=str(evento_id),
-                 detalle={"reset": r["reset"]["tag"]} if r.get("reset") else None)
+                 detalle=_detalle_de_reset(r.get("reset")))
     return r
 
 

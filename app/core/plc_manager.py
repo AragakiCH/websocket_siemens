@@ -25,7 +25,7 @@ import asyncio
 import logging
 import math
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from app.config.settings import Settings
 from app.core.claves import IndiceNombres, forma_canonica
@@ -1211,6 +1211,63 @@ class PlcManager:
             "usuario": usuario,
             "timestamp": _ahora_iso(),
         }
+
+    async def valor_para_reset(self, plc_id: str, tag: str,
+                               operacion) -> Any:
+        """
+        El valor que hay que escribir en `tag` para cumplir `operacion`
+        (`reset_alarma.Operacion`: poner a 1, poner a 0 o invertir, quizá
+        solo sobre unos bits), YA en el tipo del tag.
+
+        Es lo que le falta a «Reset al reconocer» para poder pasar por
+        `escribir_tags` como cualquier otra escritura: allí llega un valor
+        concreto, y cuál es depende del TIPO del tag (un 1 no se escribe
+        igual en un Bool que en un Int16) y, si hay máscara o se invierte,
+        de lo que el tag vale AHORA.
+
+        Lanza lo mismo que la fase de validación de `escribir_tags` si el
+        PLC o el tag no están (con los mismos mensajes), y
+        `reset_alarma.ErrorDeReset` si la operación no tiene sentido en ese
+        tag. No escribe nada.
+
+        LEER Y LUEGO ESCRIBIR NO ES ATÓMICO. Entre esta lectura y la
+        escritura pasan milisegundos; si el programa del PLC cambia en ese
+        hueco otro bit del mismo entero, ese cambio se pisa. OPC UA no
+        ofrece escribir un bit suelto de un entero.
+        """
+        from app.core.reset_alarma import ErrorDeReset, calcular
+
+        plc_id = (plc_id or "").strip()
+        tag = (tag or "").strip()
+        handler = self._handlers.get(plc_id)
+        if handler is None and plc_id == "interno" and self._internas is not None:
+            handler = _InternasComoPlc(self._internas, self._manager)
+        if handler is None:
+            raise KeyError(
+                f"No hay ningún PLC con id '{plc_id}'. Los conectados son: "
+                f"{', '.join(self.list_plc_ids()) or '(ninguno)'}.")
+        if not handler.soporta_escritura():
+            raise NotImplementedError(
+                f"El PLC '{plc_id}' usa un driver que no sabe escribir.")
+        if not handler.is_plc_connected():
+            raise ConnectionError(
+                f"El PLC '{plc_id}' no está conectado ahora mismo.")
+        info = handler.buscar_tag(tag)
+        if info is None:
+            raise KeyError(
+                f"El tag '{tag}' no existe en el PLC '{plc_id}'. "
+                f"Comprueba el nombre con GET /tags?plc={plc_id}.")
+
+        actual = None
+        if operacion.necesita_leer:
+            try:
+                actual = (await handler.leer(info.node_id)).value
+            except Exception as exc:  # noqa: BLE001
+                raise ErrorDeReset(
+                    f"no se pudo leer el valor actual de '{info.full_name}' "
+                    f"({exc}), y hace falta para cambiarlo sin pisar lo "
+                    f"demás.") from exc
+        return calcular(operacion, info.data_type, actual)
 
     def num_plcs(self) -> int:
         return len(self._handlers)

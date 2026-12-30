@@ -26,6 +26,11 @@
 # «Salir» del runtime: solo en la ventana del programa, servidor o visor, y
 # no en un navegador), con el servidor de verdad y un Chrome sin ventana.
 #
+# Desde la 1.7.0 corren además tools/probar_reset.py, tools/probar_reset_plc.py
+# y tools/probar_reset_vista.mjs (el «Reset al reconocer» de las alarmas:
+# pulso, poner a 1, poner a 0 o invertir, y la máscara de bits en un entero),
+# el segundo con el servidor de verdad y el PLC simulado.
+#
 # Se lanza al subir a Claude-op un cambio del servidor, de la vista o de las
 # herramientas, y a mano desde la pestaña Actions. No publica nada.
 
@@ -78,6 +83,20 @@ jobs:
         if: always()
         run: python tools/probar_alarmas.py
 
+      # El «Reset al reconocer»: qué valor se escribe para cada acción
+      # (pulso, poner a 1, poner a 0, invertir) según el tipo del tag, y la
+      # máscara de bits en los enteros. Solo las cuentas: sin PLC ni base.
+      - name: Reset al reconocer (las cuentas)
+        if: always()
+        run: python tools/probar_reset.py
+
+      # Lo mismo de punta a punta: el servidor de verdad, una SQLite y el
+      # PLC simulado. Se reconoce cada alarma por la API y se mira lo que
+      # quedó escrito EN EL PLC.
+      - name: Reset al reconocer (contra el PLC simulado)
+        if: always()
+        run: python tools/probar_reset_plc.py
+
   vista:
     name: Vista (tipos y construcción)
     runs-on: ubuntu-24.04
@@ -116,6 +135,12 @@ jobs:
       # se coloca en el búfer. Solo la lógica: no abre ninguna pantalla.
       - name: Relleno de las tendencias con el histórico
         run: node tools/probar_relleno_trend.mjs
+
+      # El «Reset al reconocer» en el editor de alarmas: cómo se guardan la
+      # acción y la máscara junto al tag, y cómo se lee lo que se escribe en
+      # la casilla «Bits» (0, 3, 5-7 o 16#00E9). Solo la lógica.
+      - name: Reset al reconocer (acción y máscara en el editor)
+        run: node tools/probar_reset_vista.mjs
 
       - name: Construir
         working-directory: frontend

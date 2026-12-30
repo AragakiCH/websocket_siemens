@@ -36,6 +36,10 @@ Y lo que se añadió con las observaciones de planta sobre las alarmas:
  11. RESET.          Reconocer una alarma con tag de reset manda un pulso al
                      PLC (1 y luego 0), una vez por tag; y si el reset no se
                      puede mandar, la alarma NO se reconoce.
+ 11b. QUÉ RESET.     Desde la 1.7.0 cada alarma elige qué se escribe: pulso
+                     (lo de siempre, y lo que hacen las que ya estaban),
+                     poner a 1, poner a 0 o invertir; y en un tag entero, una
+                     máscara con los bits que se tocan.
  12. ORDEN.          En pendientes sale primero la más reciente, como en el
                      histórico. (Hasta la 1.6.2 salía arriba la más antigua
                      de cada gravedad: en planta, la lista entera al revés.)
@@ -95,6 +99,7 @@ from app.core.alarm_engine import (                   # noqa: E402
     ordenar_pendientes,
 )
 from app.core.crud_manager import CrudManager, ErrorCrud   # noqa: E402
+from app.core.reset_alarma import calcular            # noqa: E402
 from app.core.db_manager import DbManager             # noqa: E402
 from app.db.provision import provisionar              # noqa: E402
 
@@ -639,19 +644,36 @@ async def main() -> int:
 
     class PlcFalso:
         """Lo que `main.py` le da al motor para escribir: apunta y, si se
-        le pide, falla como fallaría un PLC sin conexión."""
+        le pide, falla como fallaría un PLC sin conexión.
+
+        Hace lo mismo que el escritor de verdad: el motor le dice QUÉ hacer
+        (poner a 1, poner a 0 o invertir, quizá solo unos bits) y aquí se
+        calcula el valor con el tipo del tag y lo que vale ahora —con la
+        MISMA función, `reset_alarma.calcular`—. Un tag del que no se dice
+        el tipo es un Bool a False, que es lo que era todo hasta la 1.6."""
 
         def __init__(self) -> None:
             self.escrito = []          # [(clave, valor, usuario)]
+            self.pedido = []           # [(clave, accion, mascara)]
             self.rotos = set()
+            self.tipos = {}            # clave -> tipo OPC UA
+            self.memoria = {}          # clave -> lo que vale ahora
 
-        async def __call__(self, clave, valor_, usuario):
+        async def __call__(self, clave, operacion, usuario):
             if clave in self.rotos:
                 raise RuntimeError("El PLC 'PLC_1' no está conectado ahora mismo.")
-            self.escrito.append((clave, valor_, usuario))
+            tipo = self.tipos.get(clave, "Boolean")
+            actual = self.memoria.get(clave, False if tipo == "Boolean" else 0)
+            nuevo = calcular(operacion, tipo, actual)
+            self.memoria[clave] = nuevo
+            self.pedido.append((clave, operacion.accion, operacion.mascara))
+            self.escrito.append((clave, nuevo, usuario))
 
         def de(self, clave):
             return [v for c, v, _ in self.escrito if c == clave]
+
+        def pedidos(self, clave):
+            return [(a, m) for c, a, m in self.pedido if c == clave]
 
     plc = PlcFalso()
     motor2.usar_escritor(plc)
@@ -781,6 +803,257 @@ async def main() -> int:
     await asyncio.sleep(0.1)
     ck("con pulso 0 se escribe el 1 y no se devuelve a 0",
        plc.de(RESET_L4) == [True], str(plc.de(RESET_L4)))
+
+    # ── 11b · QUÉ SE ESCRIBE: ACCIÓN Y MÁSCARA (1.7.0) ────────────
+    print("\n--- Reset al reconocer: poner a 0, poner a 1, invertir y máscara ---")
+    motor2.pulso_reset_ms = 80
+
+    ck("una alarma de antes (el tag a secas) sigue siendo un PULSO",
+       all(r.accion_reset == "pulso" and r.mascara_reset is None
+           for r in motor2.reglas.values() if r.tag_reconocimiento))
+
+    # Lo que no se entiende no llega a guardarse.
+    for malo, que in (
+            ("PLC_1|DB1.x|accion=borrar", "una acción que no existe"),
+            ("PLC_1|DB1.x|mascara=0", "una máscara sin ningún bit"),
+            ("PLC_1|DB1.x|mascara=zz", "una máscara que no es un número"),
+            ("PLC_1|DB1.x|mascara=0x10000000000000000",
+             "una máscara de más de 64 bits")):
+        try:
+            await nueva_regla(nombre="Reset mal puesto", texto="x",
+                              tag="PLC_1|DB1.x", tag_reconocimiento=malo)
+            ck(f"{que} se rechaza al guardar", False)
+        except ErrorCrud as exc:
+            ck(f"{que} se rechaza al guardar", exc.codigo in (400, 422),
+               exc.mensaje[:70])
+
+    # PONER A 0 SOBRE EL PROPIO TAG DE LA ALARMA: lo que pasó en planta. Con
+    # el pulso, el 1 volvía a disparar la alarma que se acababa de reconocer.
+    PROPIO = "PLC_1|DB1.falla_propia"
+    plc.memoria[PROPIO] = True
+    plc.escrito.clear()
+    plc.pedido.clear()
+    rid_p, ev_p = await disparar("Falla que se baja sola", PROPIO,
+                                 PROPIO + "|accion=poner_0")
+    ck("la regla guarda el tag a secas y la acción aparte",
+       motor2.reglas[rid_p].tag_reconocimiento == PROPIO
+       and motor2.reglas[rid_p].accion_reset == "poner_0",
+       str(motor2.reglas[rid_p]))
+    r = await motor2.reconocer(ev_p, usuario="ana")
+    ck("«poner a 0» escribe un 0 al reconocer",
+       plc.de(PROPIO) == [False], str(plc.de(PROPIO)))
+    ck("...y la respuesta dice qué hizo, sin hablar de pulso",
+       r.get("reset") == {"tag": PROPIO, "accion": "poner_0"}, str(r.get("reset")))
+    await asyncio.sleep(0.25)
+    ck("...y no escribe nada más después (no hay 1 que vuelva a dispararla)",
+       plc.de(PROPIO) == [False], str(plc.de(PROPIO)))
+
+    # PONER A 1: se queda a 1.
+    PON1 = "PLC_1|DB1.enterado"
+    plc.escrito.clear()
+    _, ev_1 = await disparar("Aviso con marca", "PLC_1|DB1.h1",
+                             PON1 + "|accion=poner_1")
+    await motor2.reconocer(ev_1, usuario="ana")
+    await asyncio.sleep(0.25)
+    ck("«poner a 1» escribe un 1 y no lo baja",
+       plc.de(PON1) == [True], str(plc.de(PON1)))
+
+    # INVERTIR: lo contrario de lo que había, cada vez.
+    INV = "PLC_1|DB1.conmuta"
+    plc.memoria[INV] = True
+    plc.escrito.clear()
+    _, ev_i1 = await disparar("Conmuta 1", "PLC_1|DB1.h2", INV + "|accion=invertir")
+    _, ev_i2 = await disparar("Conmuta 2", "PLC_1|DB1.h3", INV + "|accion=invertir")
+    await motor2.reconocer(ev_i1, usuario="ana")
+    ck("«invertir» sobre un 1 escribe un 0", plc.de(INV) == [False],
+       str(plc.de(INV)))
+    await motor2.reconocer(ev_i2, usuario="ana")
+    ck("...y otra vez, sobre ese 0, escribe un 1", plc.de(INV) == [False, True],
+       str(plc.de(INV)))
+
+    # UN ENTERO SIN MÁSCARA: el pulso es 1 y 0 EN SU TIPO. (Hasta la 1.6 se
+    # mandaba True, y un tag entero lo rechazaba: el reset no salía.)
+    ENT = "PLC_1|DB1.reset_entero"
+    plc.tipos[ENT] = "Int16"
+    plc.memoria[ENT] = 0
+    plc.escrito.clear()
+    _, ev_e1 = await disparar("Falla con reset entero", "PLC_1|DB1.h4", ENT)
+    await motor2.reconocer(ev_e1, usuario="ana")
+    await asyncio.sleep(0.25)
+    ck("un pulso en un tag entero es 1 y luego 0, como números",
+       plc.de(ENT) == [1, 0]
+       and not any(isinstance(v, bool) for v in plc.de(ENT)), str(plc.de(ENT)))
+
+    # LA MÁSCARA: solo se tocan esos bits.
+    PAL = "PLC_1|DB1.palabra"
+    plc.tipos[PAL] = "Int16"
+    plc.memoria[PAL] = 0x0F0F
+    plc.escrito.clear()
+    plc.pedido.clear()
+    rid_m1, ev_m1 = await disparar("Bit 15 a 1", "PLC_1|DB1.h5",
+                                   PAL + "|accion=poner_1|mascara=0x8000")
+    ck("la regla guarda la máscara como número",
+       motor2.reglas[rid_m1].mascara_reset == 0x8000)
+    r = await motor2.reconocer(ev_m1, usuario="ana")
+    ck("«poner a 1» con máscara enciende ese bit y deja los demás",
+       plc.memoria[PAL] & 0xFFFF == 0x8F0F, hex(plc.memoria[PAL] & 0xFFFF))
+    ck("...y en un entero con signo el bit 15 sale como negativo, no fuera de rango",
+       plc.memoria[PAL] == 0x8F0F - 0x10000, str(plc.memoria[PAL]))
+    ck("...y la respuesta trae la máscara",
+       r.get("reset") == {"tag": PAL, "accion": "poner_1", "mascara": "0x8000"},
+       str(r.get("reset")))
+    _, ev_m2 = await disparar("Bits 0-3 a 0", "PLC_1|DB1.h6",
+                              PAL + "|accion=poner_0|mascara=0x000F")
+    await motor2.reconocer(ev_m2, usuario="ana")
+    ck("«poner a 0» con máscara apaga esos bits y deja los demás",
+       plc.memoria[PAL] & 0xFFFF == 0x8F00, hex(plc.memoria[PAL] & 0xFFFF))
+    _, ev_m3 = await disparar("Bits 4-11 al revés", "PLC_1|DB1.h7",
+                              PAL + "|accion=invertir|mascara=0x0FF0")
+    await motor2.reconocer(ev_m3, usuario="ana")
+    ck("«invertir» con máscara da la vuelta a esos bits y deja los demás",
+       plc.memoria[PAL] & 0xFFFF == 0x80F0, hex(plc.memoria[PAL] & 0xFFFF))
+    ck("al escritor le llega la operación con su máscara",
+       plc.pedidos(PAL) == [("poner_1", 0x8000), ("poner_0", 0x000F),
+                            ("invertir", 0x0FF0)], str(plc.pedidos(PAL)))
+
+    # PULSO CON MÁSCARA: sube esos bits y luego los baja, leyendo otra vez:
+    # si el PLC cambió otro bit durante el pulso, ese cambio se respeta.
+    PUL = "PLC_1|DB1.ordenes"
+    plc.tipos[PUL] = "UInt16"
+    plc.memoria[PUL] = 0x00F0
+    plc.escrito.clear()
+    _, ev_m4 = await disparar("Pulso en bits 0 y 2", "PLC_1|DB1.h8",
+                              PUL + "|mascara=0x0005")
+    r = await motor2.reconocer(ev_m4, usuario="ana")
+    ck("un pulso con máscara sube solo esos bits",
+       plc.de(PUL) == [0x00F5], str([hex(v) for v in plc.de(PUL)]))
+    ck("...y la respuesta dice que es un pulso, con su duración",
+       r.get("reset") == {"tag": PUL, "accion": "pulso", "mascara": "0x0005",
+                          "pulso_ms": 80}, str(r.get("reset")))
+    plc.memoria[PUL] |= 0x0100          # el PLC mueve OTRO bit entretanto
+    await asyncio.sleep(0.25)
+    ck("...y al acabar baja esos bits sin pisar el que cambió el PLC",
+       plc.de(PUL) == [0x00F5, 0x01F0], str([hex(v) for v in plc.de(PUL)]))
+
+    # Dos pulsos sobre bits DISTINTOS del mismo entero: cada uno con su 0.
+    plc.memoria[PUL] = 0
+    plc.escrito.clear()
+    _, ev_m5 = await disparar("Pulso bit 0", "PLC_1|DB1.h9", PUL + "|mascara=0x0001")
+    _, ev_m6 = await disparar("Pulso bit 1", "PLC_1|DB1.h10", PUL + "|mascara=0x0002")
+    await motor2.reconocer(ev_m5, usuario="ana")
+    await motor2.reconocer(ev_m6, usuario="ana")
+    await asyncio.sleep(0.3)
+    ck("dos pulsos en bits distintos del mismo entero: suben los dos y bajan los dos",
+       plc.de(PUL)[:2] == [1, 3] and plc.memoria[PUL] == 0
+       and len(plc.de(PUL)) == 4, str(plc.de(PUL)))
+
+    # Una máscara donde no hay bits que elegir: no se reconoce, y se dice.
+    BOOL = "PLC_1|DB1.es_un_bool"
+    plc.escrito.clear()
+    _, ev_m7 = await disparar("Máscara en un Bool", "PLC_1|DB1.h11",
+                              BOOL + "|accion=poner_1|mascara=0x0001")
+    try:
+        await motor2.reconocer(ev_m7, usuario="ana")
+        ck("una máscara sobre un tag booleano no se manda", False)
+    except ErrorReconocimiento as exc:
+        ck("una máscara sobre un tag booleano no se manda, y dice por qué (409)",
+           exc.codigo == 409 and "máscara" in exc.mensaje
+           and "reset" in exc.mensaje.lower(), exc.mensaje[:110])
+    ck("...no se escribe nada y la alarma sigue pendiente",
+       plc.de(BOOL) == [] and not (await evento(ev_m7))["ts_reconocimiento"])
+
+    # Una máscara que no cabe en el tag.
+    BYTE = "PLC_1|DB1.un_byte"
+    plc.tipos[BYTE] = "Byte"
+    _, ev_m8 = await disparar("Bit 8 de un byte", "PLC_1|DB1.h12",
+                              BYTE + "|accion=poner_1|mascara=0x0100")
+    try:
+        await motor2.reconocer(ev_m8, usuario="ana")
+        ck("una máscara que no cabe en el tag no se manda", False)
+    except ErrorReconocimiento as exc:
+        ck("una máscara que no cabe en el tag no se manda, y dice por qué",
+           "no cabe" in exc.mensaje and "8 bits" in exc.mensaje, exc.mensaje[:110])
+
+    # Algo ilegible en la columna (escrito a mano en la base, saltándose la
+    # validación): la alarma NO se reconoce sin mandar el reset que alguien
+    # quiso configurar; se dice, y se arregla en la configuración.
+    rid_x, ev_x = await disparar("Reset ilegible", "PLC_1|DB1.h13",
+                                 "PLC_1|DB1.algo|accion=poner_0")
+    await (await db._driver_de("test"))._ejecutar_interno(
+        "UPDATE alarmas_def SET tag_reconocimiento = "
+        f"'PLC_1|DB1.algo|accion=borrar' WHERE id = {int(rid_x)}")
+    await motor2.recargar()
+    plc.escrito.clear()
+    try:
+        await motor2.reconocer(ev_x, usuario="ana")
+        ck("un reset ilegible en la base no se da por bueno", False)
+    except ErrorReconocimiento as exc:
+        ck("un reset ilegible en la base no se da por bueno: no se reconoce (409)",
+           exc.codigo == 409 and "mal puesto" in exc.mensaje, exc.mensaje[:110])
+    ck("...ni se escribe nada", plc.escrito == [])
+
+    # «RECONOCER TODAS»: el mismo reset (tag + acción + máscara) UNA vez.
+    # Con «invertir» importa de verdad: tres veces lo dejaría al revés.
+    TOD = "PLC_1|DB1.conmuta_todas"
+    plc.memoria[TOD] = False
+    plc.tipos[PUL] = "UInt16"
+    plc.memoria[PUL] = 0
+    plc.escrito.clear()
+    plc.pedido.clear()
+    await asyncio.sleep(0.2)
+    evs = []
+    for n in range(3):
+        _, e_ = await disparar(f"Invierte {n}", f"PLC_1|DB1.k{n}",
+                               TOD + "|accion=invertir")
+        evs.append(e_)
+    _, ev_t1 = await disparar("Todas bit 3", "PLC_1|DB1.k3",
+                              PUL + "|accion=poner_1|mascara=0x0008")
+    _, ev_t2 = await disparar("Todas bit 4", "PLC_1|DB1.k4",
+                              PUL + "|accion=poner_1|mascara=0x0010")
+    _, ev_t3 = await disparar("Todas bit 4 otra vez", "PLC_1|DB1.k5",
+                              PUL + "|accion=poner_1|mascara=0x0010")
+    r = await motor2.reconocer_todas(usuario_id=id_ana, usuario="ana")
+    ck("«reconocer todas»: tres alarmas que invierten el mismo tag lo invierten UNA vez",
+       plc.de(TOD) == [True], str(plc.de(TOD)))
+    ck("...y el mismo tag con máscaras distintas son resets distintos: uno por máscara",
+       sorted(plc.pedidos(PUL)) == [("poner_1", 0x0008), ("poner_1", 0x0010)]
+       and plc.memoria[PUL] == 0x0018, str(plc.pedidos(PUL)))
+    ck("...las ilegibles y las que no se pueden mandar siguen pendientes, con su motivo",
+       r.get("sin_reconocer") == 3 and len(r.get("motivos") or []) == 3
+       and not (await evento(ev_x))["ts_reconocimiento"]
+       and not (await evento(ev_m7))["ts_reconocimiento"]
+       and not (await evento(ev_m8))["ts_reconocimiento"], str(r))
+    ck("...y las demás quedan reconocidas",
+       all([bool((await evento(e_))["ts_reconocimiento"])
+            for e_ in evs + [ev_t1, ev_t2, ev_t3]]), str(r))
+
+    # LA ÚLTIMA ORDEN MANDA: un «poner a 1» sobre un tag en mitad de un pulso
+    # anula el 0 de ese pulso.
+    ULT = "PLC_1|DB1.ultima_orden"
+    plc.escrito.clear()
+    _, ev_u1 = await disparar("Pulso primero", "PLC_1|DB1.k6", ULT)
+    _, ev_u2 = await disparar("Luego a 1", "PLC_1|DB1.k7", ULT + "|accion=poner_1")
+    await motor2.reconocer(ev_u1, usuario="ana")
+    await motor2.reconocer(ev_u2, usuario="ana")
+    await asyncio.sleep(0.3)
+    ck("un «poner a 1» en mitad de un pulso se queda a 1: el 0 del pulso no llega",
+       plc.de(ULT) == [True, True], str(plc.de(ULT)))
+
+    # Se dejan arregladas las tres que no se podían reconocer, para que el
+    # resto de la prueba empiece sin pendientes ajenas.
+    for rid_malo in (rid_x,):
+        await crud.actualizar("alarmas_def", rid_malo,
+                              {"tag_reconocimiento": None}, db_id="test")
+    for tag_malo in ("PLC_1|DB1.h11", "PLC_1|DB1.h12"):
+        for regla_ in list(motor2.reglas.values()):
+            if regla_.tag == tag_malo:
+                await crud.actualizar("alarmas_def", regla_.id,
+                                      {"tag_reconocimiento": None}, db_id="test")
+    await motor2.recargar()
+    r = await motor2.reconocer_todas(usuario_id=id_ana, usuario="ana")
+    ck("corregido el reset en la configuración, ya se pueden reconocer",
+       r.get("sin_reconocer") == 0 and r.get("reconocidas") == 3, str(r))
+    await asyncio.sleep(0.2)
 
     # ── 12 · ORDEN DE LAS PENDIENTES ──────────────────────────────
     # Lo que se vio en planta con la 1.6.2: la lista de pendientes salía con

@@ -318,9 +318,11 @@ class Settings(BaseSettings):
     alarmas_db_id: Optional[str] = Field(default=None)
     # RESET AL RECONOCER. Una regla de alarma puede llevar un «tag de reset»
     # (`alarmas_def.tag_reconocimiento`): al reconocer su alarma se escribe
-    # en él un PULSO, que es lo que desenclava la falla en el PLC. Esto es
-    # lo que dura: se escribe 1 y, pasado este tiempo, 0. Con 0 no se
-    # devuelve a 0 —lo baja el programa del PLC—.
+    # en él, que es lo que desenclava la falla en el PLC. Si la regla manda
+    # un PULSO (lo que hace si no dice otra cosa), esto es lo que dura: se
+    # escribe 1 y, pasado este tiempo, 0. Con 0 no se devuelve a 0 —lo baja
+    # el programa del PLC—. Las otras acciones (poner a 1, poner a 0,
+    # invertir) son una sola escritura y no usan este tiempo.
     alarmas_pulso_reset_ms: int = Field(
         default=1000, ge=0, le=60000,
         description="Duración del pulso de reset que se manda al reconocer "

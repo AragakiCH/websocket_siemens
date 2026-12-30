@@ -435,7 +435,8 @@ export async function fetchEstadoMotor(): Promise<EstadoMotor> {
 //
 // RECONOCER PUEDE MANDAR UN RESET AL PLC. Si la alarma tiene tag de reset
 // (Configuración de alarmas → «Reset al reconocer»), el servidor escribe ahí
-// un pulso ANTES de darla por reconocida. Si no puede —el PLC no contesta, el
+// lo que la alarma tenga elegido (pulso, poner a 1, poner a 0 o invertir)
+// ANTES de darla por reconocida. Si no puede —el PLC no contesta, el
 // tag no está habilitado, la sesión no tiene permiso de escritura—, la
 // alarma NO se reconoce y contesta con el motivo: 403 (permiso) o 409 (no se
 // pudo escribir). `motivoDeRechazo()` lo deja listo para enseñarlo.

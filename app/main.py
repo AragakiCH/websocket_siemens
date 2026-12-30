@@ -291,16 +291,31 @@ async def lifespan(app: FastAPI):
         app.state.motor_alarmas = motor_alarmas
 
         # RESET AL RECONOCER. Una regla puede llevar un tag de reset: al
-        # reconocer su alarma, el motor manda ahí un pulso. Lo manda por
-        # AQUÍ, que es `escribir_tags` con la lista blanca de siempre: la
-        # misma validación, la misma conversión de tipo y la misma auditoría
-        # que un botón del HMI. Tiene que lanzar si no escribió.
-        async def _escribir_reset(clave: str, valor: bool, usuario: str) -> None:
+        # reconocer su alarma, el motor manda ahí lo que la regla diga
+        # (pulso, poner a 1, poner a 0 o invertir, quizá solo unos bits). Lo
+        # manda por AQUÍ, que es `escribir_tags` con la lista blanca de
+        # siempre: la misma validación, la misma conversión de tipo y la
+        # misma auditoría que un botón del HMI. Tiene que lanzar si no
+        # escribió.
+        #
+        # El motor dice QUÉ hacer (`operacion`); el valor concreto se
+        # calcula aquí, con el tipo real del tag y —si hay máscara o se
+        # invierte— con lo que vale ahora mismo. Así un «1» sale como True
+        # en un Bool y como 1 en un entero (antes salía siempre como True, y
+        # un entero lo rechazaba).
+        async def _escribir_reset(clave: str, operacion, usuario: str) -> None:
             plc_id, _, tag = clave.partition("|")
-            peticion = [{"plc_id": plc_id, "tag": tag, "valor": valor}]
+            detalle_op = {"accion": operacion.accion}
+            if operacion.mascara is not None:
+                detalle_op["mascara"] = hex(operacion.mascara)
+            peticion = [{"plc_id": plc_id, "tag": tag, "reset": detalle_op}]
             try:
+                valor = await plc_manager.valor_para_reset(
+                    plc_id, tag, operacion)
+                peticion[0]["valor"] = valor
                 resultado = await plc_manager.escribir_tags(
-                    peticion, usuario=usuario, permitidos=escritura_store)
+                    [{"plc_id": plc_id, "tag": tag, "valor": valor}],
+                    usuario=usuario, permitidos=escritura_store)
             except Exception as exc:  # noqa: BLE001
                 auditoria.registrar(
                     "plc.escritura.denegada", usuario=usuario,
@@ -316,6 +331,7 @@ async def lifespan(app: FastAPI):
                 resultado="ok" if ok else "error",
                 detalle={"resultados": resultado.get("resultados"),
                          "fallo_en": resultado.get("fallo_en"),
+                         "reset": detalle_op,
                          "via": "reconocer alarma"})
             if not ok:
                 raise RuntimeError(

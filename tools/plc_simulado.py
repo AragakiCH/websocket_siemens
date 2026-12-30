@@ -48,6 +48,7 @@ Puerto de control (el de OPC UA + 1; una orden por línea, responde JSON):
               una señal que parpadea más rápido de lo que se muestrea
     pon <node id> <valor>   escribe ese valor, como haría el programa del
               PLC (un bit de falla que se enciende, por ejemplo)
+    lee <node id>           devuelve lo que vale ahora ese nodo en el PLC.
     nuevo <DB.struct.variable>   crea esa variable con el servidor en marcha
               (y el DB y los structs que falten), como al cargar en el PLC un
               programa con un bloque nuevo sin que se caiga la sesión
@@ -659,6 +660,16 @@ async def _control(reader, writer) -> None:
                     await CFG.server.write_attribute_value(
                         nid, ua.DataValue(ua.Variant(_a_valor(valor_txt, vt), vt)))
                     respuesta = {"ok": True}
+                except Exception as exc:  # noqa: BLE001
+                    respuesta = {"ok": False, "error": str(exc)}
+            elif orden.startswith("lee "):
+                # `lee <node id>`: lo que vale AHORA en el PLC, visto desde
+                # el propio PLC y no desde quien escribió.
+                try:
+                    nid = ua.NodeId.from_string(orden[4:].strip())
+                    dv = await CFG.server.get_node(nid).read_data_value()
+                    respuesta = {"ok": True, "valor": dv.Value.Value,
+                                 "tipo": dv.Value.VariantType.name}
                 except Exception as exc:  # noqa: BLE001
                     respuesta = {"ok": False, "error": str(exc)}
             else:

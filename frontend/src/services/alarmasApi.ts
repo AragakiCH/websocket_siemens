@@ -29,9 +29,16 @@
 //   un Bool solo admite bit activo / inactivo, un decimal solo comparaciones.
 //
 //   Y el RESET: `Reset al reconocer → tag_reconocimiento` (el «HMI
-//   acknowledgment tag» de TIA). Si la alarma lo tiene, reconocerla manda un
-//   pulso a ese tag: es lo que desenclava la falla en la máquina. Vacío =
+//   acknowledgment tag» de TIA). Si la alarma lo tiene, reconocerla escribe
+//   en ese tag: es lo que desenclava la falla en la máquina. Vacío =
 //   reconocer es solo darse por enterado, como siempre.
+//
+//   QUÉ se escribe lo elige cada alarma (desde la 1.7.0): un pulso —lo de
+//   siempre—, poner a 1, poner a 0 o invertir; y si el tag es un entero, una
+//   máscara con los bits que se tocan. Las tres cosas (tag, acción, máscara)
+//   viajan JUNTAS en esa misma columna, como sufijo del tag: ver
+//   `resetAlarma.ts`. Aquí la vista las ve por separado (`resetTag`,
+//   `resetAccion`, `resetMascara`) y `patchAlarmaADb` las vuelve a juntar.
 //
 //   Lo que sigue sin tener dónde editarse (`bit_reconocimiento`, `area`) se
 //   crea en NULL a propósito: una columna vacía se ve vacía, mientras que un
@@ -52,6 +59,11 @@ import { crearCrud, listarCrud, type FilaCrud } from './crudApi';
 import { fetchAuth, getBasePreferida } from './authApi';
 import { mapOpcType } from './plcAdapter';
 import { API_BASE, apiPost } from '../components/flows/api';
+import {
+  componerReset,
+  separarReset,
+  type AccionReset,
+} from './resetAlarma';
 
 /**
  * Las cinco clases de TIA, de más a menos grave.
@@ -217,13 +229,23 @@ export interface Alarm {
   /**
    * TAG DE RESET (`<plc>|<tag>`), o `''` si no tiene.
    *
-   * Al RECONOCER esta alarma el servidor escribe un pulso en él —1 y, un
-   * segundo después, 0—: lo que hace un pulsador de reset, y lo que
-   * desenclava la falla en el PLC. Tiene que ser un Bool (o un entero: ahí
-   * el pulso es 1 y luego 0) y estar habilitado para escritura; si el reset
-   * no se puede mandar, la alarma no se reconoce. Ver `alarm_engine.py`.
+   * Al RECONOCER esta alarma el servidor escribe en él lo que diga
+   * `resetAccion`: es lo que desenclava la falla en el PLC. Tiene que ser un
+   * Bool o un entero y estar habilitado para escritura; si el reset no se
+   * puede mandar, la alarma no se reconoce. Ver `alarm_engine.py`.
    */
   resetTag: string;
+  /**
+   * QUÉ se escribe en el tag de reset: `pulso` (1 y, un segundo después, 0:
+   * lo que hace un pulsador, y lo que hace una alarma que no dice nada),
+   * `poner_1`, `poner_0` o `invertir`.
+   */
+  resetAccion: AccionReset;
+  /**
+   * MÁSCARA de bits (`0x00E9`), solo para un tag de reset ENTERO: la acción
+   * toca esos bits y deja los demás como estén. `''` = el tag entero.
+   */
+  resetMascara: string;
   /**
    * LA PAPELERA. `null` = la alarma está en uso. Con fecha = alguien la
    * eliminó ese día: baja a la tabla de eliminadas, el motor deja de
@@ -270,6 +292,7 @@ function num(v: any): number | null {
 // ─── De la base a la vista ───────────────────────────────────────
 
 export function aAlarma(f: FilaCrud): Alarm {
+  const reset = separarReset(txt(f.tag_reconocimiento));
   return {
     id: Number(f.id),
     name: txt(f.nombre),
@@ -283,7 +306,9 @@ export function aAlarma(f: FilaCrud): Alarm {
     // La columna es NOT NULL DEFAULT 1, pero una base vieja sin migrar podría
     // no traerla: se asume que vigila, que es lo que espera quien la creó.
     activo: f.activo === undefined || f.activo === null ? true : Boolean(Number(f.activo)),
-    resetTag: txt(f.tag_reconocimiento).trim(),
+    resetTag: reset.tag,
+    resetAccion: reset.accion,
+    resetMascara: reset.mascara,
     // Una base de antes de la papelera no trae la columna: ninguna alarma
     // suya está eliminada, que es justo lo que da `null`.
     eliminadoEn: txt(f.eliminado_en) || null,
@@ -313,15 +338,44 @@ export function patchAlarmaADb(p: Partial<Alarm>): FilaCrud {
   if (p.limite !== undefined) d.valor_limite = p.limite;
   if (p.bandaMuerta !== undefined) d.banda_muerta = p.bandaMuerta;
   if (p.activo !== undefined) d.activo = p.activo ? 1 : 0;
+  // EL RESET SON TRES COSAS EN UNA COLUMNA (tag, acción y máscara): no se
+  // puede mandar una sola, porque la columna se escribe entera. Quien cambie
+  // cualquiera de las tres tiene que pasar las tres —`parcheDeReset()` lo
+  // hace—; si falta alguna aquí, se toma como «pulso» y «sin máscara».
   // Vacío viaja como `null`, igual que el Trigger tag: «sin reset».
-  if (p.resetTag !== undefined) d.tag_reconocimiento = p.resetTag.trim() || null;
+  if (
+    p.resetTag !== undefined ||
+    p.resetAccion !== undefined ||
+    p.resetMascara !== undefined
+  ) {
+    d.tag_reconocimiento =
+      componerReset(p.resetTag ?? '', p.resetAccion ?? 'pulso', p.resetMascara ?? '') || null;
+  }
   return d;
+}
+
+/**
+ * El cambio del reset de una alarma, SIEMPRE con sus tres partes.
+ *
+ * Sin tag no queda nada que guardar: la acción vuelve a «pulso» y la máscara
+ * se vacía, para que al poner otro tag más tarde no reaparezca una máscara
+ * de la que ya nadie se acuerda.
+ */
+export function parcheDeReset(
+  tag: string,
+  accion: AccionReset,
+  mascara: string
+): Pick<Alarm, 'resetTag' | 'resetAccion' | 'resetMascara'> {
+  const t = tag.trim();
+  return t
+    ? { resetTag: t, resetAccion: accion, resetMascara: mascara }
+    : { resetTag: '', resetAccion: 'pulso', resetMascara: '' };
 }
 
 /**
  * ¿Ese tipo de tag sirve como tag de reset?
  *
- * Un Bool (se escribe `true` y luego `false`) o un entero (1 y luego 0). Un
+ * Un Bool o un entero (ahí además se puede elegir qué bits se tocan). Un
  * decimal o un texto no son un pulsador. Cuando el tipo no se sabe (el PLC
  * está apagado, el tag se tecleó) no se descarta: lo dirá el servidor al
  * reconocer.
@@ -366,8 +420,9 @@ export function nuevaAlarmaDb(
     // --- el reset al reconocer: vacío hasta que alguien lo elija ---
     tag_reconocimiento: null,
     // --- lo que sigue sin tener dónde editarse ---
-    // `bit_reconocimiento` no se usa (el reset es un tag entero, no un bit
-    // de una palabra). `area` espera a que haya agrupación por zonas.
+    // `bit_reconocimiento` no se usa (los bits del reset van como máscara
+    // dentro de `tag_reconocimiento`). `area` espera a que haya agrupación
+    // por zonas.
     bit_reconocimiento: null,
     area: null,
   };
@@ -602,6 +657,8 @@ export function leerAlarmasLocales(): Alarm[] {
         bandaMuerta: 0,
         activo: true,
         resetTag: '',
+        resetAccion: 'pulso' as AccionReset,
+        resetMascara: '',
         eliminadoEn: null,
       }));
   } catch {

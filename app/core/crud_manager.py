@@ -1134,17 +1134,20 @@ class CrudManager:
                 raise ErrorCrud(
                     f"bit_disparo debe estar entre 0 y 63 (llegó {bit}): es "
                     f"la posición del bit que se vigila dentro del tag.")
-            # El tag de RESET: donde se escribe el pulso al reconocer. Vacío
-            # vale (reconocer no escribe nada); si trae algo, tiene que ser
-            # una variable `<plc>|<tag>`, como el Trigger tag.
+            # El tag de RESET: donde se escribe al reconocer. Vacío vale
+            # (reconocer no escribe nada); si trae algo, tiene que ser una
+            # variable `<plc>|<tag>`, como el Trigger tag, y puede llevar
+            # detrás la acción y la máscara de bits:
+            # `<plc>|<tag>|accion=poner_0|mascara=0x0005` (ver
+            # `reset_alarma.py`). Se valida aquí para que una acción mal
+            # escrita no llegue a guardarse.
             reset = valores.get("tag_reconocimiento")
             if reset is not None and str(reset).strip():
-                plc, sep, tag = str(reset).strip().partition("|")
-                if not (sep and plc and tag):
-                    raise ErrorCrud(
-                        "tag_reconocimiento debe ser una variable con la "
-                        "forma `<plc>|<tag>` (o ir vacío para que reconocer "
-                        "no escriba nada).")
+                from app.core.reset_alarma import ErrorDeReset, separar
+                try:
+                    separar(reset)
+                except ErrorDeReset as exc:
+                    raise ErrorCrud(f"tag_reconocimiento: {exc}") from exc
 
         if recurso == "alarmas":
             sev = valores.get("severidad")

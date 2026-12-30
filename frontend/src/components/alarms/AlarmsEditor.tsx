@@ -39,16 +39,20 @@
 //     Trigger tag  variable que la dispara            -> tag
 //     Condición    cómo se evalúa                     -> comparador + bit/límite
 //     Banda        histéresis de las analógicas       -> banda_muerta
-//     Reset        tag que recibe un pulso al         -> tag_reconocimiento
-//                  RECONOCER la alarma
+//     Reset        tag en el que se escribe al        -> tag_reconocimiento
+//                  RECONOCER la alarma, qué se           (tag + acción +
+//                  escribe y sobre qué bits               máscara, juntos)
 //     On           silenciarla sin eliminarla         -> activo
 //
 // EL RESET AL RECONOCER
 //
 //   En planta, reconocer una alarma no es solo darse por enterado: la falla
 //   deja la máquina enclavada y hay que mandarle el reset. Si la alarma tiene
-//   un tag en esta columna, al reconocerla el servidor escribe ahí un pulso
-//   (1 y, un segundo después, 0). Suele ser el MISMO tag para todas las
+//   un tag en esta columna, al reconocerla el servidor escribe ahí. QUÉ
+//   escribe se elige debajo del tag: un pulso (1 y, un segundo después, 0:
+//   lo de siempre), poner a 1, poner a 0 o invertir. Y si el tag es un
+//   ENTERO, al lado va la casilla «Bits»: la acción toca solo esos bits y
+//   deja los demás como estén. Suele ser el MISMO tag para todas las
 //   alarmas de una línea, así que hay un «en bloque» en la cabecera: se
 //   filtra con el buscador y se pone de una vez en todas las que quedan.
 //   El tag se habilita solo para escritura al elegirlo (es la misma lista
@@ -126,6 +130,7 @@ import {
   leerAlarmasLocales,
   nuevaAlarmaDb,
   olvidarAlarmasLocales,
+  parcheDeReset,
   patchAlarmaADb,
   recargarMotor,
   restaurarAlarma,
@@ -142,6 +147,12 @@ import {
 // `plc|tag`, el filtrado por PLC y el "último valor recibido" ya están
 // resueltos ahí, y dos copias se separarían a la primera corrección.
 import { SelectorTagPlc } from '../recipes/SelectorTagPlc';
+import { CasillaMascara } from './CasillaMascara';
+import {
+  ACCIONES_RESET,
+  anchoDeEntero,
+  type AccionReset,
+} from '../../services/resetAlarma';
 import { apiGet, cargarTags, claveTag, type TagRemoto } from '../flows/api';
 import {
   EVENTO_PERMITIDOS,
@@ -563,6 +574,20 @@ export function AlarmsEditor() {
     (tag: string): TipoTag => tipoPorTag.get(tag.trim()) ?? 'otro',
     [tipoPorTag]
   );
+  // Y cuántos BITS tiene cada entero (0 = no se sabe), para avisar al
+  // momento de una máscara de reset que no cabe en su tag.
+  const bitsPorTag = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const t of tagsPlc) {
+      const bits = anchoDeEntero(t.type);
+      if (bits) m.set(claveTag(t), bits);
+    }
+    return m;
+  }, [tagsPlc]);
+  const bitsDe = useCallback(
+    (tag: string): number => bitsPorTag.get(tag.trim()) ?? 0,
+    [bitsPorTag]
+  );
 
   // ── Alta ──────────────────────────────────────────────────────
   const agregar = useCallback(() => {
@@ -738,13 +763,36 @@ export function AlarmsEditor() {
    * estaba: es el segundo paso que nadie se acuerda de dar, y sin él el
    * reset se rechaza al reconocer. Mientras se teclea no: el texto a medias
    * no es todavía ningún tag.
+   *
+   * La ACCIÓN se conserva (quien cambia el tag casi siempre quiere lo mismo
+   * en otro sitio). La MÁSCARA solo si el tag nuevo puede llevarla: en un
+   * Bool no hay bits que elegir, y dejarla puesta haría que el servidor
+   * rechazara el reset.
    */
   const elegirReset = useCallback(
     (a: Alarm, tag: string, deLaLista: boolean) => {
-      editar(a.id, { resetTag: tag });
+      const tipo = tipoDe(tag);
+      const mascara = tipo === 'entero' || tipo === 'otro' ? a.resetMascara : '';
+      editar(a.id, parcheDeReset(tag, a.resetAccion, mascara));
       if (deLaLista && faltaHabilitar(tag)) void habilitarReset(tag);
     },
-    [editar, faltaHabilitar, habilitarReset]
+    [editar, tipoDe, faltaHabilitar, habilitarReset]
+  );
+
+  /** Cambiar QUÉ se escribe en el tag de reset (pulso, 1, 0 o invertir). */
+  const elegirAccionReset = useCallback(
+    (a: Alarm, accion: AccionReset) => {
+      editar(a.id, parcheDeReset(a.resetTag, accion, a.resetMascara));
+    },
+    [editar]
+  );
+
+  /** Cambiar los bits que toca el reset (`''` = el tag entero). */
+  const elegirMascaraReset = useCallback(
+    (a: Alarm, mascara: string) => {
+      editar(a.id, parcheDeReset(a.resetTag, a.resetAccion, mascara));
+    },
+    [editar]
   );
 
   // ── El reset, en bloque ───────────────────────────────────────
@@ -754,6 +802,8 @@ export function AlarmsEditor() {
   // se aplica de una vez a todas las que quedan a la vista.
   const [bloqueAbierto, setBloqueAbierto] = useState(false);
   const [resetBloque, setResetBloque] = useState('');
+  const [accionBloque, setAccionBloque] = useState<AccionReset>('pulso');
+  const [mascaraBloque, setMascaraBloque] = useState('');
 
   // ── Eliminar: a la papelera ───────────────────────────────────
   //
@@ -872,8 +922,8 @@ export function AlarmsEditor() {
               bandaMuerta: orig.bandaMuerta,
               activo: orig.activo,
               // Y el reset: la alarma de al lado casi siempre es de la misma
-              // máquina y se desenclava con el mismo pulso.
-              resetTag: orig.resetTag,
+              // máquina y se desenclava con el mismo reset.
+              ...parcheDeReset(orig.resetTag, orig.resetAccion, orig.resetMascara),
             }),
           },
           dbRef.current
@@ -935,18 +985,28 @@ export function AlarmsEditor() {
     );
   }, [enUso, filtro]);
 
-  /** Pone (o quita, con `''`) el tag de reset en TODAS las alarmas a la vista. */
+  /**
+   * Pone (o quita, con `''`) el reset en TODAS las alarmas a la vista: el
+   * tag, y con él la acción y la máscara elegidas en la barra.
+   */
   const aplicarResetEnBloque = useCallback(
-    (tag: string) => {
-      const t = tag.trim();
-      const cambian = visibles.filter((a) => a.resetTag !== t);
+    (tag: string, accion: AccionReset = 'pulso', mascara: string = '') => {
+      const nuevo = parcheDeReset(tag, accion, mascara);
+      const cambian = visibles.filter(
+        (a) =>
+          a.resetTag !== nuevo.resetTag ||
+          a.resetAccion !== nuevo.resetAccion ||
+          a.resetMascara !== nuevo.resetMascara
+      );
       if (cambian.length === 0) return;
       const ids = new Set(cambian.map((a) => a.id));
       setAlarmas((prev) =>
-        prev.map((a) => (ids.has(a.id) ? { ...a, resetTag: t } : a))
+        prev.map((a) => (ids.has(a.id) ? { ...a, ...nuevo } : a))
       );
-      for (const a of cambian) programar(a.id, patchAlarmaADb({ resetTag: t }));
-      if (t && faltaHabilitar(t)) void habilitarReset(t);
+      for (const a of cambian) programar(a.id, patchAlarmaADb(nuevo));
+      if (nuevo.resetTag && faltaHabilitar(nuevo.resetTag)) {
+        void habilitarReset(nuevo.resetTag);
+      }
     },
     [visibles, programar, faltaHabilitar, habilitarReset]
   );
@@ -1243,14 +1303,43 @@ export function AlarmsEditor() {
               sinPlcs={!hayPlcs}
               placeholder="Elige el tag de reset…"
               etiqueta="Tag de reset para aplicar en bloque"
-              onElegir={(tag) => setResetBloque(tag)}
+              onElegir={(tag) => {
+                setResetBloque(tag);
+                // Un Bool no lleva máscara: se vacía al elegirlo.
+                const tipo = tipoDe(tag);
+                if (tipo !== 'entero' && tipo !== 'otro') setMascaraBloque('');
+              }}
             />
           </div>
+          <select
+            value={accionBloque}
+            onChange={(e) => setAccionBloque(e.target.value as AccionReset)}
+            aria-label="Qué se escribe en el tag de reset, en bloque"
+            title={ACCIONES_RESET.find((x) => x.id === accionBloque)?.ayuda}
+            className="cursor-pointer rounded-md border border-slate-200 bg-white py-1 pl-2 pr-1 text-xs text-navy outline-none transition focus:border-siemens focus:ring-2 focus:ring-siemens/20 dark:border-navy-slate dark:bg-navy dark:text-slate-100"
+          >
+            {ACCIONES_RESET.map((x) => (
+              <option key={x.id} value={x.id}>
+                {x.etiqueta}
+              </option>
+            ))}
+          </select>
+          {(tipoDe(resetBloque) === 'entero' ||
+            (tipoDe(resetBloque) === 'otro' && resetBloque.trim() !== '')) && (
+            <CasillaMascara
+              mascara={mascaraBloque}
+              bits={bitsDe(resetBloque)}
+              etiqueta="Bits del reset, en bloque"
+              onCambiar={setMascaraBloque}
+              className="w-[120px]"
+              conFondo
+            />
+          )}
           <button
             type="button"
-            onClick={() => aplicarResetEnBloque(resetBloque)}
+            onClick={() => aplicarResetEnBloque(resetBloque, accionBloque, mascaraBloque)}
             disabled={!resetBloque.trim() || visibles.length === 0}
-            title="Pone este tag de reset en todas las alarmas de la lista. Se guarda solo, como cualquier otro cambio."
+            title="Pone este reset (el tag, lo que se escribe y los bits) en todas las alarmas de la lista. Se guarda solo, como cualquier otro cambio."
             className="rounded-lg bg-siemens px-2.5 py-1 font-semibold text-white transition hover:bg-siemens-600 disabled:cursor-not-allowed disabled:opacity-50"
           >
             Poner en las {visibles.length}
@@ -1316,19 +1405,19 @@ export function AlarmsEditor() {
                           Banda
                         </span>
                       </Th>
-                      {/* El RESET: el tag que recibe un pulso cuando alguien
+                      {/* El RESET: el tag en el que se escribe cuando alguien
                           reconoce la alarma. Con su «en bloque», porque lo
                           normal es el mismo tag para decenas de alarmas. */}
-                      <Th className="w-[230px]">
+                      <Th className="w-[250px]">
                         <span className="flex items-center justify-between gap-2">
-                          <span title="Al RECONOCER la alarma, el servidor escribe un pulso en este tag (1 y, un segundo después, 0): es el reset que desenclava la falla en la máquina. Vacío = reconocer no escribe nada.">
+                          <span title="Al RECONOCER la alarma, el servidor escribe en este tag: es el reset que desenclava la falla en la máquina. Debajo del tag se elige QUÉ escribe: Pulso (1 y, un segundo después, 0), Poner a 1, Poner a 0 o Invertir. Si el tag es un entero, en «Bits» se dice qué bits toca; los demás se quedan como estén. Vacío = reconocer no escribe nada.">
                             Reset al reconocer
                           </span>
                           <button
                             type="button"
                             onClick={() => setBloqueAbierto((v) => !v)}
                             aria-expanded={bloqueAbierto}
-                            title="Poner el mismo tag de reset en todas las alarmas de la lista (las que deja ver el buscador)"
+                            title="Poner el mismo reset en todas las alarmas de la lista (las que deja ver el buscador)"
                             className={`flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold normal-case tracking-normal outline-none transition focus-visible:ring-2 focus-visible:ring-siemens/40 ${
                               bloqueAbierto
                                 ? 'bg-siemens text-white'
@@ -1609,10 +1698,12 @@ export function AlarmsEditor() {
                               />
                             </td>
 
-                            {/* Reset al reconocer — el tag que recibe el
-                                pulso. Marcado en ámbar si le falta estar
+                            {/* Reset al reconocer — el tag en el que se
+                                escribe. Marcado en ámbar si le falta estar
                                 habilitado para escritura: así configurado,
-                                el servidor rechazaría el reconocimiento. */}
+                                el servidor rechazaría el reconocimiento.
+                                Debajo, solo si hay tag: QUÉ se escribe y,
+                                en un entero, sobre qué bits. */}
                             <td className="px-1 py-1">
                               <div className="flex items-center gap-1">
                                 <div className="min-w-0 flex-1">
@@ -1640,6 +1731,48 @@ export function AlarmsEditor() {
                                   </button>
                                 )}
                               </div>
+                              {a.resetTag.trim() !== '' &&
+                                (() => {
+                                  const tipoReset = tipoDe(a.resetTag);
+                                  const llevaBits =
+                                    tipoReset === 'entero' || tipoReset === 'otro';
+                                  return (
+                                    <div className="mt-0.5 flex items-start gap-1 pl-1">
+                                      <select
+                                        value={a.resetAccion}
+                                        onChange={(e) =>
+                                          elegirAccionReset(a, e.target.value as AccionReset)
+                                        }
+                                        aria-label={`Qué se escribe en el tag de reset de la alarma ${a.id}`}
+                                        title={
+                                          ACCIONES_RESET.find((x) => x.id === a.resetAccion)
+                                            ?.ayuda
+                                        }
+                                        className="w-[96px] shrink-0 cursor-pointer rounded-md border border-slate-200 bg-transparent py-1 pl-1 pr-0 text-[11px] text-navy outline-none transition hover:bg-white focus:border-siemens focus:bg-white focus:ring-2 focus:ring-siemens/20 dark:border-navy-slate dark:text-slate-100 dark:hover:bg-navy dark:focus:bg-navy"
+                                      >
+                                        {ACCIONES_RESET.map((x) => (
+                                          <option key={x.id} value={x.id}>
+                                            {x.etiqueta}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      {(llevaBits || a.resetMascara !== '') && (
+                                        <CasillaMascara
+                                          mascara={a.resetMascara}
+                                          bits={bitsDe(a.resetTag)}
+                                          aviso={
+                                            !llevaBits && a.resetMascara !== ''
+                                              ? 'Este tag no es un entero: borra los bits, o el reset se rechazará.'
+                                              : ''
+                                          }
+                                          etiqueta={`Bits del reset de la alarma ${a.id}`}
+                                          onCambiar={(m) => elegirMascaraReset(a, m)}
+                                          className="flex-1"
+                                        />
+                                      )}
+                                    </div>
+                                  );
+                                })()}
                             </td>
 
                             {/* Activo — silenciar sin borrar */}

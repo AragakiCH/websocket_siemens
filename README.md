@@ -245,8 +245,9 @@ todas —primero las de alarmas e histórico, después lo que cada puesto tiene
 en pantalla—, cómo verlo y cómo probarlo sin PLC: [`docs/PLC_GRANDE.md`](docs/PLC_GRANDE.md).
 
 **Alarmas:** cómo se configuran, la ventana de alarmas del runtime y el
-*reset al reconocer* (reconocer una alarma manda un pulso a un tag del PLC
-para desenclavar la falla): [`docs/ALARMAS.md`](docs/ALARMAS.md).
+*reset al reconocer* (reconocer una alarma escribe en un tag del PLC para
+desenclavar la falla: un pulso, poner a 1, poner a 0 o invertir, y en un
+entero solo los bits que se marquen): [`docs/ALARMAS.md`](docs/ALARMAS.md).
 
 **Permisos en el runtime:** qué puede hacer cada cuenta al operar las
 pantallas —crear o cargar recetas, escribir en un campo, abrir un faceplate,
