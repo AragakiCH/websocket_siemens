@@ -29,6 +29,11 @@
 //      pantalla, la fila rechazada vuelve a lo guardado y los cambios de las
 //      DEMÁS filas de la misma tanda sí se guardan.
 //   E. «En bloque»: con un tag a medias no deja aplicarlo a todas.
+//   F. Las dos elecciones «por defecto» de la barra de Alarmas (también de
+//      la 1.7.1): la condición con la que nace una alarma nueva y lo que se
+//      escribe en un reset recién puesto. Elegirlas no cambia ninguna alarma
+//      que ya exista ni ningún reset ya puesto, y se recuerdan al volver a
+//      abrir la pantalla.
 //
 // Lo que se IMITA: la lista de variables del PLC (`/tags`) y la de tags
 // habilitados para escritura. No hay PLC: lo que se prueba es la casilla y
@@ -345,6 +350,34 @@ const FORMULARIO = `(() => {
 const SEL_RESET = (id) => `input[aria-label="Tag de reset de la alarma ${id}"]`;
 const SEL_NOMBRE = (id) => `input[aria-label="Nombre de la alarma ${id}"]`;
 const SEL_ACCION = (id) => `select[aria-label="Qué se escribe en el tag de reset de la alarma ${id}"]`;
+const SEL_CONDICION = (id) => `select[aria-label="Cómo se evalúa la alarma ${id}"]`;
+const SEL_DEF_CONDICION = 'select[aria-label="Condición por defecto de una alarma nueva"]';
+const SEL_DEF_RESET = 'select[aria-label="Acción por defecto del reset al reconocer"]';
+const SEL_ACCION_BLOQUE = 'select[aria-label="Qué se escribe en el tag de reset, en bloque"]';
+
+/** Lo elegido en un desplegable, y lo que ofrece. */
+const DESPLEGABLE = (selector) => `(() => {
+  const s = document.querySelector(${j(selector)});
+  return s ? { valor: s.value, opciones: [...s.options].map((o) => o.value) } : null;
+})()`;
+
+/**
+ * Elegir en un desplegable. No se puede con el ratón (la lista de un
+ * <select> la pinta el sistema, fuera de la página): se le pone el valor y
+ * se avisa con el mismo `change` que da el navegador al elegir.
+ */
+const ELEGIR = (selector, valor) => `(() => {
+  const s = document.querySelector(${j(selector)});
+  if (!s) return false;
+  Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, ${j(valor)});
+  s.dispatchEvent(new Event('change', { bubbles: true }));
+  return true;
+})()`;
+
+/** Los ids de las alarmas que hay en la tabla, en su orden. */
+const IDS_EN_TABLA = `[...document.querySelectorAll(
+  'tbody input[aria-label^="Tag de reset de la alarma"]')]
+  .map((e) => Number(e.getAttribute('aria-label').split(' ').pop()))`;
 
 /** Cómo está la casilla del tag de reset de esa alarma. */
 const CASILLA = (id) => `(() => {
@@ -754,6 +787,186 @@ async function pruebas() {
       await p.ev(`(() => { const b = ${PONER}; return !!b && !b.disabled; })()`));
     await dormir(1000);
     ck('E: y escribir ahí no manda nada', parches(n0).length === 0, j(parches(n0)));
+  }
+
+  // ── F. Lo que nace «por defecto» ───────────────────────────────────
+  titulo('F · Las dos elecciones «por defecto» de la barra de Alarmas');
+  await p.clic('button[aria-label="Cerrar el reset en bloque"]');
+  await dormir(300);
+  /** Las altas de alarma pedidas desde la petición número `desde`. */
+  const altas = (desde = 0) => p.peticiones.slice(desde)
+    .filter((q) => q.metodo === 'POST' && new URL(q.url).pathname === '/crud/alarmas_def')
+    .map((q) => {
+      let cuerpo = null;
+      try { cuerpo = JSON.parse(q.cuerpo); } catch { cuerpo = q.cuerpo; }
+      return { cuerpo, estado: q.estado };
+    });
+  const AGREGAR = `[...document.querySelectorAll('button')]
+    .find((b) => b.textContent.trim() === 'Agregar alarma')`;
+  /** Pulsa «Agregar alarma» y devuelve el id de la que aparece (o null). */
+  const agregar = async (desde) => {
+    const antes = await p.ev(IDS_EN_TABLA);
+    await p.clicEn(AGREGAR);
+    await esperar(() => {
+      const l = altas(desde);
+      return l.length >= 1 && l.every((x) => x.estado !== null);
+    }, 8);
+    const nuevas = await esperar(async () => {
+      const ahora = await p.ev(IDS_EN_TABLA);
+      const n = ahora.filter((x) => !antes.includes(x));
+      return n.length ? n : null;
+    }, 8);
+    await dormir(900);                   // que termine de bajar hasta la fila
+    return nuevas && nuevas.length === 1 ? nuevas[0] : null;
+  };
+
+  let defC = await p.mira(DESPLEGABLE(SEL_DEF_CONDICION));
+  let defR = await p.mira(DESPLEGABLE(SEL_DEF_RESET));
+  if (ck('F: la barra tiene «Condición por defecto» y «Reset por defecto», con todas sus opciones',
+    !!defC && !!defR
+      && j(defC.opciones) === j(['bit', '!bit', '>', '>=', '<', '<=', '==', '!='])
+      && j(defR.opciones) === j(['pulso', 'poner_1', 'poner_0', 'invertir']),
+    `${j(defC)} · ${j(defR)}`)) {
+    ck('F: de fábrica están en «Bit activo» y «Pulso»',
+      defC.valor === 'bit' && defR.valor === 'pulso', `${defC.valor} · ${defR.valor}`);
+
+    // De fábrica, una alarma nueva nace como siempre.
+    n0 = p.peticiones.length;
+    const N1 = await agregar(n0);
+    ck('F: de fábrica, «Agregar alarma» crea una alarma en «Bit activo»',
+      N1 !== null && altas(n0).length === 1 && altas(n0)[0].estado === 200
+        && altas(n0)[0].cuerpo.comparador === 'bit'
+        && ((await fila(N1)) || {}).comparador === 'bit',
+      `${N1} · ${j(altas(n0))}`);
+
+    // Se eligen las dos.
+    n0 = p.peticiones.length;
+    const antesA = await fila(A);
+    const antesN1 = await fila(N1);
+    await p.ev(ELEGIR(SEL_DEF_CONDICION, '!bit'));
+    await p.ev(ELEGIR(SEL_DEF_RESET, 'poner_0'));
+    await dormir(1300);
+    defC = await p.ev(DESPLEGABLE(SEL_DEF_CONDICION));
+    defR = await p.ev(DESPLEGABLE(SEL_DEF_RESET));
+    ck('F: se eligen «Bit inactivo» y «Poner a 0», y la barra los enseña',
+      defC.valor === '!bit' && defR.valor === 'poner_0', `${defC.valor} · ${defR.valor}`);
+    ck('F: elegirlas no manda nada al servidor',
+      parches(n0).length === 0 && altas(n0).length === 0,
+      `${j(parches(n0))} · ${j(altas(n0))}`);
+    ck('F: las alarmas que ya existían siguen con su condición y su reset',
+      j(await fila(A)) === j(antesA) && j(await fila(N1)) === j(antesN1)
+        && antesA.comparador === 'bit'
+        && antesA.tag_reconocimiento === `${PLC}|MOTORL34.RESET_FALLAS`
+        && (await p.ev(DESPLEGABLE(SEL_CONDICION(A)))).valor === 'bit'
+        && (await p.ev(CASILLA(A))).accion === 'pulso',
+      `${j((await fila(A)) || {}).slice(0, 200)}`);
+
+    // Una alarma nueva nace con la condición elegida.
+    n0 = p.peticiones.length;
+    const N2 = await agregar(n0);
+    const condN2 = N2 === null ? null : await p.mira(DESPLEGABLE(SEL_CONDICION(N2)));
+    ck('F: ahora «Agregar alarma» crea la alarma en «Bit inactivo»',
+      N2 !== null && altas(n0).length === 1 && altas(n0)[0].estado === 200
+        && altas(n0)[0].cuerpo.comparador === '!bit'
+        && ((await fila(N2)) || {}).comparador === '!bit'
+        && !!condN2 && condN2.valor === '!bit',
+      `${N2} · ${j(altas(n0))} · ${j(condN2)}`);
+
+    // Y el reset que se le pone nace con la acción elegida: eligiéndolo de
+    // la lista…
+    n0 = p.peticiones.length;
+    ck('F: clic en la casilla del reset de la alarma nueva',
+      N2 !== null && await entrarEnCasilla(p, SEL_RESET(N2)));
+    await p.teclear(`${PLC}|DB_Alarmas.Reset_L1`);
+    await p.enter();
+    hechos = await esperarParches(n0, 1);
+    await dormir(900);
+    cas = N2 === null ? null : await p.ev(CASILLA(N2));
+    ck('F: al ponerle tag de reset (de la lista), nace con «Poner a 0»',
+      !!hechos && parches(n0).length === 1 && hechos[0].estado === 200
+        && hechos[0].cuerpo.tag_reconocimiento === `${PLC}|DB_Alarmas.Reset_L1|accion=poner_0`
+        && (await resetDe(N2)) === `${PLC}|DB_Alarmas.Reset_L1|accion=poner_0`
+        && !!cas && cas.accion === 'poner_0' && cas.valor === `${PLC}|DB_Alarmas.Reset_L1`,
+      `${j(parches(n0))} · ${j(cas)}`);
+    // … y escribiéndolo a mano, en una alarma de las de antes que no tenía.
+    const G = ids[6];
+    n0 = p.peticiones.length;
+    ck('F: clic en la casilla de una alarma de antes que no tenía reset',
+      await entrarEnCasilla(p, SEL_RESET(G)));
+    await p.teclear(`${PLC}|MOTORL35.RESET_FALLAS`);
+    await p.enter();
+    hechos = await esperarParches(n0, 1);
+    await dormir(900);
+    ck('F: escrito a mano donde no había reset, también nace con «Poner a 0»',
+      !!hechos && parches(n0).length === 1 && hechos[0].estado === 200
+        && hechos[0].cuerpo.tag_reconocimiento === `${PLC}|MOTORL35.RESET_FALLAS|accion=poner_0`
+        && (await p.ev(CASILLA(G))).accion === 'poner_0',
+      j(parches(n0)));
+
+    // Un reset que YA estaba no cambia de acción por cambiarle el tag.
+    n0 = p.peticiones.length;
+    ck(`F: clic en la casilla de la alarma ${C}, que ya tenía reset con «Pulso»`,
+      await entrarEnCasilla(p, SEL_RESET(C)));
+    await p.teclear(`${PLC}|DB_Alarmas.Reset_L1`);
+    await p.enter();
+    hechos = await esperarParches(n0, 1);
+    await dormir(900);
+    ck('F: al cambiarle el tag, el reset que ya estaba conserva su «Pulso»',
+      !!hechos && parches(n0).length === 1 && hechos[0].estado === 200
+        && hechos[0].cuerpo.tag_reconocimiento === `${PLC}|DB_Alarmas.Reset_L1`
+        && (await resetDe(C)) === `${PLC}|DB_Alarmas.Reset_L1`
+        && (await p.ev(CASILLA(C))).accion === 'pulso',
+      j(parches(n0)));
+
+    // «En bloque» arranca con la acción elegida.
+    await p.clicEn(`[...document.querySelectorAll('thead button')]
+      .find((b) => b.textContent.trim() === 'En bloque')`);
+    const accionBloque = await esperar(() => p.mira(DESPLEGABLE(SEL_ACCION_BLOQUE)), 10);
+    ck('F: la barra «En bloque» se abre con «Poner a 0» ya elegido',
+      !!accionBloque && accionBloque.valor === 'poner_0', j(accionBloque));
+    await p.clic('button[aria-label="Cerrar el reset en bloque"]');
+    await dormir(300);
+
+    // Una condición analógica por defecto: nace sin límite, a la espera.
+    n0 = p.peticiones.length;
+    await p.ev(ELEGIR(SEL_DEF_CONDICION, '>'));
+    await dormir(300);
+    const N3 = await agregar(n0);
+    const filaN3 = N3 === null ? null : await fila(N3);
+    ck('F: con «Mayor que» por defecto, la alarma nueva nace en «Mayor que» y sin límite',
+      N3 !== null && altas(n0).length === 1 && altas(n0)[0].estado === 200
+        && altas(n0)[0].cuerpo.comparador === '>'
+        && !!filaN3 && filaN3.comparador === '>' && filaN3.valor_limite == null
+        && (await p.ev(DESPLEGABLE(SEL_CONDICION(N3)))).valor === '>',
+      `${N3} · ${j(altas(n0))} · ${j(filaN3).slice(0, 200)}`);
+
+    // Se recuerdan: al volver a abrir la pantalla siguen elegidas.
+    const guardadoEnElEquipo = await p.ev(`localStorage.getItem('hmi.alarmas.defecto')`);
+    // Se sale al menú y se vuelve a entrar: la pantalla se carga de cero.
+    await p.ir('/menu');
+    await esperar(async () => (await p.ruta()) === '/menu'
+      && !(await p.mira(`!!(${PESTANA})`)), 30);
+    await p.ir('/designer');
+    await esperar(() => p.mira(`!!(${PESTANA})`), 40);
+    await p.clicEn(PESTANA);
+    const otraVez = await esperar(async () => {
+      const l = await p.mira(IDS_EN_TABLA);
+      return l && l.length >= N_ALARMAS + 3 ? l : null;
+    }, 40);
+    defC = await p.mira(DESPLEGABLE(SEL_DEF_CONDICION));
+    defR = await p.mira(DESPLEGABLE(SEL_DEF_RESET));
+    ck('F: al volver a abrir la pantalla, las dos siguen elegidas',
+      !!otraVez && otraVez.length === N_ALARMAS + 3
+        && !!defC && defC.valor === '>' && !!defR && defR.valor === 'poner_0'
+        && guardadoEnElEquipo === j({ comparador: '>', accionReset: 'poner_0' }),
+      `${j(otraVez && otraVez.length)} · ${j(defC && defC.valor)} · ${j(defR && defR.valor)} · ${guardadoEnElEquipo}`);
+    ck('F: y las alarmas de antes siguen como estaban, también al releerlas',
+      j(await fila(A)) === j(antesA)
+        && ((await p.mira(DESPLEGABLE(SEL_CONDICION(A)))) || {}).valor === 'bit'
+        && ((await p.mira(DESPLEGABLE(SEL_CONDICION(N1)))) || {}).valor === 'bit'
+        && ((await p.mira(DESPLEGABLE(SEL_CONDICION(N2)))) || {}).valor === '!bit'
+        && ((await p.mira(CASILLA(N2))) || {}).accion === 'poner_0'
+        && ((await p.mira(CASILLA(C))) || {}).accion === 'pulso');
   }
 
   ck('sin errores de JavaScript en la página', canal.excepciones.length === 0,

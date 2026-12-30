@@ -18,6 +18,7 @@ const CLAVES = [
   'hmi.modo-color',
   'hmi.auth.db',
   'hmi.alarmas.db',
+  'hmi.alarmas.defecto',
   'hmi.recetas.db',
   'hmi.proyecto.ultimo',
   'psi.hmi.categorias-plegadas',

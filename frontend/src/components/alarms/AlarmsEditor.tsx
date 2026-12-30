@@ -117,6 +117,7 @@ import { actualizarCrud, borrarCrud } from '../../services/crudApi';
 import {
   ALARM_CLASS_IDS,
   CLASE_DEFECTO,
+  COMPARADORES,
   ETIQUETA_COMPARADOR,
   PapeleraNoDisponible,
   admiteElegirBit,
@@ -156,6 +157,12 @@ import {
   separarReset,
   type AccionReset,
 } from '../../services/resetAlarma';
+import {
+  accionAlPonerTag,
+  cargarDefectos,
+  guardarDefectos,
+  type DefectosAlarma,
+} from '../../services/alarmasDefecto';
 import { apiGet, cargarTags, claveTag, type TagRemoto } from '../flows/api';
 import {
   EVENTO_PERMITIDOS,
@@ -166,6 +173,9 @@ import {
 } from '../../services/escrituraApi';
 
 export type { Alarm, AlarmClassId };
+
+/** Las acciones de reset, solo sus ids y en el orden en que se ofrecen. */
+const IDS_ACCION_RESET: readonly AccionReset[] = ACCIONES_RESET.map((x) => x.id);
 
 /**
  * Pausa antes de mandar los cambios de texto.
@@ -310,6 +320,25 @@ export function AlarmsEditor() {
   // guardan con `usuario_id` a NULL, y descubrir eso dentro de un mes,
   // cuando haga falta saber quién cambió un umbral, es demasiado tarde.
   const { sesion, authRequerida } = useAppStore();
+
+  // ── Con qué nace lo nuevo ─────────────────────────────────────
+  //
+  // La condición de una alarma nueva y lo que se escribe en un reset recién
+  // puesto. Se eligen en la barra y se recuerdan en este equipo. No tocan
+  // nada de lo que ya existe (ver `services/alarmasDefecto.ts`).
+  const [defectos, setDefectos] = useState<DefectosAlarma<Comparador, AccionReset>>(
+    () => cargarDefectos(COMPARADORES, IDS_ACCION_RESET)
+  );
+  const cambiarDefectos = useCallback(
+    (cambio: Partial<DefectosAlarma<Comparador, AccionReset>>) => {
+      setDefectos((antes) => {
+        const nuevos = { ...antes, ...cambio };
+        guardarDefectos(nuevos);
+        return nuevos;
+      });
+    },
+    []
+  );
 
   // Lo que quedó guardado en este navegador de la versión anterior. No se
   // sube solo: duplicaría lo que ya esté en la base.
@@ -663,7 +692,11 @@ export function AlarmsEditor() {
         nuevaAlarmaDb(
           siguienteNombre(enUso, eliminadas),
           clase.ejemplo,
-          clase.id
+          clase.id,
+          '',
+          // Nace con la condición elegida en la barra («Condición por
+          // defecto»).
+          defectos.comparador
         ),
         dbRef.current
       );
@@ -678,7 +711,7 @@ export function AlarmsEditor() {
         });
       });
     });
-  }, [enUso, eliminadas, conServidor, sinMovimiento]);
+  }, [enUso, eliminadas, conServidor, sinMovimiento, defectos.comparador]);
 
   // ── Edición ───────────────────────────────────────────────────
   //
@@ -850,7 +883,12 @@ export function AlarmsEditor() {
       const tag = conSufijos ? partes.tag : escrito;
       const tipo = tipoDe(tag);
       const llevaBits = tipo === 'entero' || tipo === 'otro';
-      const accion = conSufijos ? partes.accion : a.resetAccion;
+      // Sin sufijos escritos: la alarma que ya tenía reset conserva su
+      // acción; la que no tenía nace con la elegida en la barra («Reset por
+      // defecto»).
+      const accion = conSufijos
+        ? partes.accion
+        : accionAlPonerTag(a.resetTag, a.resetAccion, defectos.accionReset);
       const mascara = llevaBits
         ? conSufijos
           ? partes.mascara
@@ -859,7 +897,7 @@ export function AlarmsEditor() {
       editar(a.id, parcheDeReset(tag, accion, mascara));
       if (deLaLista && faltaHabilitar(tag)) void habilitarReset(tag);
     },
-    [editar, tipoDe, faltaHabilitar, habilitarReset]
+    [editar, tipoDe, faltaHabilitar, habilitarReset, defectos.accionReset]
   );
 
   /** Cambiar QUÉ se escribe en el tag de reset (pulso, 1, 0 o invertir). */
@@ -887,6 +925,14 @@ export function AlarmsEditor() {
   const [resetBloque, setResetBloque] = useState('');
   const [accionBloque, setAccionBloque] = useState<AccionReset>('pulso');
   const [mascaraBloque, setMascaraBloque] = useState('');
+  // Al ABRIR la barra, su acción arranca en la elegida por defecto. Después
+  // manda lo que se elija en la propia barra.
+  useEffect(() => {
+    if (bloqueAbierto) setAccionBloque(defectos.accionReset);
+    // Solo al abrir: cambiar el defecto con la barra ya abierta no le
+    // cambia a nadie lo que tenía elegido en ella.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bloqueAbierto]);
 
   // ── Eliminar: a la papelera ───────────────────────────────────
   //
@@ -1193,6 +1239,60 @@ export function AlarmsEditor() {
         <Firma sesion={sesion} authRequerida={authRequerida} />
 
         <EstadoAutoguardado estado={guardado} ocupado={ocupado} />
+
+        {/* Con qué nace lo nuevo. Dos desplegables pequeños, con su rótulo
+            encima: no son un filtro ni cambian nada de la lista, y tienen
+            que leerse como lo que son. */}
+        <div
+          role="group"
+          aria-label="Por defecto en lo nuevo"
+          className="flex items-end gap-2"
+        >
+          <label
+            className="flex flex-col gap-0.5"
+            title="La condición con la que nace una alarma nueva («Agregar alarma»). No cambia las alarmas que ya existen. Se recuerda en este equipo."
+          >
+            <span className="text-[10px] font-semibold uppercase leading-none tracking-wide text-slate-400">
+              Condición por defecto
+            </span>
+            <select
+              value={defectos.comparador}
+              onChange={(e) =>
+                cambiarDefectos({ comparador: e.target.value as Comparador })
+              }
+              aria-label="Condición por defecto de una alarma nueva"
+              className="w-[168px] cursor-pointer rounded-md border border-slate-200 bg-white py-1 pl-1.5 pr-0 text-[11px] text-navy outline-none transition focus:border-siemens focus:ring-2 focus:ring-siemens/20 dark:border-navy-slate dark:bg-navy dark:text-slate-100"
+            >
+              {COMPARADORES.map((c) => (
+                <option key={c} value={c}>
+                  {ETIQUETA_COMPARADOR[c]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label
+            className="flex flex-col gap-0.5"
+            title="Lo que se escribe al reconocer cuando se le pone tag de reset a una alarma que no lo tenía. No cambia los resets que ya están puestos. Se recuerda en este equipo."
+          >
+            <span className="text-[10px] font-semibold uppercase leading-none tracking-wide text-slate-400">
+              Reset por defecto
+            </span>
+            <select
+              value={defectos.accionReset}
+              onChange={(e) =>
+                cambiarDefectos({ accionReset: e.target.value as AccionReset })
+              }
+              aria-label="Acción por defecto del reset al reconocer"
+              className="w-[104px] cursor-pointer rounded-md border border-slate-200 bg-white py-1 pl-1.5 pr-0 text-[11px] text-navy outline-none transition focus:border-siemens focus:ring-2 focus:ring-siemens/20 dark:border-navy-slate dark:bg-navy dark:text-slate-100"
+            >
+              {ACCIONES_RESET.map((x) => (
+                <option key={x.id} value={x.id} title={x.ayuda}>
+                  {x.etiqueta}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
 
         <div className="ml-auto flex items-center gap-2">
           {enUso.length > 0 && (

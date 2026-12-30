@@ -18,7 +18,11 @@
 //   · la casilla «Bits» entiende posiciones, hexadecimal y binario, y dice
 //     por qué cuando no entiende;
 //   · (1.7.1) un tag de reset escrito a mano y a medias —lo que el servidor
-//     rechazaría— se reconoce ANTES de mandarlo.
+//     rechazaría— se reconoce ANTES de mandarlo;
+//   · (1.7.1) las dos elecciones «por defecto» de la barra de Alarmas
+//     (`services/alarmasDefecto.ts`): se leen y se guardan bien, lo ilegible
+//     vuelve a lo de fábrica, y la acción por defecto solo se aplica a un
+//     reset recién puesto, nunca a uno que ya estaba.
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -40,6 +44,20 @@ const {
   ACCIONES_RESET, separarReset, componerReset, leerMascara, bitsDeMascara,
   hexDeMascara, anchoDeEntero, mascaraCabe, faltaEnTagDeReset,
 } = await import(pathToFileURL(ruta).href);
+
+// El segundo archivo, por el mismo camino.
+const FUENTE_DEFECTO = join(RAIZ, 'frontend', 'src', 'services', 'alarmasDefecto.ts');
+let rutaDefecto = FUENTE_DEFECTO;
+if (existsSync(ESBUILD)) {
+  rutaDefecto = join(mkdtempSync(join(tmpdir(), 'psi_defecto_')), 'alarmasDefecto.mjs');
+  execFileSync(ESBUILD,
+    [FUENTE_DEFECTO, '--bundle', '--format=esm', '--platform=neutral', '--target=es2020',
+     `--outfile=${rutaDefecto}`, '--log-level=error']);
+}
+const {
+  CLAVE_DEFECTOS_ALARMA, leerDefectos, escribirDefectos, accionAlPonerTag,
+  cargarDefectos, guardarDefectos,
+} = await import(pathToFileURL(rutaDefecto).href);
 
 let fallos = 0;
 let hechas = 0;
@@ -233,6 +251,75 @@ comprobar('pegado tal como está en la base (con acción y máscara) se puede gu
   [true, true]);
 comprobar('solo los sufijos, sin tag delante, no',
   ['x|accion=poner_0', 'accion=poner_0'].map(seGuarda), [false, false]);
+
+// ─── Lo que nace «por defecto» (1.7.1) ───────────────────────────
+//
+// Las listas son las de la vista: las condiciones en el orden del
+// desplegable y las cuatro acciones. La primera de cada una es la de fábrica.
+const CONDICIONES = ['bit', '!bit', '>', '>=', '<', '<=', '==', '!='];
+const ACCIONES = ACCIONES_RESET.map((a) => a.id);
+const leer = (texto) => leerDefectos(texto, CONDICIONES, ACCIONES);
+const FABRICA = { comparador: 'bit', accionReset: 'pulso' };
+
+comprobar('sin nada guardado: de fábrica, «Bit activo» y «Pulso»',
+  [leer(null), leer(undefined), leer('')], [FABRICA, FABRICA, FABRICA]);
+comprobar('lo elegido se guarda y se vuelve a leer igual',
+  leer(escribirDefectos({ comparador: '!bit', accionReset: 'poner_0' })),
+  { comparador: '!bit', accionReset: 'poner_0' });
+comprobar('cada condición y cada acción hacen el viaje de ida y vuelta',
+  CONDICIONES.flatMap((c) => ACCIONES.map((a) => {
+    const d = leer(escribirDefectos({ comparador: c, accionReset: a }));
+    return d.comparador === c && d.accionReset === a;
+  })).every(Boolean), true);
+comprobar('algo ilegible guardado vuelve a lo de fábrica',
+  ['{', 'null', '[]', '"bit"', '7', 'true'].map(leer),
+  [FABRICA, FABRICA, FABRICA, FABRICA, FABRICA, FABRICA]);
+comprobar('una condición que no existe vuelve a la de fábrica, y la acción se conserva',
+  leer('{"comparador":"contiene","accionReset":"invertir"}'),
+  { comparador: 'bit', accionReset: 'invertir' });
+comprobar('una acción que no existe vuelve a la de fábrica, y la condición se conserva',
+  leer('{"comparador":">=","accionReset":"borrar"}'),
+  { comparador: '>=', accionReset: 'pulso' });
+comprobar('si falta una de las dos, esa es la de fábrica',
+  [leer('{"comparador":"<"}'), leer('{"accionReset":"poner_1"}')],
+  [{ comparador: '<', accionReset: 'pulso' }, { comparador: 'bit', accionReset: 'poner_1' }]);
+comprobar('no se cuela nada más de lo guardado',
+  leer('{"comparador":"!bit","accionReset":"poner_0","otra":1}'),
+  { comparador: '!bit', accionReset: 'poner_0' });
+
+comprobar('un reset RECIÉN puesto nace con la acción por defecto',
+  [accionAlPonerTag('', 'pulso', 'poner_0'), accionAlPonerTag('   ', 'pulso', 'invertir'),
+   accionAlPonerTag(null, 'pulso', 'poner_1')],
+  ['poner_0', 'invertir', 'poner_1']);
+comprobar('cambiar el tag de un reset que YA estaba conserva su acción',
+  [accionAlPonerTag('PLC_1|DB1.x', 'pulso', 'poner_0'),
+   accionAlPonerTag('PLC_1|DB1.x', 'invertir', 'pulso')],
+  ['pulso', 'invertir']);
+
+// Guardar y cargar, con un almacenamiento de mentira (Node no tiene el del
+// navegador) y sin él.
+{
+  const almacen = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (almacen.has(k) ? almacen.get(k) : null),
+    setItem: (k, v) => { almacen.set(k, String(v)); },
+  };
+  comprobar('en un equipo que nunca eligió nada: de fábrica',
+    cargarDefectos(CONDICIONES, ACCIONES), FABRICA);
+  guardarDefectos({ comparador: '>', accionReset: 'invertir' });
+  comprobar('lo elegido queda guardado en el equipo, bajo su clave',
+    [[...almacen.keys()], cargarDefectos(CONDICIONES, ACCIONES)],
+    [[CLAVE_DEFECTOS_ALARMA], { comparador: '>', accionReset: 'invertir' }]);
+  globalThis.localStorage = {
+    getItem: () => { throw new Error('sin almacenamiento'); },
+    setItem: () => { throw new Error('sin almacenamiento'); },
+  };
+  let rompe = false;
+  try { guardarDefectos(FABRICA); } catch { rompe = true; }
+  comprobar('sin almacenamiento no se rompe nada: de fábrica',
+    [rompe, cargarDefectos(CONDICIONES, ACCIONES)], [false, FABRICA]);
+  delete globalThis.localStorage;
+}
 
 console.log(`\n${hechas - fallos} de ${hechas} comprobaciones bien.`);
 if (fallos > 0) {

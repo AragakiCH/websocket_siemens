@@ -398,7 +398,8 @@ export function nuevaAlarmaDb(
   nombre: string,
   texto: string,
   clase: AlarmClassId = CLASE_DEFECTO,
-  tag: string = ''
+  tag: string = '',
+  comparador: Comparador = 'bit'
 ): FilaCrud {
   return {
     // --- lo que llena la vista ---
@@ -412,7 +413,12 @@ export function nuevaAlarmaDb(
     // y el único que funciona sin configurar nada más: un Bool del PLC
     // dispara en cuanto se pone a true. Una analógica necesita además un
     // límite, y ese no se puede inventar.
-    comparador: 'bit',
+    //
+    // Desde la 1.7.1 la condición de arranque se puede elegir en la barra
+    // de Alarmas («Condición por defecto»). Una analógica nace SIN límite:
+    // el motor no la evalúa y el editor la marca en ámbar hasta que se le
+    // escribe, igual que una sin tag.
+    comparador,
     bit_disparo: 0,
     valor_limite: null,
     banda_muerta: 0,
