@@ -17,6 +17,7 @@ Los `.tar.gz` de Linux se descomprimen y se ejecuta `PsiCore/PsiCore`. En Linux 
 
 ## A tener en cuenta
 
+- Desde la 1.7.0, en Alarmas, la columna «Reset al reconocer» deja elegir qué se escribe en el tag al reconocer la alarma: Pulso (1 y, un segundo después, 0: lo de siempre), Poner a 1, Poner a 0 o Invertir. Si el tag es un entero, la casilla «Bits» limita la acción a esos bits y deja los demás como estén. Las alarmas que ya tenían un tag de reset siguen mandando un pulso.
 - Desde la 1.6.10, el runtime abierto en la ventana del programa (servidor o visor) tiene un botón «Salir» junto al de pantalla completa: cierra la sesión y vuelve a la pantalla de usuario y contraseña, para entrar con otra cuenta sin apagar Psi Core. En un navegador ese botón no aparece.
 - En Windows, desde la 1.6.9, cerrar la ventana no apaga Psi Core: sigue en segundo plano con su icono junto al reloj, y arranca solo al iniciar sesión en Windows sin abrir la ventana. Para apagarlo del todo: clic derecho en ese icono y «Salir». El arranque con Windows se quita en ese mismo menú.
 - En un Windows de 64 bits conviene el instalador de 64 bits. El de 32 es para equipos que no pueden usar el otro; no se instala encima de uno de 64.
