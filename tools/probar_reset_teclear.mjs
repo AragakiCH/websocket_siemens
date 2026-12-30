@@ -967,6 +967,31 @@ async function pruebas() {
         && ((await p.mira(DESPLEGABLE(SEL_CONDICION(N2)))) || {}).valor === '!bit'
         && ((await p.mira(CASILLA(N2))) || {}).accion === 'poner_0'
         && ((await p.mira(CASILLA(C))) || {}).accion === 'pulso');
+
+    // Caben en la barra: en una ventana de 1600 de ancho (la de la planta)
+    // los dos desplegables van en la misma línea que «Agregar alarma».
+    const MEDIDA = `(() => {
+      const g = document.querySelector('[aria-label="Por defecto en lo nuevo"]');
+      const b = ${AGREGAR};
+      if (!g || !b) return null;
+      const r = (e) => { const x = e.getBoundingClientRect();
+        return { x: Math.round(x.left), y: Math.round(x.top), w: Math.round(x.width), h: Math.round(x.height) }; };
+      return { ancho: innerWidth, barra: r(g.parentElement), grupo: r(g), agregar: r(b) };
+    })()`;
+    const enLinea = (m) => !!m && m.agregar.y < m.grupo.y + m.grupo.h
+      && m.grupo.y < m.agregar.y + m.agregar.h && m.grupo.w > 200;
+    await p.enviar('Emulation.setDeviceMetricsOverride',
+      { width: 1600, height: 900, deviceScaleFactor: 1, mobile: false });
+    await dormir(400);
+    let medida = await p.mira(MEDIDA);
+    ck('F: con 1600 de ancho, los dos desplegables caben en la línea de «Agregar alarma»',
+      enLinea(medida), j(medida));
+    await p.enviar('Emulation.setDeviceMetricsOverride',
+      { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+    await dormir(400);
+    medida = await p.mira(MEDIDA);
+    info(`con 1366 de ancho: ${enLinea(medida) ? 'en la misma línea' : 'la barra pasa a dos líneas'} ${j(medida)}`);
+    await p.enviar('Emulation.clearDeviceMetricsOverride');
   }
 
   ck('sin errores de JavaScript en la página', canal.excepciones.length === 0,
