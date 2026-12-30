@@ -16,7 +16,9 @@
 //   · un reset de antes (el tag a secas) sigue siendo un pulso, y un pulso
 //     se sigue guardando como el tag a secas;
 //   · la casilla «Bits» entiende posiciones, hexadecimal y binario, y dice
-//     por qué cuando no entiende.
+//     por qué cuando no entiende;
+//   · (1.7.1) un tag de reset escrito a mano y a medias —lo que el servidor
+//     rechazaría— se reconoce ANTES de mandarlo.
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -36,7 +38,7 @@ if (existsSync(ESBUILD)) {
 }
 const {
   ACCIONES_RESET, separarReset, componerReset, leerMascara, bitsDeMascara,
-  hexDeMascara, anchoDeEntero, mascaraCabe,
+  hexDeMascara, anchoDeEntero, mascaraCabe, faltaEnTagDeReset,
 } = await import(pathToFileURL(ruta).href);
 
 let fallos = 0;
@@ -205,6 +207,32 @@ comprobar('el bit 8 no cabe en un byte', mascaraCabe('0x0100', 8), false);
 comprobar('el bit 63 cabe en 64 bits', mascaraCabe('0x8000000000000000', 64), true);
 comprobar('si no se sabe el ancho no se descarta', mascaraCabe('0x00010000', 0), true);
 comprobar('sin máscara siempre cabe', mascaraCabe('', 8), true);
+
+// ─── El tag escrito a mano (1.7.1) ───────────────────────────────
+//
+// Lo que NO debe llegar al servidor: él lo rechaza con «El tag de reset
+// debe ser una variable con la forma `<plc>|<tag>`», y hasta la 1.7.0 eso
+// pasaba con cada pausa al escribir.
+const seGuarda = (t) => faltaEnTagDeReset(t) === '';
+comprobar('vacío se puede guardar: es «sin reset»',
+  ['', '   '].map(seGuarda), [true, true]);
+comprobar('un tag completo se puede guardar',
+  ['PLC_1|MOTORL34.RESET_FALLAS', '192.168.50.1|DB_snap7.ack_alarmas',
+   'interno|reset', ' PLC_1|DB1.x '].map(seGuarda), [true, true, true, true]);
+comprobar('lo que se lleva escrito a medias, sin el PLC delante, no',
+  ['1', '192', '192.168.50.1', 'RESET', 'MOTORL34.RESET_FALLAS', 'DB_snap7.ack'].map(seGuarda),
+  [false, false, false, false, false, false]);
+comprobar('con la barra pero sin una de las dos partes, tampoco',
+  ['PLC_1|', '|RESET', ' | ', 'PLC_1| '].map(seGuarda), [false, false, false, false]);
+comprobar('dice qué falta: el PLC',
+  /falta el PLC/.test(faltaEnTagDeReset('RESET_FALLAS')), true);
+comprobar('dice qué falta: el nombre del tag',
+  /falta el nombre del tag/.test(faltaEnTagDeReset('PLC_1|')), true);
+comprobar('pegado tal como está en la base (con acción y máscara) se puede guardar',
+  ['PLC_1|DB1.x|accion=poner_0', 'PLC_1|DB1.x|accion=invertir|mascara=0x8000'].map(seGuarda),
+  [true, true]);
+comprobar('solo los sufijos, sin tag delante, no',
+  ['x|accion=poner_0', 'accion=poner_0'].map(seGuarda), [false, false]);
 
 console.log(`\n${hechas - fallos} de ${hechas} comprobaciones bien.`);
 if (fallos > 0) {

@@ -146,6 +146,35 @@ export function componerReset(
   return texto;
 }
 
+// ─── El tag, escrito a mano ──────────────────────────────────────
+
+/**
+ * ¿Qué le falta a un tag de reset ESCRITO A MANO para poder guardarse?
+ * Devuelve la razón, o `''` si tiene la forma que pide el servidor.
+ *
+ * Es la misma regla que aplica `separar()` en `reset_alarma.py`: una
+ * variable es `<plc>|<tag>`, con las dos partes. La celda la pregunta ANTES
+ * de mandar nada: hasta la 1.7.0 el texto se enviaba a medio escribir («192»,
+ * «Reset_L3» sin el PLC delante), el servidor lo rechazaba, y la pantalla
+ * releía la lista entera y tiraba lo que se estaba tecleando.
+ *
+ * Vacío vale: es «sin reset».
+ */
+export function faltaEnTagDeReset(texto: string): string {
+  const t = separarReset(texto).tag.trim();
+  if (!t) return '';
+  const corte = t.indexOf('|');
+  const plc = corte < 0 ? '' : t.slice(0, corte).trim();
+  const tag = corte < 0 ? '' : t.slice(corte + 1).trim();
+  if (corte < 0 || !plc) {
+    return 'Sin guardar: falta el PLC delante. Se escribe <plc>|<tag>, o se elige de la lista.';
+  }
+  if (!tag) {
+    return 'Sin guardar: falta el nombre del tag detrás del PLC (<plc>|<tag>).';
+  }
+  return '';
+}
+
 // ─── La casilla de la máscara ────────────────────────────────────
 
 /** Lo que salió de leer la casilla. */

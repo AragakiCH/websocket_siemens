@@ -148,9 +148,12 @@ import {
 // resueltos ahí, y dos copias se separarían a la primera corrección.
 import { SelectorTagPlc } from '../recipes/SelectorTagPlc';
 import { CasillaMascara } from './CasillaMascara';
+import { CeldaTagReset } from './CeldaTagReset';
 import {
   ACCIONES_RESET,
   anchoDeEntero,
+  faltaEnTagDeReset,
+  separarReset,
   type AccionReset,
 } from '../../services/resetAlarma';
 import { apiGet, cargarTags, claveTag, type TagRemoto } from '../flows/api';
@@ -363,9 +366,52 @@ export function AlarmsEditor() {
   //
   // Una cola indexada por id: dos cambios seguidos en la misma fila se
   // funden en un PATCH, y filas distintas conviven sin pisarse.
-  const cola = useRef(new Map<number, Record<string, any>>());
+  //
+  // De cada fila se guarda lo que va a la base (`db`) y lo mismo tal como
+  // lo ve la tabla (`vista`): lo segundo hace falta para no pisar lo que se
+  // siga escribiendo en una fila mientras se restaura tras un rechazo.
+  const cola = useRef(
+    new Map<number, { db: Record<string, any>; vista: Partial<Alarm> }>()
+  );
   const temporizador = useRef<number | null>(null);
-  const recargarRef = useRef<() => void>(() => {});
+
+  /**
+   * Devuelve a la tabla lo que hay DE VERDAD en la base para esas filas.
+   *
+   * Es lo que se hace cuando el servidor rechaza un cambio que la vista ya
+   * había pintado. Hasta la 1.7.0 se releía TODO con el aviso de «Leyendo
+   * las alarmas…» en lugar de la tabla: la lista desaparecía un momento, se
+   * perdía por dónde iba uno y cualquier casilla en la que se estuviera
+   * escribiendo se quedaba sin lo escrito. Ahora la tabla sigue en pantalla
+   * y solo cambian las filas rechazadas; las demás —y lo que tengan
+   * pendiente de guardar— no se tocan.
+   */
+  const restaurarFilas = useCallback(async (ids: number[]) => {
+    if (ids.length === 0) return;
+    const base = dbRef.current;
+    let frescas: Alarm[];
+    try {
+      frescas = await cargarAlarmas(base);
+    } catch {
+      // Sin poder leer, se deja la vista como está: el aviso de que no se
+      // guardó ya está arriba.
+      return;
+    }
+    // Si entre tanto se cambió de base, estas filas ya no son de aquí.
+    if (dbRef.current !== base) return;
+    const porId = new Map(frescas.map((a) => [a.id, a]));
+    const rechazadas = new Set(ids);
+    setAlarmas((prev) =>
+      prev.map((a) => {
+        if (!rechazadas.has(a.id)) return a;
+        const fresca = porId.get(a.id);
+        if (!fresca) return a;
+        // Lo que se haya escrito en esa fila DESPUÉS del rechazo sigue en
+        // la cola y se va a guardar: se conserva a la vista.
+        return { ...fresca, ...(cola.current.get(a.id)?.vista ?? {}) };
+      })
+    );
+  }, []);
 
   const vaciarCola = useCallback(async () => {
     temporizador.current = null;
@@ -374,19 +420,39 @@ export function AlarmsEditor() {
     if (items.length === 0) return;
 
     setGuardado('guardando');
-    try {
-      for (const [id, patch] of items) {
-        await actualizarCrud('alarmas_def', id, patch, dbRef.current);
+    // Fila a fila, y SIGUIENDO aunque una falle: antes, el primer rechazo
+    // dejaba sin mandar todas las que venían detrás en la misma tanda (con
+    // el reset «en bloque» pueden ser cientos), y se perdían sin aviso.
+    const rechazadas: number[] = [];
+    let motivo = '';
+    for (const [id, { db }] of items) {
+      try {
+        await actualizarCrud('alarmas_def', id, db, dbRef.current);
+      } catch (e: any) {
+        if (rechazadas.length === 0) {
+          motivo = e?.message ?? 'el servidor no respondió.';
+        }
+        rechazadas.push(id);
       }
-      setGuardado('guardado');
+    }
+    if (rechazadas.length === 0) {
+      // Si mientras tanto entró algo más en la cola, aún hay cosas por
+      // guardar: no se dice «guardado» hasta que salgan.
+      setGuardado(cola.current.size > 0 ? 'guardando' : 'guardado');
       setError('');
-    } catch (e: any) {
+    } else {
       setGuardado('error');
-      setError(e?.message ?? 'No se pudo guardar el cambio.');
-      // La vista ya había pintado el cambio y el servidor lo rechazó. Se
-      // vuelve a leer, para que lo que se ve sea lo que hay y no un valor
+      setError(
+        `No se guardó el cambio de la alarma ${rechazadas[0]}` +
+          (rechazadas.length > 1
+            ? ` (ni el de otras ${rechazadas.length - 1})`
+            : '') +
+          `, que se queda como estaba. ${motivo}`
+      );
+      // La vista ya había pintado el cambio y el servidor lo rechazó: esas
+      // filas vuelven a lo que hay en la base, para que no se vea un valor
       // que solo existe en esta pantalla.
-      recargarRef.current();
+      await restaurarFilas(rechazadas);
     }
     // El motor tiene las reglas en memoria: sin este aviso, el cambio no se
     // aplicaría hasta su barrido de seguridad (un minuto).
@@ -403,9 +469,13 @@ export function AlarmsEditor() {
   }, []);
 
   const programar = useCallback(
-    (id: number, patch: Record<string, any>) => {
+    (id: number, patch: Record<string, any>, vista: Partial<Alarm>) => {
       if (!id || Object.keys(patch).length === 0) return;
-      cola.current.set(id, { ...(cola.current.get(id) ?? {}), ...patch });
+      const antes = cola.current.get(id);
+      cola.current.set(id, {
+        db: { ...(antes?.db ?? {}), ...patch },
+        vista: { ...(antes?.vista ?? {}), ...vista },
+      });
       setGuardado('guardando');
       if (temporizador.current) window.clearTimeout(temporizador.current);
       temporizador.current = window.setTimeout(() => {
@@ -422,8 +492,8 @@ export function AlarmsEditor() {
       const items = [...cola.current.entries()];
       cola.current.clear();
       if (items.length === 0) return;
-      const escrituras = items.map(([id, patch]) =>
-        actualizarCrud('alarmas_def', id, patch, dbRef.current).catch(() => {})
+      const escrituras = items.map(([id, { db }]) =>
+        actualizarCrud('alarmas_def', id, db, dbRef.current).catch(() => {})
       );
       // Y cuando hayan llegado, que el motor las lea: quien edita y se va a
       // la vista previa a probar la alarma espera que ya esté aplicada.
@@ -464,10 +534,6 @@ export function AlarmsEditor() {
   useEffect(() => {
     void recargarTodo();
   }, [recargarTodo]);
-
-  recargarRef.current = () => {
-    void recargarTodo();
-  };
 
   // El catálogo de bases dadas de alta. Se pide a `/auth/estado`, que es
   // público y NO devuelve host ni credenciales: aquí solo hace falta el
@@ -621,7 +687,7 @@ export function AlarmsEditor() {
   const editar = useCallback(
     (id: number, patch: Partial<Alarm>) => {
       setAlarmas((prev) => prev.map((a) => (a.id === id ? { ...a, ...patch } : a)));
-      programar(id, patchAlarmaADb(patch));
+      programar(id, patchAlarmaADb(patch), patch);
     },
     [programar]
   );
@@ -759,10 +825,18 @@ export function AlarmsEditor() {
   /**
    * Cambiar el tag de reset de una alarma.
    *
+   * Llega aquí cuando ya está DECIDIDO: elegido de la lista, o escrito a
+   * mano y terminado (Enter o salir de la casilla). Lo que se va tecleando
+   * se queda en la casilla (`CeldaTagReset`) y no pasa por aquí: hasta la
+   * 1.7.0 pasaba, se mandaba a medias, y el servidor lo rechazaba.
+   *
    * Al ELEGIRLO de la lista se habilita además para escritura, si no lo
    * estaba: es el segundo paso que nadie se acuerda de dar, y sin él el
-   * reset se rechaza al reconocer. Mientras se teclea no: el texto a medias
-   * no es todavía ningún tag.
+   * reset se rechaza al reconocer. Escrito a mano no: puede ser un tag que
+   * todavía no existe (el PLC apagado), y se marca en ámbar para habilitarlo.
+   *
+   * Quien pega lo que hay en la base (`plc|tag|accion=poner_0`) trae la
+   * acción y la máscara dentro: se separan, en vez de añadirle las de antes.
    *
    * La ACCIÓN se conserva (quien cambia el tag casi siempre quiere lo mismo
    * en otro sitio). La MÁSCARA solo si el tag nuevo puede llevarla: en un
@@ -770,10 +844,19 @@ export function AlarmsEditor() {
    * rechazara el reset.
    */
   const elegirReset = useCallback(
-    (a: Alarm, tag: string, deLaLista: boolean) => {
+    (a: Alarm, escrito: string, deLaLista: boolean) => {
+      const partes = separarReset(escrito);
+      const conSufijos = !deLaLista && partes.tag !== escrito.trim();
+      const tag = conSufijos ? partes.tag : escrito;
       const tipo = tipoDe(tag);
-      const mascara = tipo === 'entero' || tipo === 'otro' ? a.resetMascara : '';
-      editar(a.id, parcheDeReset(tag, a.resetAccion, mascara));
+      const llevaBits = tipo === 'entero' || tipo === 'otro';
+      const accion = conSufijos ? partes.accion : a.resetAccion;
+      const mascara = llevaBits
+        ? conSufijos
+          ? partes.mascara
+          : a.resetMascara
+        : '';
+      editar(a.id, parcheDeReset(tag, accion, mascara));
       if (deLaLista && faltaHabilitar(tag)) void habilitarReset(tag);
     },
     [editar, tipoDe, faltaHabilitar, habilitarReset]
@@ -821,7 +904,7 @@ export function AlarmsEditor() {
         const pendiente = cola.current.get(id);
         if (pendiente) {
           cola.current.delete(id);
-          await actualizarCrud('alarmas_def', id, pendiente, dbRef.current);
+          await actualizarCrud('alarmas_def', id, pendiente.db, dbRef.current);
         }
         let cuando: string;
         try {
@@ -1003,7 +1086,7 @@ export function AlarmsEditor() {
       setAlarmas((prev) =>
         prev.map((a) => (ids.has(a.id) ? { ...a, ...nuevo } : a))
       );
-      for (const a of cambian) programar(a.id, patchAlarmaADb(nuevo));
+      for (const a of cambian) programar(a.id, patchAlarmaADb(nuevo), nuevo);
       if (nuevo.resetTag && faltaHabilitar(nuevo.resetTag)) {
         void habilitarReset(nuevo.resetTag);
       }
@@ -1338,8 +1421,15 @@ export function AlarmsEditor() {
           <button
             type="button"
             onClick={() => aplicarResetEnBloque(resetBloque, accionBloque, mascaraBloque)}
-            disabled={!resetBloque.trim() || visibles.length === 0}
-            title="Pone este reset (el tag, lo que se escribe y los bits) en todas las alarmas de la lista. Se guarda solo, como cualquier otro cambio."
+            disabled={
+              !resetBloque.trim() ||
+              visibles.length === 0 ||
+              faltaEnTagDeReset(resetBloque) !== ''
+            }
+            title={
+              faltaEnTagDeReset(resetBloque) ||
+              'Pone este reset (el tag, lo que se escribe y los bits) en todas las alarmas de la lista. Se guarda solo, como cualquier otro cambio.'
+            }
             className="rounded-lg bg-siemens px-2.5 py-1 font-semibold text-white transition hover:bg-siemens-600 disabled:cursor-not-allowed disabled:opacity-50"
           >
             Poner en las {visibles.length}
@@ -1707,15 +1797,17 @@ export function AlarmsEditor() {
                             <td className="px-1 py-1">
                               <div className="flex items-center gap-1">
                                 <div className="min-w-0 flex-1">
-                                  <SelectorTagPlc
-                                    valor={a.resetTag}
+                                  {/* Lo que se teclea no se manda hasta
+                                      terminar (Enter, salir de la casilla
+                                      o elegir de la lista). */}
+                                  <CeldaTagReset
+                                    guardado={a.resetTag}
                                     tags={tagsReset}
                                     cargando={cargandoTags}
                                     sinPlcs={!hayPlcs}
-                                    placeholder="Sin reset"
                                     etiqueta={`Tag de reset de la alarma ${a.id}`}
-                                    onElegir={(tag, _tipoTia, deLaLista) =>
-                                      elegirReset(a, tag, deLaLista === true)
+                                    onConfirmar={(tag, deLaLista) =>
+                                      elegirReset(a, tag, deLaLista)
                                     }
                                   />
                                 </div>

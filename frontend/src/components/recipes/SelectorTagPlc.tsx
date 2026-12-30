@@ -146,6 +146,15 @@ export function SelectorTagPlc({
     const lista = t
       ? tags.filter((x) => `${x.plc}|${x.tag}`.toLowerCase().includes(t))
       : tags;
+    // El tag que está escrito ENTERO va el primero. Enter elige la primera
+    // sugerencia, y sin esto, con «PLC|Reset» escrito del todo, podía
+    // llevarse «PLC|Reset_Linea2» solo por venir antes en la lista.
+    const exacto = t
+      ? lista.findIndex((x) => `${x.plc}|${x.tag}`.toLowerCase() === t)
+      : -1;
+    if (exacto > 0) {
+      return [lista[exacto], ...lista.slice(0, exacto), ...lista.slice(exacto + 1)].slice(0, 60);
+    }
     return lista.slice(0, 60);
   }, [tags, valor, abierto]);
 
@@ -169,11 +178,24 @@ export function SelectorTagPlc({
       setAbierto(false);
       return;
     }
+    // Tab se lleva el foco a otra casilla: la lista se recoge, que si no se
+    // quedaba flotando encima de las filas siguientes.
+    if (ev.key === 'Tab') {
+      setAbierto(false);
+      return;
+    }
     if (!abierto && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')) {
       abrir();
       return;
     }
-    if (!abierto || sugerencias.length === 0) return;
+    if (!abierto || sugerencias.length === 0) {
+      // Enter sin nada que elegir: lo escrito se queda como está y la
+      // lista (que solo decía «ningún tag contiene…») se recoge. El Enter
+      // NO se consume: quien envuelve al selector puede darlo por «he
+      // terminado de escribir» (la celda del tag de reset lo hace).
+      if (ev.key === 'Enter') setAbierto(false);
+      return;
+    }
     if (ev.key === 'ArrowDown') {
       ev.preventDefault();
       setResaltado((i) => (i + 1) % sugerencias.length);
@@ -221,6 +243,10 @@ export function SelectorTagPlc({
 
       {abierto && (
         <div
+          // Un clic en la lista que no cae en una sugerencia (su borde, su
+          // barra de desplazamiento, el aviso de «ningún tag…») no le quita
+          // el foco al campo: se sigue escribiendo donde se estaba.
+          onMouseDown={(ev) => ev.preventDefault()}
           style={{ maxHeight: ALTO_LISTA }}
           className={`absolute left-0 z-30 w-[420px] max-w-[80vw] overflow-auto rounded-lg border border-slate-200 bg-white p-1 shadow-lg dark:border-navy-slate dark:bg-navy-soft ${
             haciaArriba ? 'bottom-full mb-1' : 'top-full mt-1'
@@ -258,6 +284,12 @@ export function SelectorTagPlc({
                       type="button"
                       role="option"
                       aria-selected={puesta}
+                      // Fuera del orden del tabulador: con el teclado se
+                      // elige con las flechas y Enter desde el campo. Si
+                      // Tab entrara aquí, salir de la casilla costaba
+                      // recorrer hasta 60 sugerencias (que además no se
+                      // pueden activar con el teclado).
+                      tabIndex={-1}
                       // `onMouseDown` y no `onClick`: el blur del input se
                       // dispara antes que el click y cerraría la lista sin
                       // llegar a elegir nada.

@@ -82,6 +82,10 @@ Es el equivalente a la *HMI acknowledgment tag* de TIA Portal, con el pulso hech
 
 **Cómo se configura.** En la celda se elige el tag igual que el Trigger tag. Sirven los `Bool` y los enteros. Varias alarmas pueden compartir el mismo tag —es lo normal: un reset general por máquina o por línea—, y para eso está **«En bloque»**, en la cabecera de la columna: pone (o quita) el mismo tag, con la misma acción y los mismos bits, en todas las alarmas que haya en la lista en ese momento, así que primero se filtra con el buscador y después se aplica.
 
+**Escribirlo a mano.** También se puede teclear, con el PLC apagado o sin haber descubierto todavía sus variables. La forma es `<plc>|<tag>`: el PLC delante, una barra vertical y el nombre del tag (`PLC_1|DB_Alarmas.Reset_L3`). Lo que se teclea **no se guarda mientras se escribe**: se guarda al **elegir de la lista**, al pulsar **Enter** o al **salir de la casilla**. Lo que se escribe sin el PLC delante sirve para buscar en la lista (`reset_l3`), pero no es un tag: si se sale así, la casilla se marca en rojo, dice qué falta y **conserva lo escrito** para terminarlo; la alarma se queda mientras tanto con el reset que tenía. Con la casilla vacía, al salir se quita el reset.
+
+Hasta la 1.7.0 la casilla mandaba al servidor lo que hubiera escrito cada vez que se paraba de teclear más de medio segundo. Un tag a medias se rechazaba («No se pudo guardar»), la pantalla volvía a leer todas las alarmas —la lista desaparecía un momento— y la casilla volvía a lo guardado: no había forma de terminar de escribir el tag. Desde la 1.7.1, además, un guardado que el servidor rechaza **ya no esconde la lista**: solo la fila rechazada vuelve a lo que hay guardado, el aviso dice de qué alarma era, y los cambios de las demás filas se guardan igual.
+
 #### Qué se escribe: pulso, poner a 1, poner a 0 o invertir (desde la 1.7.0)
 
 En cuanto la celda tiene un tag aparece debajo un desplegable con la **acción**:
@@ -319,10 +323,11 @@ Más de cien comprobaciones contra una SQLite real: flancos, banda muerta, pendi
 ```bash
 python tools/probar_reset.py          # las cuentas: qué valor se escribe, tipo por tipo
 node tools/probar_reset_vista.mjs     # el editor: cómo se guarda y cómo se lee la casilla «Bits»
+node tools/probar_reset_teclear.mjs   # el editor en un Chrome sin ventana: teclear el tag de reset a mano
 python tools/probar_reset_plc.py      # de punta a punta: el servidor, una SQLite y el PLC simulado
 ```
 
-La tercera arranca el servidor de verdad y `tools/plc_simulado.py`, reconoce cada alarma por la API y mira lo que quedó escrito **en el PLC simulado**: el caso del reset sobre el propio tag de la alarma (con «Pulso» vuelve a saltar; con «Poner a 0», no), poner a 1, invertir, el pulso en un entero, la máscara (también en el bit de signo, y sin pisar un bit que el PLC cambia durante el pulso), lo que se rechaza y «reconocer todas». Un PLC de verdad no lo sustituye.
+La última arranca el servidor de verdad y `tools/plc_simulado.py`, reconoce cada alarma por la API y mira lo que quedó escrito **en el PLC simulado**: el caso del reset sobre el propio tag de la alarma (con «Pulso» vuelve a saltar; con «Poner a 0», no), poner a 1, invertir, el pulso en un entero, la máscara (también en el bit de signo, y sin pisar un bit que el PLC cambia durante el pulso), lo que se rechaza y «reconocer todas». Un PLC de verdad no lo sustituye.
 
 ### Con PLC
 
