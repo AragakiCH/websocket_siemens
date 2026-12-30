@@ -42,6 +42,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -205,9 +206,10 @@ def pruebas() -> None:
     DB = "RESETS"
     BITS = ["falla/a", "falla/b", "falla/c", "falla/d", "falla/e", "falla/f",
             "falla/g", "falla/h", "falla/i", "falla/j", "falla/k", "falla/l",
-            "falla/m", "falla/n", "falla/o", "marca/uno", "conmuta/x",
+            "falla/m", "falla/n", "falla/o", "falla/p", "falla/q",
+            "marca/uno", "conmuta/x",
             "conmuta/todas", "es/bool", "sin/permiso"]
-    PALABRAS = ["palabra", "ordenes", "entero"]
+    PALABRAS = ["palabra", "ordenes", "entero", "juntos"]
     nodo: Dict[str, str] = {}
     for nombre in BITS + PALABRAS:
         nodo[nombre] = ctl(f"nuevo {DB}.{nombre}").get("node_id", "")
@@ -419,6 +421,40 @@ def pruebas() -> None:
     time.sleep(PULSO_MS / 1000 + 1.0)
     ck("...y al acabar los baja sin pisar el bit que cambió el PLC",
        u16(lee("ordenes")) == 0x01F0, hex(u16(lee("ordenes"))))
+
+    # Dos personas reconocen A LA VEZ dos alarmas que tocan bits distintos
+    # de la misma palabra. Cada reset lee la palabra, cambia su bit y la
+    # escribe: si los dos leyeran antes de que ninguno escribiera, el
+    # segundo borraría el bit del primero. El servidor los manda de uno en
+    # uno por tag.
+    r_j1 = regla("Bit 0 de la palabra compartida", "falla/p",
+                 clave("juntos") + "|accion=poner_1|mascara=0x0001")
+    r_j2 = regla("Bit 8 de la palabra compartida", "falla/q",
+                 clave("juntos") + "|accion=poner_1|mascara=0x0100")
+    recargar()
+    pon("juntos", 0)
+    ev_j1 = disparar(r_j1, "falla/p")
+    ev_j2 = disparar(r_j2, "falla/q")
+    vueltas: Dict[int, Any] = {}
+
+    def _reconoce(i: int, ev: Optional[int]) -> None:
+        try:
+            vueltas[i] = reconocer(ev)
+        except Exception as exc:  # noqa: BLE001
+            vueltas[i] = (0, repr(exc))
+
+    hilos = [threading.Thread(target=_reconoce, args=(i, ev))
+             for i, ev in enumerate((ev_j1, ev_j2))]
+    for h in hilos:
+        h.start()
+    for h in hilos:
+        h.join(30)
+    ck("dos resets a la vez sobre bits distintos de la misma palabra: "
+       "quedan los dos",
+       all(vueltas.get(i, (0,))[0] == 200 for i in (0, 1))
+       and u16(lee("juntos")) == 0x0101,
+       ({i: (v[0], detalle(v[1])[:80]) for i, v in vueltas.items()},
+        hex(u16(lee("juntos")))))
 
     # ── 5. Lo que no puede ser ─────────────────────────────────────────
     titulo("6 · Lo que no se puede mandar no se escribe, y la alarma sigue pendiente")

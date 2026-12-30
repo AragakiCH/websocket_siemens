@@ -42,11 +42,16 @@ estén: se lee el entero, se cambia y se escribe.
 Sin máscara un entero se trata como un todo: 1, 0, o —al invertir— 0 si
 valía algo y 1 si valía 0.
 
-LO QUE LA MÁSCARA NO ES. Leer, cambiar y escribir son tres pasos y entre
-ellos pasan milisegundos: si el programa del PLC cambia OTRO bit de ese
-mismo entero justo en ese hueco, ese cambio se pierde. OPC UA no tiene
-escritura de un bit suelto de un entero. Para un reset que comparte palabra
-con bits que el PLC mueve muy seguido es mejor un Bool propio.
+LO QUE LA MÁSCARA NO ES. Leer, cambiar y escribir son tres pasos, no uno:
+si el programa del PLC cambia OTRO bit de ese mismo entero justo en ese
+hueco, ese cambio se pierde. Y el hueco no son solo los milisegundos de la
+red: el servidor OPC UA de un S7-1500 contesta las lecturas con una copia
+que refresca cada «minimum sampling interval» (100 ms de fábrica; ver
+`opcua_driver.py`), así que lo leído puede tener hasta esa antigüedad. OPC
+UA no tiene escritura de un bit suelto de un entero. Para un reset que
+comparte palabra con bits que el PLC mueve muy seguido es mejor un Bool
+propio. (Los resets que manda este mismo servidor sobre un tag sí van de
+uno en uno: ver `_escribir_reset` en `main.py`.)
 
 DÓNDE SE GUARDA, Y POR QUÉ ASÍ
 ------------------------------

@@ -120,7 +120,7 @@ Lo que no se entiende, o no cabe en el tag (el bit 16 en un `Word`, que tiene de
 **Límites de la máscara, para que no sorprendan:**
 
 - Es **solo para enteros**. En un `Bool` no hay bits que elegir, y en un decimal tampoco: si una alarma tiene bits puestos y su tag no es un entero, el reset se rechaza y la alarma **no** se reconoce, con el motivo a la vista.
-- El servidor **lee el entero, cambia los bits y lo escribe**. Son tres pasos, y entre ellos pasan unos milisegundos: si el programa del PLC cambia **otro** bit de ese mismo entero justo en ese hueco, ese cambio se pierde. OPC UA no tiene escritura de un bit suelto de un entero. Para un reset que comparte palabra con bits que el PLC mueve muy seguido es mejor un `Bool` propio.
+- El servidor **lee el entero, cambia los bits y lo escribe**. Son tres pasos, no uno: si el programa del PLC cambia **otro** bit de ese mismo entero justo en ese hueco, ese cambio se pierde. Y el hueco puede llegar a una décima de segundo: el servidor OPC UA de un S7-1500 contesta las lecturas con una copia que refresca cada 100 ms de fábrica. OPC UA no tiene escritura de un bit suelto de un entero. Para un reset que comparte palabra con bits que el PLC mueve muy seguido es mejor un `Bool` propio. Los resets que manda PSI Core sobre un mismo tag sí van de uno en uno: dos personas reconociendo a la vez no se pisan los bits.
 - Si el tag tiene mínimo y máximo en **Configuración → Escritura**, se aplican al **valor entero completo** que resulta, no al bit.
 - En un entero con signo (`Int`, `DInt`) el bit más alto es el de signo: marcarlo en un `Int` que vale `0` lo deja en `-32768`. Es el mismo bit; solo cambia cómo se lee el número.
 

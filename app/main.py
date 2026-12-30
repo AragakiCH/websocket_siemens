@@ -303,7 +303,25 @@ async def lifespan(app: FastAPI):
         # invierte— con lo que vale ahora mismo. Así un «1» sale como True
         # en un Bool y como 1 en un entero (antes salía siempre como True, y
         # un entero lo rechazaba).
+        # UN RESET CADA VEZ POR TAG. Con máscara (o al invertir) el valor
+        # que se escribe sale de LEER el tag, cambiarlo y escribirlo. Dos
+        # personas reconociendo a la vez dos alarmas que tocan bits distintos
+        # de la misma palabra leerían las dos el mismo valor, y la segunda
+        # escritura borraría el bit de la primera. Con un cerrojo por tag, la
+        # segunda lee después de que la primera haya escrito (y `write_tag`
+        # no vuelve hasta que el PLC devuelve lo escrito). Esto ordena lo que
+        # escribe ESTE servidor; lo que cambie el programa del PLC en ese
+        # hueco no hay forma de protegerlo desde aquí (ver `reset_alarma.py`).
+        cerrojos_reset: dict = {}
+
         async def _escribir_reset(clave: str, operacion, usuario: str) -> None:
+            cerrojo = cerrojos_reset.get(clave)
+            if cerrojo is None:
+                cerrojo = cerrojos_reset[clave] = asyncio.Lock()
+            async with cerrojo:
+                await _escribir_reset_ya(clave, operacion, usuario)
+
+        async def _escribir_reset_ya(clave: str, operacion, usuario: str) -> None:
             plc_id, _, tag = clave.partition("|")
             detalle_op = {"accion": operacion.accion}
             if operacion.mascara is not None:
